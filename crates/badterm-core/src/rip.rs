@@ -630,8 +630,8 @@ impl Rip {
             (0, b'>') => s.erase_line(0),
             (0, b'c') => self.color = a.n2() as u8 & 15,
             (0, b'Q') => {
-                for i in 0..16 {
-                    self.palette[i] = a.n2() as u8 & 63;
+                for p in &mut self.palette {
+                    *p = a.n2() as u8 & 63;
                 }
             }
             (0, b'a') => {
