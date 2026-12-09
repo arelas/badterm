@@ -215,7 +215,7 @@ mod tests {
         t.encoding = crate::ansi::Encoding::Petscii;
         t.start_emulation();
         // "HELLO @" and a spade, in the upper-case set; reversed "OK".
-        t.feed(b"HELLO @\xc1 \x12OK\x92\r");
+        t.feed(b"\x8eHELLO @\xc1 \x12OK\x92\r");
         assert_eq!(text_in(&rows(&t), t.text_codepage()), "HELLO @\u{2660} OK\n");
         // The lower-case set: unshifted letters are small.
         t.feed(b"\x0eHello");

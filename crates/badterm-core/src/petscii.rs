@@ -63,15 +63,19 @@ impl Petscii {
         if self.c128 { (FONT_C128_UPPER, FONT_C128_LOWER) } else { (FONT_UPPER, FONT_LOWER) }
     }
 
-    /// A fresh C64 screen: cleared, colors and character set as at power-on.
+    /// A fresh C64 screen: cleared, in the colors at power-on and the
+    /// lower/upper case set, as C64 terminal programs (and SyncTERM) start.
+    /// A BBS that wants the graphics set sends 0x8E; one that speaks plain
+    /// ASCII until it has asked about graphics (Color 64) stays readable,
+    /// its small letters showing as letters rather than graphics.
     pub fn start(&mut self, s: &mut Screen) {
         self.reverse = false;
         // The C128 starts light cyan in 80 columns.
         s.pen.fg = self.color(if self.c128 { 3 } else { DEFAULT_FG });
         s.pen.bg = self.color(0);
-        let (upper, _) = self.fonts();
-        s.look.fonts[0] = upper;
-        s.base_font = upper;
+        let (_, lower) = self.fonts();
+        s.look.fonts[0] = lower;
+        s.base_font = lower;
         s.autowrap = true;
         s.erase_display(2);
         s.move_to(0, 0);
@@ -170,9 +174,10 @@ pub fn screen_code(b: u8) -> Option<u8> {
     })
 }
 
-/// What a typed character sends to a C64 BBS. In the C64's default case,
-/// unshifted letters show as capitals, so lower-case letters send those
-/// codes and capitals the shifted ones.
+/// What a typed character sends to a C64 BBS: lower-case letters the
+/// unshifted codes and capitals the shifted ones, as a C64's keyboard
+/// does (in the lower/upper case set they show as typed; in the upper
+/// case set the unshifted ones show as capitals).
 pub fn encode_char(c: char) -> Option<u8> {
     match c {
         'a'..='z' => Some(c as u8 - b'a' + 0x41),
@@ -215,7 +220,10 @@ mod tests {
 
     #[test]
     fn cursor_clear_and_charsets() {
-        let (s, _) = run(b"ABC\x9d\x9d\x14\x13\x11\x1d*\x0e");
+        // Starts in lower/upper case, so plain ASCII before any switch is readable.
+        assert_eq!(run(b"").0.look.fonts[0], FONT_LOWER);
+        assert_eq!(run(b"\x8e").0.look.fonts[0], FONT_UPPER);
+        let (s, _) = run(b"\x8eABC\x9d\x9d\x14\x13\x11\x1d*\x0e");
         // On B, DEL takes the A before it and closes up the line.
         assert_eq!((s.row(0)[0].ch, s.row(0)[1].ch), (0x02, 0x03));
         assert_eq!(s.row(1)[1].ch, b'*');

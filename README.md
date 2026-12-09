@@ -114,11 +114,12 @@ fonts and colors of a host terminal.
   Avatar
 - **Commodore 64 (PETSCII) and Atari 8-bit (ATASCII)** BBSes, set by the
   entry's emulation: their 40-column screens, colors, character sets (the
-  C64's two, switched by the BBS), reverse video and screen-editor codes,
-  and their keys (Enter, DEL, the cursor keys, the C64's F1 to F8 and
-  RUN/STOP on `Esc`). The fonts are BadTerm's own, in those machines'
-  style. The Commodore 128's 80-column screen is there too (the "C128"
-  emulation: PETSCII on 80x25 in its RGBI colors). Copying their text
+  C64's two, starting in lower/upper case as C64 terminals do, switched by
+  the BBS), reverse video and screen-editor codes, and their keys (Enter,
+  DEL, the cursor keys, the C64's F1 to F8 and RUN/STOP on `Esc`). The
+  fonts are BadTerm's own, in those machines' style. The Commodore 128's
+  80-column screen is there too (the "C128" emulation: PETSCII on 80x25 in
+  its RGBI colors). Copying their text
   gives the characters it shows (the C64's graphics as Unicode's
   legacy-computing symbols), and auto-login reads their prompts
 - **Viewdata (Prestel)** BBSes, such as Telstar, set by the entry's
