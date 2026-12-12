@@ -1294,6 +1294,20 @@ mod tests {
     }
 
     #[test]
+    fn the_vortex_asks_name_then_ice() {
+        // The Vortex BBS asks a CTerm caller its name, turns iCE on and asks which modes are set, in one write
+        // (its lib/icenego.js), and reads the name first: the name must come back before the mode report.
+        let mut t = term();
+        t.feed(b"\x1b[>q\x1b[?33h\x1b[=2n");
+        let name = format!("\x1bP>|BadTerm {}\x1b\\", env!("CARGO_PKG_VERSION"));
+        let replies = t.take_replies();
+        assert!(replies.starts_with(name.as_bytes()), "{:?}", String::from_utf8_lossy(&replies));
+        let modes = String::from_utf8_lossy(&replies[name.len()..]).into_owned();
+        assert!(modes.starts_with("\x1b[=2;") && modes.ends_with('n'), "{modes:?}");
+        assert!(modes[4..modes.len() - 1].split(';').any(|m| m == "33"), "iCE not reported: {modes:?}");
+    }
+
+    #[test]
     fn ice_mode_toggle() {
         let mut t = term();
         t.feed(b"\x1b[?33h");
