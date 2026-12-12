@@ -231,6 +231,11 @@ impl App {
         }
         self.feed_script(t);
         if closed {
+            // The music ends with the call: a BBS cannot reach a line that is
+            // down to stop what it queued, and a loop would play on for ever.
+            if on_screen {
+                self.player.stop();
+            }
             let tab = &mut self.tabs[t];
             if tab.login.as_ref().is_some_and(|l| l.rip) {
                 tab.login = None;
