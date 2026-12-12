@@ -117,6 +117,9 @@ const MAX_STRING: usize = 4096;
 /// The Device Attributes reply: "CTerm" and the revision whose sequences
 /// BadTerm follows (1.332: the blob, flip and zoom graphics commands).
 pub const CTERM_DA: &[u8] = b"\x1b[=67;84;101;114;109;1;332c";
+/// The XTVERSION reply (`ESC [ > q`): BadTerm's name and version, in xterm's
+/// DCS form, so a BBS can tell BadTerm from other CTerm terminals.
+pub const XTVERSION: &str = concat!("\x1bP>|BadTerm ", env!("CARGO_PKG_VERSION"), "\x1b\\");
 use crate::screen::FIRST_LOADABLE_FONT;
 /// A DCS string (a sixel picture) can be large; longer ones are cut off.
 const MAX_DCS: usize = 32 << 20;
@@ -980,6 +983,11 @@ impl Terminal {
             b'<' if b == b'c' && self.params.first().is_none_or(|&v| v == 0) => {
                 return self.replies.extend_from_slice(b"\x1b[<0;1;2;3;4;5;6;7c");
             }
+            // XTVERSION (xterm's name-and-version report): who this terminal is. BadTerm answers Device
+            // Attributes exactly as CTerm does, so this is how a BBS tells BadTerm from SyncTERM.
+            b'>' if b == b'q' && self.params.first().is_none_or(|&v| v == 0) => {
+                return self.replies.extend_from_slice(XTVERSION.as_bytes());
+            }
             _ => {
                 log::debug!("unhandled private CSI {:?}{:?} {:?}", self.private as char, b as char, self.params);
                 return;
@@ -1270,6 +1278,18 @@ mod tests {
         assert_eq!(t.take_replies(), [CTERM_DA, CTERM_DA].concat());
         // Secondary DA (`CSI > c`) and `CSI 1 c` are not answered.
         t.feed(b"\x1b[>c\x1b[1c");
+        assert!(t.take_replies().is_empty());
+    }
+
+    #[test]
+    fn xtversion() {
+        let mut t = term();
+        t.feed(b"\x1b[>q\x1b[>0q");
+        let one = format!("\x1bP>|BadTerm {}\x1b\\", env!("CARGO_PKG_VERSION"));
+        assert_eq!(t.take_replies(), [one.as_bytes(), one.as_bytes()].concat());
+        assert_eq!(XTVERSION, one);
+        // Only that question: `CSI > 1 q` is not it.
+        t.feed(b"\x1b[>1q");
         assert!(t.take_replies().is_empty());
     }
 

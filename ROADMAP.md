@@ -155,9 +155,9 @@ The next things to do, in order.
 - [ ] winget and Homebrew (see the punch list); Flathub
 - [x] An MSI for managed Windows deployments
 
-## FLAGGED by The Vortex (2026-12-12): say who you are to a BBS
+## Done (0.4.10): say who you are to a BBS
 
-The Vortex BBS wants to show a BadTerm plug to callers who are NOT on BadTerm, and today it cannot tell: our TTYPE is `ANSI`, our
-DA is CTerm's, and `CSI > c` is not answered. Wanted, if possible in the next release: answer XTVERSION - on `ESC [ > q` (and
-`ESC [ > 0 q`) reply `ESC P > | BadTerm <version> ESC \`. In-band, so it works over telnet, SSH and raw. Add a test beside
-`device_attributes` in `crates/badterm-core/src/ansi.rs`. The board's plan: `~/wflab/badterm-plug/PLAN.md`.
+Asked by The Vortex BBS (2026-12-12), which shows a BadTerm plug only to callers who are not on BadTerm and could not tell: the
+TTYPE is `ANSI` and the Device Attributes reply is CTerm's. BadTerm now answers XTVERSION: `ESC [ > q` (and `ESC [ > 0 q`) gets
+`ESC P > | BadTerm <version> ESC \`, in-band, so it works over telnet, SSH and raw (`XTVERSION` in
+`crates/badterm-core/src/ansi.rs`, tested beside `device_attributes`).

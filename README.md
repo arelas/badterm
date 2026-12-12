@@ -109,6 +109,8 @@ fonts and colors of a host terminal.
   cropped, flipped, zoomed and masked, and copy and paste pixels. To get
   them, BadTerm identifies itself as CTerm (SyncTERM's emulation, revision
   1.332) when a BBS asks, and says which of its features it has.
+  Asked its name (XTVERSION, `ESC [ > q`), it answers `BadTerm` and its
+  version, so a BBS can tell it from SyncTERM and the other CTerm terminals.
 - **AVATAR** (AVT/0 and AVT/0+), the compact codes of Opus, Maximus and
   other FidoNet-era BBSes, alongside ANSI: set the entry's emulation to
   Avatar
