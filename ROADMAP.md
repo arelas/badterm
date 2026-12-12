@@ -157,6 +157,14 @@ The next things to do, in order.
 - [x] macOS builds back on (2026-12-12): the Mac runner was offline 2026-12-05 to 12-12, so 0.4.11 went out without a
       disk image; the macOS job is on again in `.forgejo/workflows/ci.yml`, and the next release has one
 
+## Done (0.4.12): Color 64's logon readable
+
+Found by nuke (2026-12-09): BadTerm started C64 and C128 sessions in the upper case/graphics set, but Color 64 (7.37 and up)
+talks plain ASCII until it has asked about graphics, and in that set ASCII's small letters are graphics characters, so its
+logon could not be read. PETSCII now starts in the lower/upper case set, as C64 terminal programs and SyncTERM do; a BBS that
+wants the graphics set switches with 0x8E (`Petscii::start` in `crates/badterm-core/src/petscii.rs`). First released in 0.4.11
+(Linux and Windows); 0.4.12 is the first with it on macOS.
+
 ## Done (0.4.11): say who you are to a BBS
 
 Asked by The Vortex BBS (2026-12-12), which shows a BadTerm plug only to callers who are not on BadTerm and could not tell: the
