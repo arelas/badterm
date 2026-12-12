@@ -154,3 +154,10 @@ The next things to do, in order.
       (Azure Artifact Signing), in CI as ZephyrFTP does
 - [ ] winget and Homebrew (see the punch list); Flathub
 - [x] An MSI for managed Windows deployments
+
+## FLAGGED by The Vortex (2026-12-12): say who you are to a BBS
+
+The Vortex BBS wants to show a BadTerm plug to callers who are NOT on BadTerm, and today it cannot tell: our TTYPE is `ANSI`, our
+DA is CTerm's, and `CSI > c` is not answered. Wanted, if possible in the next release: answer XTVERSION - on `ESC [ > q` (and
+`ESC [ > 0 q`) reply `ESC P > | BadTerm <version> ESC \`. In-band, so it works over telnet, SSH and raw. Add a test beside
+`device_attributes` in `crates/badterm-core/src/ansi.rs`. The board's plan: `~/wflab/badterm-plug/PLAN.md`.
