@@ -154,9 +154,8 @@ The next things to do, in order.
       (Azure Artifact Signing), in CI as ZephyrFTP does
 - [ ] winget and Homebrew (see the punch list); Flathub
 - [x] An MSI for managed Windows deployments
-- [ ] macOS builds back on: the Mac runner has been offline since 2026-12-05, so the macOS job is switched off in
-      `.forgejo/workflows/ci.yml` and 0.4.11 went out without a disk image. Bring the runner up, delete `false && ` from
-      the job's `if:`, and the next release has one again
+- [x] macOS builds back on (2026-12-12): the Mac runner was offline 2026-12-05 to 12-12, so 0.4.11 went out without a
+      disk image; the macOS job is on again in `.forgejo/workflows/ci.yml`, and the next release has one
 
 ## Done (0.4.11): say who you are to a BBS
 

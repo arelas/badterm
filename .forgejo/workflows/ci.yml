@@ -405,14 +405,12 @@ jobs:
             dist/*.msi
           if-no-files-found: error
 
-  # SWITCHED OFF (2026-12-12): the one macOS runner ("Mac") has been offline
-  # since 2026-12-05, so this job only waited, and with it every release
-  # (v0.4.10 is a tag with no release because of it). While it is off,
-  # Forgejo skips this job without a runner, and the release goes out
-  # without a macOS package, saying so (see the release job). To switch it
-  # back on once the Mac runner is online, delete `false && ` below.
+  # To switch this job off while the Mac runner is offline, make its if:
+  # `false && (...)`: Forgejo then skips it, and the release goes out without
+  # a macOS package, saying so (see the release job). Without that, a release
+  # waits for the Mac.
   macos:
-    if: false && (github.ref_type == 'tag' || !startsWith(github.event.head_commit.message, 'Release '))
+    if: github.ref_type == 'tag' || !startsWith(github.event.head_commit.message, 'Release ')
     runs-on: [self-hosted, macOS]
     steps:
       - name: Bootstrap Rust toolchain
