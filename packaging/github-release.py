@@ -98,6 +98,9 @@ def copy(tag, sha, folder, token, repo):
             "Downloads and how to install: https://badterm.com/#download. "
             "SHA256SUMS has every file's checksum."
         )
+        if not any(n.endswith(".dmg") for n in os.listdir(folder)):
+            body += ("\n\nNo macOS package in this release - the macOS build machine is offline. "
+                     "On a Mac, stay on the last release that has one until the next.")
         new = {"tag_name": tag, "target_commitish": sha, "name": f"BadTerm {version}", "body": body,
                "prerelease": True, "draft": False}
         status, rel = call("POST", f"{API}/repos/{repo}/releases", token, json.dumps(new).encode())

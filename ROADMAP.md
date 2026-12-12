@@ -154,10 +154,14 @@ The next things to do, in order.
       (Azure Artifact Signing), in CI as ZephyrFTP does
 - [ ] winget and Homebrew (see the punch list); Flathub
 - [x] An MSI for managed Windows deployments
+- [ ] macOS builds back on: the Mac runner has been offline since 2026-12-05, so the macOS job is switched off in
+      `.forgejo/workflows/ci.yml` and 0.4.11 went out without a disk image. Bring the runner up, delete `false && ` from
+      the job's `if:`, and the next release has one again
 
-## Done (0.4.10): say who you are to a BBS
+## Done (0.4.11): say who you are to a BBS
 
 Asked by The Vortex BBS (2026-12-12), which shows a BadTerm plug only to callers who are not on BadTerm and could not tell: the
 TTYPE is `ANSI` and the Device Attributes reply is CTerm's. BadTerm now answers XTVERSION: `ESC [ > q` (and `ESC [ > 0 q`) gets
 `ESC P > | BadTerm <version> ESC \`, in-band, so it works over telnet, SSH and raw (`XTVERSION` in
-`crates/badterm-core/src/ansi.rs`, tested beside `device_attributes`).
+`crates/badterm-core/src/ansi.rs`, tested beside `device_attributes`). First released in 0.4.11: v0.4.10 carried it but is a tag
+with no release (its macOS build waited on an offline runner).

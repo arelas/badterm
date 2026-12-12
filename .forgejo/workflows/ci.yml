@@ -405,8 +405,14 @@ jobs:
             dist/*.msi
           if-no-files-found: error
 
+  # SWITCHED OFF (2026-12-12): the one macOS runner ("Mac") has been offline
+  # since 2026-12-05, so this job only waited, and with it every release
+  # (v0.4.10 is a tag with no release because of it). While it is off,
+  # Forgejo skips this job without a runner, and the release goes out
+  # without a macOS package, saying so (see the release job). To switch it
+  # back on once the Mac runner is online, delete `false && ` below.
   macos:
-    if: github.ref_type == 'tag' || !startsWith(github.event.head_commit.message, 'Release ')
+    if: false && (github.ref_type == 'tag' || !startsWith(github.event.head_commit.message, 'Release '))
     runs-on: [self-hosted, macOS]
     steps:
       - name: Bootstrap Rust toolchain
@@ -562,9 +568,15 @@ jobs:
 
   release:
     # Gated on every platform: a release missing one platform's package must
-    # not be published looking complete.
+    # not be published looking complete. The one exception is macOS switched
+    # off (its job skipped, never failed): then the release goes out without
+    # the disk image, and its notes say so. always() lets this job see a
+    # skipped need instead of being skipped with it.
     needs: [linux, windows, macos]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      always() && startsWith(github.ref, 'refs/tags/v') &&
+      needs.linux.result == 'success' && needs.windows.result == 'success' &&
+      (needs.macos.result == 'success' || needs.macos.result == 'skipped')
     runs-on: [self-hosted, Linux]
     steps:
       - uses: https://git.badcluster.dev/actions/checkout@v7
@@ -587,16 +599,24 @@ jobs:
           name: badterm-windows-x64
           path: dist/release
       - uses: https://git.badcluster.dev/actions/download-artifact@v3
+        if: needs.macos.result == 'success'
         with:
           name: badterm-macos
           path: dist/release
 
       - name: Verify every expected asset is present
+        env:
+          MACOS_RESULT: ${{ needs.macos.result }}
         run: |
           ls -la dist/release
           fail=0
+          macos="*-macos-*.dmg"
+          if [ "$MACOS_RESULT" != success ]; then
+            echo "macOS is switched off ($MACOS_RESULT): this release has no macOS package"
+            macos=""
+          fi
           for pattern in "*-linux-x64.tar.gz" "*-linux-x64.AppImage" "*-linux-x64.deb" "*-linux-x64.rpm" \
-                         "*-windows-x64.zip" "*-windows-x64-setup.exe" "*-windows-x64.msi" "*-macos-*.dmg"; do
+                         "*-windows-x64.zip" "*-windows-x64-setup.exe" "*-windows-x64.msi" ${macos:+"$macos"}; do
             n=$(ls dist/release/$pattern 2>/dev/null | wc -l)
             if [ "$n" -eq 0 ]; then echo "MISSING ASSET: $pattern"; fail=1;
             else echo "ok: $pattern -> $(ls dist/release/$pattern)"; fi
@@ -618,6 +638,7 @@ jobs:
           repo: ${{ github.repository }}
           sha: ${{ github.sha }}
           release-notes-assistant: ''
+          release-notes: ${{ needs.macos.result != 'success' && 'No macOS package in this release - the macOS build machine is offline. On a Mac, stay on the last release that has one until the next.' || '' }}
 
       # A copy of the release on GitHub, github.com/arelas/badterm, which is a
       # push mirror of this repository (Forgejo's Settings, Mirror settings):
