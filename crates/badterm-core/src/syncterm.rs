@@ -308,6 +308,10 @@ impl SyncTerm {
             }
             // JPEG XL is always there.
             ("Q", "JXL") => replies.extend_from_slice(b"\x1b[=1;1-n"),
+            // C;Append is here (feature 102 of CTerm's feature query; 100 and
+            // 101 are libsndfile's). A terminal without it says nothing, so a
+            // BBS asks just before a query that is always answered.
+            ("Q", "CacheAppend") => replies.extend_from_slice(b"\x1b[=7;102;1n"),
             ("A", _) => {
                 let mut all = vec![verb];
                 all.extend(&fields);
@@ -626,6 +630,8 @@ mod tests {
         // A file of one piece, and an empty one.
         apc(&mut st, &mut s, &format!("SyncTERM:C;Append;one.wav;0;3;{}", BASE64.encode(b"abc")));
         assert_eq!(std::fs::read(dir.join("one.wav")).unwrap(), b"abc");
+        // Asked, it says it takes pieces.
+        assert_eq!(apc(&mut st, &mut s, "SyncTERM:Q;CacheAppend"), b"\x1b[=7;102;1n");
         // A finished file plays from the cache.
         let mut s2 = Screen::new(80, 25, 0);
         apc(&mut st, &mut s2, "SyncTERM:A;Load;S=1;song.opus");

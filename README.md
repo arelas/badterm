@@ -117,7 +117,10 @@ fonts and colors of a host terminal.
   the frames of an animation instead of holding the screen while it is
   sent. The file appears in the cache only with its last byte; a piece out
   of order drops what was kept, and offset 0 starts it again. Send it only
-  to a BadTerm that says it is 0.4.14 or later: other terminals ignore it.
+  to a terminal that says it takes it: from 0.4.15 BadTerm answers CTerm's
+  feature query `ESC _ SyncTERM:Q;CacheAppend ESC \` with `ESC [ = 7 ; 102 ;
+  1 n` (0.4.14 takes the pieces but says nothing; a BBS can tell it by its
+  XTVERSION). Other terminals ignore both.
 - **AVATAR** (AVT/0 and AVT/0+), the compact codes of Opus, Maximus and
   other FidoNet-era BBSes, alongside ANSI: set the entry's emulation to
   Avatar
