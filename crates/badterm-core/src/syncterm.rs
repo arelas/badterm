@@ -20,6 +20,12 @@ use crate::sixel::{Image, solid};
 const MAX_SIDE: usize = 4096;
 /// The most the cache for one BBS may hold.
 const MAX_CACHE: u64 = 256 << 20;
+/// Where `C;Append` keeps a file until its last piece: a folder in the
+/// BBS's cache that the BBS can neither list nor name (a cache name never
+/// starts with a dot).
+const STAGING: &str = ".staging";
+/// A staged file nobody finished is swept after this long.
+const STAGING_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// Which pixels to draw: a bitmap, set where the source shows.
 #[derive(Clone, Debug, Default)]
@@ -84,6 +90,39 @@ pub(crate) fn safe_name(name: &str) -> Option<&str> {
         && !name.starts_with('.')
         && !name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '\0') || c.is_control());
     ok.then_some(name)
+}
+
+/// The bytes the cache in `dir` holds: its files, not its folders (the
+/// RIP and SkyPix folders, `.staging`), and not `replacing`, a file about
+/// to be written over.
+fn used(dir: &Path, replacing: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .filter(|e| e.path() != replacing)
+                .filter_map(|e| e.metadata().ok())
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// Staged files (`C;Append`) older than STAGING_AGE: pieces of a file
+/// whose call ended before its last one.
+fn sweep(staging: &Path) {
+    let Ok(d) = std::fs::read_dir(staging) else { return };
+    for e in d.filter_map(|e| e.ok()) {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STAGING_AGE);
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// glob(3)'s `*` and `?`.
@@ -224,6 +263,8 @@ impl SyncTerm {
         let verb = if fields.is_empty() { "" } else { fields.remove(0) };
         match (kind, verb) {
             ("C", "S") => self.store(&fields),
+            // BadTerm's own (0.4.14): a file sent in pieces, each its own APC.
+            ("C", "Append") => self.append(&fields),
             ("C", "L") => self.list(fields.first().copied().unwrap_or("*"), replies),
             ("C", "DrawPPM" | "DrawPPMBlob" | "DrawJXL" | "DrawJXLBlob") => {
                 let Some((&last, opts)) = fields.split_last() else { return true };
@@ -309,13 +350,80 @@ impl SyncTerm {
             return log::warn!("not caching {name:?}: a bad name or data");
         };
         let dir = path.parent().unwrap_or(Path::new("."));
-        let used: u64 = std::fs::read_dir(dir)
-            .map(|d| d.filter_map(|e| e.ok()?.metadata().ok()).map(|m| m.len()).sum())
-            .unwrap_or(0);
-        if used + bytes.len() as u64 > MAX_CACHE {
+        if used(dir, &path) + bytes.len() as u64 > MAX_CACHE {
             return log::warn!("not caching {name}: the cache for this BBS is full");
         }
         if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, &bytes)) {
+            log::warn!("caching {}: {e}", path.display());
+        }
+    }
+
+    /// `C;Append;name;offset;total;base64` (BadTerm's own, 0.4.14): one
+    /// piece of a file of `total` bytes, its bytes from `offset`. A file
+    /// sent whole in `C;S` is one string, and the screen waits behind all
+    /// of it; in pieces, a BBS can send a large file between the frames of
+    /// an animation, each piece small enough not to hold the picture.
+    ///
+    /// The pieces are kept aside (`.staging`) and the file appears in the
+    /// cache, under its name, only with its last byte - so `C;L` and
+    /// `A;Load` never see half a file. Offset 0 starts the file again; a
+    /// piece that does not follow the last one (not at the length kept so
+    /// far) or runs past `total` drops what was kept, and the BBS starts
+    /// again at 0. SyncTERM ignores the verb; a BBS sends it only to a
+    /// BadTerm that says (XTVERSION) it is 0.4.14 or later.
+    fn append(&self, fields: &[&str]) {
+        let [name, offset, total, data] = fields else {
+            return log::warn!("not caching a piece: {} fields, not 4", fields.len());
+        };
+        let (Some(path), Ok(offset), Ok(total)) =
+            (self.cache_path(name), offset.trim().parse::<u64>(), total.trim().parse::<u64>())
+        else {
+            return log::warn!("not caching a piece of {name:?}: a bad name, offset or length");
+        };
+        let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let staging = dir.join(STAGING);
+        let part = staging.join(safe_name(name).unwrap_or("piece"));
+        let Some(bytes) = decode_b64(data) else {
+            let _ = std::fs::remove_file(&part);
+            return log::warn!("not caching {name}: a piece's data is bad");
+        };
+        if total > MAX_CACHE {
+            return log::warn!("not caching {name}: {total} bytes is more than the cache holds");
+        }
+        let have = if offset == 0 { 0 } else { std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0) };
+        if offset != have || offset + bytes.len() as u64 > total {
+            let _ = std::fs::remove_file(&part);
+            return log::warn!(
+                "not caching {name}: a piece at {offset} ({} bytes of {total}), with {have} kept",
+                bytes.len()
+            );
+        }
+        if offset == 0 {
+            sweep(&staging);
+        }
+        let wrote = std::fs::create_dir_all(&staging).and_then(|_| {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(offset > 0)
+                .truncate(offset == 0)
+                .open(&part)?;
+            f.write_all(&bytes)
+        });
+        if let Err(e) = wrote {
+            let _ = std::fs::remove_file(&part);
+            return log::warn!("caching {}: {e}", part.display());
+        }
+        if offset + (bytes.len() as u64) < total {
+            return;
+        }
+        if used(&dir, &path) + total > MAX_CACHE {
+            let _ = std::fs::remove_file(&part);
+            return log::warn!("not caching {name}: the cache for this BBS is full");
+        }
+        if let Err(e) = std::fs::rename(&part, &path) {
+            let _ = std::fs::remove_file(&part);
             log::warn!("caching {}: {e}", path.display());
         }
     }
@@ -470,6 +578,57 @@ mod tests {
         apc(&mut st, &mut s, &format!("SyncTERM:C;S;my.fnt;{}", BASE64.encode(&[0x3Cu8; 2048])));
         apc(&mut st, &mut s, "SyncTERM:C;SetFont;50;my.fnt");
         assert_eq!(s.look.loaded_font(50).map(|f| f.height), Some(8));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `C;Append`: a file in pieces appears only with its last byte; a
+    /// piece out of order drops what was kept; `C;L` never lists the pieces.
+    #[test]
+    fn cache_in_pieces() {
+        let dir = std::env::temp_dir().join(format!("badterm-append-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = SyncTerm { cache_dir: Some(dir.clone()), ..Default::default() };
+        let mut s = Screen::new(80, 25, 0);
+        let file: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let piece = |off: usize, end: usize| {
+            format!("SyncTERM:C;Append;song.opus;{off};1000;{}", BASE64.encode(&file[off..end]))
+        };
+        apc(&mut st, &mut s, &piece(0, 300));
+        apc(&mut st, &mut s, &piece(300, 600));
+        assert!(!dir.join("song.opus").exists(), "no half a file in the cache");
+        assert_eq!(apc(&mut st, &mut s, "SyncTERM:C;L;*"), b"\x1b_SyncTERM:C;L\n\x1b\\", "the pieces are not listed");
+        apc(&mut st, &mut s, &piece(600, 1000));
+        assert_eq!(std::fs::read(dir.join("song.opus")).unwrap(), file);
+        assert!(!dir.join(STAGING).join("song.opus").exists(), "moved, not copied");
+        let list = String::from_utf8(apc(&mut st, &mut s, "SyncTERM:C;L;*")).unwrap();
+        assert_eq!(list, format!("\x1b_SyncTERM:C;L\nsong.opus\t{:x}\n\x1b\\", md5::compute(&file)));
+
+        // A piece that skips ahead drops what was kept, and offset 0 starts again.
+        let piece2 =
+            |off: usize, end: usize| format!("SyncTERM:C;Append;b.opus;{off};1000;{}", BASE64.encode(&file[off..end]));
+        apc(&mut st, &mut s, &piece2(0, 300));
+        apc(&mut st, &mut s, &piece2(600, 1000));
+        assert!(!dir.join("b.opus").exists() && !dir.join(STAGING).join("b.opus").exists());
+        apc(&mut st, &mut s, &piece2(300, 600));
+        assert!(!dir.join(STAGING).join("b.opus").exists(), "nothing kept to follow");
+        apc(&mut st, &mut s, &piece2(0, 500));
+        apc(&mut st, &mut s, &piece2(0, 500));
+        apc(&mut st, &mut s, &piece2(500, 1000));
+        assert_eq!(std::fs::read(dir.join("b.opus")).unwrap(), file, "a restart at 0 starts over");
+
+        // More than the total, a bad name, bad data: nothing.
+        apc(&mut st, &mut s, &format!("SyncTERM:C;Append;c.opus;0;10;{}", BASE64.encode(&file[..20])));
+        apc(&mut st, &mut s, &format!("SyncTERM:C;Append;../evil;0;3;{}", BASE64.encode(b"abc")));
+        apc(&mut st, &mut s, &format!("SyncTERM:C;Append;.staging;0;3;{}", BASE64.encode(b"abc")));
+        apc(&mut st, &mut s, "SyncTERM:C;Append;d.opus;0;3;!!!");
+        assert!(!dir.join("c.opus").exists() && !dir.join("d.opus").exists());
+        assert!(!dir.parent().unwrap().join("evil").exists());
+        // A file of one piece, and an empty one.
+        apc(&mut st, &mut s, &format!("SyncTERM:C;Append;one.wav;0;3;{}", BASE64.encode(b"abc")));
+        assert_eq!(std::fs::read(dir.join("one.wav")).unwrap(), b"abc");
+        // A finished file plays from the cache.
+        let mut s2 = Screen::new(80, 25, 0);
+        apc(&mut st, &mut s2, "SyncTERM:A;Load;S=1;song.opus");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

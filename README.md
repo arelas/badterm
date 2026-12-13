@@ -111,6 +111,13 @@ fonts and colors of a host terminal.
   1.332) when a BBS asks, and says which of its features it has.
   Asked its name (XTVERSION, `ESC [ > q`), it answers `BadTerm` and its
   version, so a BBS can tell it from SyncTERM and the other CTerm terminals.
+  One addition of BadTerm's own (0.4.14): a BBS can send a cached file in
+  pieces, `ESC _ SyncTERM:C;Append;name;offset;total;base64 ESC \`, each its
+  own short string, so a large file (a piece of music) can arrive between
+  the frames of an animation instead of holding the screen while it is
+  sent. The file appears in the cache only with its last byte; a piece out
+  of order drops what was kept, and offset 0 starts it again. Send it only
+  to a BadTerm that says it is 0.4.14 or later: other terminals ignore it.
 - **AVATAR** (AVT/0 and AVT/0+), the compact codes of Opus, Maximus and
   other FidoNet-era BBSes, alongside ANSI: set the entry's emulation to
   Avatar
