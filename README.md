@@ -196,8 +196,9 @@ fonts and colors of a host terminal.
 - **SyncTERM's sound**, for Synchronet's doors: sound effects and music the
   BBS sends (WAV, AIFF, VOC, FLAC, MP3, and Ogg Opus or Vorbis, from the
   cache or inline) or has BadTerm synthesize, on 16 channels mixed together with
-  fades, loops, crossfades and volume, as CTerm documents them. Long music
-  is decoded in the background, so the screen doesn't wait for it.
+  fades, loops, crossfades and volume, as CTerm documents them, and through a
+  limiter, so sounds that land together are turned down rather than clipped.
+  Long music is decoded in the background, so the screen doesn't wait for it.
   `Alt-M`'s "off" silences these too
 - **Phosphor mode** (`Alt-P`): the look of a CRT, with glowing text,
   scanlines and curved glass, in color or as a green or amber monochrome

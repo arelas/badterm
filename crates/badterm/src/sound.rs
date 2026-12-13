@@ -2,7 +2,8 @@
 //! speaker, and SyncTERM's audio channels (samples and tones the BBS
 //! queues, with fades, loops and volume), mixed together by a background
 //! thread that feeds the system's audio output (ALSA on Linux, loaded at
-//! run time; CoreAudio or WASAPI through cpal elsewhere).
+//! run time; CoreAudio or WASAPI through cpal elsewhere). The mix goes out
+//! through a limiter, so sounds that coincide are turned down, not clipped.
 //!
 //! If there is no audio output, sound is silently skipped.
 
@@ -12,6 +13,9 @@ use std::thread;
 
 use badterm_core::audio::{self, AudioOp, BASE_DB, CHANNELS, FIRST_APC_CHANNEL, Sound};
 use badterm_core::music::Tone;
+
+mod limiter;
+use limiter::Limiter;
 
 /// Quiet: a square wave at full scale is harsh.
 const VOLUME: f32 = 0.12;
@@ -93,7 +97,7 @@ fn run(rx: Receiver<Cmd>) {
             }
         }
         if !mixer.idle() {
-            let samples = mixer.render(out.rate() * CHUNK_MS / 1000);
+            let samples = mixer.output(out.rate() * CHUNK_MS / 1000);
             out.write(&samples);
         }
     }
@@ -193,6 +197,8 @@ struct Mixer {
     music_buf: VecDeque<f32>,
     synth: Synth,
     channels: Vec<Channel>,
+    /// The master bus's, after the sum and before the clamp.
+    limiter: Limiter,
 }
 
 impl Mixer {
@@ -205,10 +211,17 @@ impl Mixer {
             music_buf: VecDeque::new(),
             synth: Synth::new(rate),
             channels,
+            limiter: Limiter::new(rate),
         }
     }
 
+    /// Nothing to play, and nothing still to come out of the limiter.
     fn idle(&self) -> bool {
+        self.silent() && self.limiter.drained()
+    }
+
+    /// Nothing playing or queued.
+    fn silent(&self) -> bool {
         self.music.is_empty() && self.music_buf.is_empty() && self.channels.iter().all(Channel::idle)
     }
 
@@ -222,6 +235,7 @@ impl Mixer {
                     c.queue.clear();
                     c.fading.clear();
                 }
+                self.limiter.reset();
             }
             Cmd::Audio(op) => self.audio(op),
         }
@@ -276,7 +290,24 @@ impl Mixer {
         }
     }
 
-    /// `frames` frames of everything playing, interleaved stereo.
+    /// `frames` frames for the output: the mix, through the limiter, then
+    /// clamped to full scale (which the limiter keeps it under: the clamp
+    /// is a last resort).
+    fn output(&mut self, frames: u32) -> Vec<f32> {
+        let mut out = self.render(frames);
+        self.limiter.process(&mut out);
+        for s in &mut out {
+            *s = s.clamp(-1.0, 1.0);
+        }
+        // Done: whatever plays next starts afresh, however much later.
+        if self.silent() && self.limiter.drained() {
+            self.limiter.reset();
+        }
+        out
+    }
+
+    /// `frames` frames of everything playing, interleaved stereo: the plain
+    /// sum, which can pass full scale.
     fn render(&mut self, frames: u32) -> Vec<f32> {
         let mut out = vec![0f32; frames as usize * 2];
         // ANSI music, on channel 0: rendered a note at a time, kept until used.
@@ -327,9 +358,6 @@ impl Mixer {
                 }
             }
             c.fading.retain(|b| !b.done());
-        }
-        for s in &mut out {
-            *s = s.clamp(-1.0, 1.0);
         }
         out
     }
@@ -659,6 +687,74 @@ mod tests {
         // Flushed, it stops at once.
         m.audio(AudioOp::Flush { channel: 3, fade_out: 0 });
         assert!(m.idle());
+    }
+
+    /// Two mixers with the same sounds queued (each channel at 0 dB): what
+    /// one sums, the other plays.
+    fn twins(rate: u32, sounds: &[(usize, Vec<i16>)]) -> (Mixer, Mixer) {
+        let make = || {
+            let mut m = Mixer::new(rate);
+            for (channel, pcm) in sounds {
+                m.audio(AudioOp::Volume { channel: *channel, left: Some(0.0), right: Some(0.0), ramp: 0 });
+                queue(&mut m, *channel, pcm, false, false, 0);
+            }
+            m
+        };
+        (make(), make())
+    }
+
+    /// A sine at `amp` of full scale on the left, half that on the right.
+    fn tone(hz: f64, amp: f64, frames: usize) -> Vec<i16> {
+        (0..frames)
+            .flat_map(|i| {
+                let v = ((i as f64 * hz / audio::RATE as f64 * std::f64::consts::TAU).sin() * amp * 32767.0) as i16;
+                [v, v / 2]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn below_the_ceiling_the_output_is_the_sum() {
+        // Music and an effect, at most 0.8 together (about -2 dBFS), on an
+        // output at another rate.
+        let (mut sum, mut out) = twins(48_000, &[(2, tone(220.0, 0.5, 44_100)), (3, tone(1500.0, 0.3, 22_050))]);
+        let (s, o) = (sum.render(48_000), out.output(48_000));
+        let d = out.limiter.latency() * 2;
+        assert!(s.iter().any(|x| x.abs() > 0.7));
+        assert!(o[..d].iter().all(|&x| x == 0.0));
+        assert_eq!(o[d..], s[..s.len() - d], "the sum, a few milliseconds later, bit for bit");
+    }
+
+    #[test]
+    fn coinciding_sounds_are_limited_not_clipped() {
+        // Two channels at full scale, together: +6 dB over.
+        let (mut sum, mut out) = twins(audio::RATE, &[(2, tone(100.0, 1.0, 22_050)), (3, tone(100.0, 1.0, 22_050))]);
+        let (s, o) = (sum.render(audio::RATE), out.output(audio::RATE));
+        assert!(s.iter().any(|x| x.abs() > 1.99), "the sum is over");
+        let peak = o.iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!(peak <= limiter::CEILING, "{peak}");
+        assert!(peak > limiter::CEILING * 0.99, "{peak}");
+    }
+
+    #[test]
+    fn the_limiter_empties_before_the_mixer_is_idle() {
+        let mut m = Mixer::new(audio::RATE);
+        m.audio(AudioOp::Volume { channel: 2, left: Some(0.0), right: Some(0.0), ramp: 0 });
+        let pcm: Vec<i16> = (0..100).flat_map(|_| [8192, 8192]).collect();
+        queue(&mut m, 2, &pcm, false, false, 0);
+        let mut heard = Vec::new();
+        while !m.idle() {
+            heard.extend(m.output(50));
+        }
+        assert_eq!(heard.iter().filter(|&&s| s == 0.25).count(), 200, "every frame of it");
+        assert!(heard.iter().all(|&s| s == 0.25 || s == 0.0));
+        // Stopped, it forgets what the limiter held.
+        queue(&mut m, 2, &pcm, false, false, 0);
+        m.output(m.limiter.latency() as u32 + 10);
+        assert!(!m.idle());
+        m.command(Cmd::Stop);
+        assert!(m.idle());
+        assert!(m.output(500).iter().all(|&s| s == 0.0));
     }
 
     #[test]
