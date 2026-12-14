@@ -795,7 +795,12 @@ fn decode_opus(d: &[u8]) -> Option<(u32, usize, Vec<f32>)> {
     let mut buf = vec![0f32; 5760 * 2];
     let mut samples = Vec::new();
     let mut skipped = 0;
+    // The stream's end, from the last page's granule position (RFC 7845, 4.4: a decoder trims what the
+    // last packet decodes past it - the encoder's padding). Without it a one-second segment of a longer
+    // sound plays 33 ms long, and a chain of them drifts and stutters.
+    let mut end_granule = 0u64;
     while let Ok(Some(packet)) = reader.read_packet() {
+        end_granule = packet.absgp_page();
         if packet.data.starts_with(b"OpusTags") {
             continue;
         }
@@ -810,6 +815,10 @@ fn decode_opus(d: &[u8]) -> Option<(u32, usize, Vec<f32>)> {
         if samples.len() > MAX_FRAMES * 2 {
             break;
         }
+    }
+    if end_granule > pre_skip as u64 {
+        let end = (end_granule - pre_skip as u64) as usize * 2;
+        samples.truncate(end.min(samples.len()));
     }
     Some((48_000, 2, samples))
 }
@@ -940,6 +949,28 @@ mod tests {
                 && !format_supported(23, 96)
         );
         assert_eq!(parse_id("0x20"), 32);
+    }
+
+    /// Two consecutive one-second segments of one Opus encode (a bed cut at packet boundaries, as a BBS
+    /// streams it): each decodes to exactly the length its last granule gives - the encoder's end padding
+    /// trimmed - so queued one after the other they join with no gap and no drift.
+    #[test]
+    fn opus_segments_trim_to_their_granule() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        let mut pcms = Vec::new();
+        for name in ["segment-0.opus", "segment-1.opus"] {
+            let data = std::fs::read(dir.join(name)).unwrap();
+            let sound = decode(&data).expect("decodes");
+            let pcm = sound.wait().clone();
+            assert_eq!(pcm.len() / 2, sound.frames(), "{name}: decoded to its header's length");
+            assert_eq!(sound.frames(), RATE as usize, "{name}: one second at {RATE}");
+            pcms.push(pcm);
+        }
+        // the join is no rougher than the music itself: the step across it against the segments' own steps
+        let step = |p: &[i16], i: usize| (p[i * 2] as i32 - p[i * 2 - 2] as i32).abs();
+        let inner = (1..pcms[0].len() / 2).map(|i| step(&pcms[0], i)).max().unwrap();
+        let join = (pcms[0][pcms[0].len() - 2] as i32 - pcms[1][0] as i32).abs();
+        assert!(join <= inner, "the join's step {join} against the music's own largest {inner}");
     }
 
     /// A sound file (Ogg Opus or Vorbis, FLAC, WAV...): `BADTERM_SOUND=a.opus cargo test -p badterm-core --release sound_file -- --ignored --nocapture`
