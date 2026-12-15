@@ -12,12 +12,14 @@ use anyhow::{Context, Result};
 use crate::ansi::{TermEvent, Terminal};
 use crate::autologin::{AutoLogin, Step};
 use crate::dialer::Entry;
+pub use crate::link::{AuthPrompt, NetEvent, Outgoing, PromptKind, Writer};
 use crate::screen::Screen;
 use crate::telnet::Telnet;
 use crate::transfer::{
     self, Download, Kermit, Outcome, TrailerFilter, Transfer, Upload, XyProtocol, XyReceive, XySend,
 };
-pub use crate::transport::{AuthPrompt, ConnectOptions, NetEvent, PromptKind, Writer, spawn_connection};
+#[cfg(feature = "net")]
+pub use crate::transport::{ConnectOptions, spawn_connection};
 
 /// How long the BBS must be quiet before the text at the cursor is taken
 /// for a prompt.
@@ -43,7 +45,7 @@ pub enum State {
 }
 
 /// Where a session keeps the files it produces.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SessionConfig {
     pub scrollback: usize,
     pub known_hosts: PathBuf,
@@ -53,6 +55,7 @@ pub struct SessionConfig {
     /// Where default SSH keys (`id_ed25519`, ...) are looked for.
     pub ssh_key_dir: Option<PathBuf>,
     /// The modem, for modem entries.
+    #[cfg(feature = "net")]
     pub modem: crate::modem::ModemConfig,
 }
 
@@ -155,6 +158,7 @@ impl Session {
 
     /// Start connecting in the background; events arrive through `sink` and
     /// must be passed to [`Session::handle`].
+    #[cfg(feature = "net")]
     pub fn connect<F>(&self, sink: F)
     where
         F: Fn(NetEvent) + Send + 'static,

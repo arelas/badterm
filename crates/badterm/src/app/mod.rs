@@ -23,7 +23,7 @@ use winit::window::{Fullscreen, UserAttentionType, Window, WindowId};
 
 use crate::bezel::{self, Bezel};
 use crate::input::{self, Key, Mods};
-use crate::render::{Display, Font, Frame, Renderer, Scaling};
+use crate::render::{Display, Font, Frame, Renderer, Scaling, bbs_graphics, terminal_rows};
 use crate::secrets::{self, Keychain, Store};
 use crate::selection::Selection;
 use crate::settings::{BellMode, Folders, Music, ScaleMode, Settings};
@@ -675,14 +675,6 @@ fn window_icon() -> Option<winit::window::Icon> {
     // taskbar size cleanly, where the 64 px gradient averaged to mud.
     let rgba = include_bytes!("../../assets/icon/badterm-32.rgba");
     winit::window::Icon::from_rgba(rgba.to_vec(), 32, 32).map_err(|e| log::warn!("window icon: {e}")).ok()
-}
-
-/// The terminal rows on view, `scroll` lines back from the live screen.
-fn terminal_rows(session: &Session, scroll: usize) -> Vec<&[Cell]> {
-    let sc = &session.term.screen;
-    let sb = sc.scrollback_len();
-    let top = sb - scroll.min(sb);
-    (top..top + sc.rows()).map(|i| if i < sb { sc.scrollback_line(i) } else { sc.row(i - sb) }).collect()
 }
 
 /// A BBS name made safe for a file name.

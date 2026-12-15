@@ -600,6 +600,8 @@ crates/badterm-core   front-end independent library: CP437, screen model,
 crates/badterm        the windowed client (winit + softbuffer): renderer,
                        phosphor mode, the sound mixer, text-mode dialer and
                        settings
+crates/badterm-web    the terminal as an element for a BBS's own web page
+                       (WebAssembly): see its README.md
 extras/               themes and bezels offered for download
 site/                 the website
 packaging/            installers and packages (Windows, macOS, Linux)

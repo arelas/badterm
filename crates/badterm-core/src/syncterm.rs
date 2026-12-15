@@ -45,6 +45,8 @@ impl Mask {
 pub struct SyncTerm {
     /// Where this BBS's files are cached; no cache without one.
     pub cache_dir: Option<PathBuf>,
+    /// The most it holds, in bytes; None for the usual [`MAX_CACHE`].
+    pub cache_max: Option<u64>,
     /// The two pixel buffers (`B=0`, `B=1`).
     buffers: [Option<Image>; 2],
     /// The mask buffer (`MBUF`).
@@ -339,6 +341,10 @@ impl SyncTerm {
         if verb.contains("JXL") { decode_jxl(&bytes) } else { decode_ppm(&bytes) }
     }
 
+    fn cache_max(&self) -> u64 {
+        self.cache_max.unwrap_or(MAX_CACHE)
+    }
+
     fn cache_path(&self, name: &str) -> Option<PathBuf> {
         Some(self.cache_dir.as_ref()?.join(safe_name(name)?))
     }
@@ -354,7 +360,7 @@ impl SyncTerm {
             return log::warn!("not caching {name:?}: a bad name or data");
         };
         let dir = path.parent().unwrap_or(Path::new("."));
-        if used(dir, &path) + bytes.len() as u64 > MAX_CACHE {
+        if used(dir, &path) + bytes.len() as u64 > self.cache_max() {
             return log::warn!("not caching {name}: the cache for this BBS is full");
         }
         if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, &bytes)) {
@@ -391,7 +397,7 @@ impl SyncTerm {
             let _ = std::fs::remove_file(&part);
             return log::warn!("not caching {name}: a piece's data is bad");
         };
-        if total > MAX_CACHE {
+        if total > self.cache_max() {
             return log::warn!("not caching {name}: {total} bytes is more than the cache holds");
         }
         let have = if offset == 0 { 0 } else { std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0) };
@@ -422,7 +428,7 @@ impl SyncTerm {
         if offset + (bytes.len() as u64) < total {
             return;
         }
-        if used(&dir, &path) + total > MAX_CACHE {
+        if used(&dir, &path) + total > self.cache_max() {
             let _ = std::fs::remove_file(&part);
             return log::warn!("not caching {name}: the cache for this BBS is full");
         }

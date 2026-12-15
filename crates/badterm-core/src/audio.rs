@@ -49,7 +49,7 @@ impl Sound {
     /// A sound `frames` long, decoded by `decode` on another thread (to
     /// nothing, if that fails).
     pub(crate) fn decoded_later(frames: usize, decode: impl FnOnce() -> Option<Vec<i16>> + Send + 'static) -> Sound {
-        let sound = Sound(Arc::new(SoundData { frames, pcm: std::sync::OnceLock::new() }));
+        let sound = Sound::awaited(frames);
         let fill = sound.0.clone();
         let spawned = std::thread::Builder::new().name("decode".into()).spawn(move || {
             let _ = fill.pcm.set(decode().unwrap_or_default().into());
@@ -59,6 +59,17 @@ impl Sound {
             let _ = sound.0.pcm.set(Vec::new().into());
         }
         sound
+    }
+
+    /// A sound `frames` long whose frames come later, by [`Sound::fill`].
+    fn awaited(frames: usize) -> Sound {
+        Sound(Arc::new(SoundData { frames, pcm: std::sync::OnceLock::new() }))
+    }
+
+    /// The frames of a sound given to [`decode_elsewhere`]'s function
+    /// (none, if they could not be decoded).
+    pub fn fill(&self, pcm: Pcm) {
+        let _ = self.0.pcm.set(pcm);
     }
 
     /// Its length in frames (once decoded, the true one).
@@ -468,8 +479,25 @@ fn soften(mono: &mut [i16], hz: f64) {
     }
 }
 
+/// Who decodes the slow formats, if not a thread here.
+static ELSEWHERE: std::sync::OnceLock<fn(Sound, &[u8])> = std::sync::OnceLock::new();
+
+/// Have the slow formats decoded by `f`, for a front end that can't start
+/// threads: it gets each sound and its file, has [`decode_whole`] run on
+/// the file wherever it can (a web worker), and ends with [`Sound::fill`].
+pub fn decode_elsewhere(f: fn(Sound, &[u8])) {
+    let _ = ELSEWHERE.set(f);
+}
+
+/// A file in one of the slow formats, decoded now.
+pub fn decode_whole(data: &[u8]) -> Option<Vec<i16>> {
+    let (rate, channels, samples) = later(data)?.1()?;
+    Some(to_stereo(rate, channels, &samples))
+}
+
 /// A sound file, as stereo frames at [`RATE`]: WAV, AIFF and VOC at once,
-/// Ogg (Opus or Vorbis), FLAC and MP3 on a thread (their length read first).
+/// Ogg (Opus or Vorbis), FLAC and MP3 on a thread (their length read first)
+/// or by [`decode_elsewhere`]'s function.
 pub fn decode(data: &[u8]) -> Option<Sound> {
     let (rate, channels, samples) = if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE") {
         decode_wav(data)?
@@ -482,6 +510,11 @@ pub fn decode(data: &[u8]) -> Option<Sound> {
     } else if data.starts_with(b"OggS") || data.starts_with(b"fLaC") || nanomp3::detect(data) {
         let (frames, decode) = later(data)?;
         let frames = frames.min(MAX_FRAMES);
+        if let Some(f) = ELSEWHERE.get() {
+            let sound = Sound::awaited(frames);
+            f(sound.clone(), data);
+            return Some(sound);
+        }
         return Some(Sound::decoded_later(frames, move || {
             let (rate, channels, samples) = decode()?;
             Some(to_stereo(rate, channels, &samples))

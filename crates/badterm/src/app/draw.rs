@@ -4,17 +4,6 @@ use super::*;
 use crate::hotkeys::{key, label as hk};
 
 impl App {
-    /// The font for a screen this many rows high: 8x8 for 50 lines.
-    /// The font for a screen this many rows high: 8x8 from 43 lines, as on
-    /// an EGA or VGA.
-    pub(super) fn font_for(rows: usize) -> Font {
-        match rows {
-            43.. => Font::vga_8x8(),
-            28 => Font::vga_8x14(),
-            _ => Font::vga_8x16(),
-        }
-    }
-
     /// The width of what is on screen: the session's (80 or 132 columns),
     /// or 80 for the dialer and the idle screen.
     pub(super) fn view_cols(&self) -> usize {
@@ -266,7 +255,7 @@ impl App {
         let base = if frame.look_rows > 0 && Font::eight_only(frame.look.fonts[0]) {
             Font::vga_8x8()
         } else {
-            Self::font_for(text_rows)
+            Font::for_rows(text_rows)
         };
         self.renderer.set_layout(base, cell_w, cols, frame.rows.len());
         self.renderer.draw(&frame, (self.tick / 2).is_multiple_of(2), self.tick.is_multiple_of(2));
@@ -441,31 +430,4 @@ fn call_status(tab: &Tab, notice: Option<String>, calls: usize) -> (String, bool
         }
     };
     (line, false)
-}
-
-/// A RIP, IGS or SkyPix system's graphics, to draw under its screen.
-fn bbs_graphics(session: &Session) -> Option<crate::render::Graphics<'_>> {
-    if let Some(igs) = session.term.igs() {
-        return Some(crate::render::Graphics {
-            pixels: igs.pixels(),
-            width: igs.width(),
-            height: igs.height(),
-            palette: igs.palette(),
-        });
-    }
-    if let Some(sky) = session.term.skypix() {
-        return Some(crate::render::Graphics {
-            pixels: sky.pixels(),
-            width: badterm_core::skypix::WIDTH,
-            height: badterm_core::skypix::HEIGHT,
-            palette: sky.palette(),
-        });
-    }
-    let rip = session.term.rip()?;
-    Some(crate::render::Graphics {
-        pixels: rip.pixels(),
-        width: badterm_core::rip::WIDTH,
-        height: badterm_core::rip::HEIGHT,
-        palette: rip.palette(),
-    })
 }

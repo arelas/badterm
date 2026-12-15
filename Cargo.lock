@@ -509,6 +509,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "badterm-web"
+version = "0.4.15"
+dependencies = [
+ "badterm-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "base16ct"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

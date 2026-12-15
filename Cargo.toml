@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/badterm-core", "crates/badterm"]
+members = ["crates/badterm-core", "crates/badterm", "crates/badterm-web"]
 
 [workspace.package]
 version = "0.4.15"

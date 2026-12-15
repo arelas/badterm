@@ -2,6 +2,7 @@
 //! native-resolution frame, then scales it into the window buffer, with an
 //! optional CRT look (see [`crate::crt`]).
 
+use badterm_core::Session;
 use badterm_core::screen::{Cell, Color, Look, Tiles, flags};
 
 use crate::crt::{Crt, CrtMode, Curvature, Glow, Scanlines};
@@ -73,6 +74,16 @@ impl Font {
     /// For the 28-line mode, as a VGA's 400 lines hold 28 of 14.
     pub fn vga_8x14() -> Font {
         Font { height: 14, data: include_bytes!("../assets/fonts/vga_8x14.bin"), id: 0 }
+    }
+
+    /// The font for a screen this many rows high: 8x8 from 43 lines, as on
+    /// an EGA or VGA.
+    pub fn for_rows(rows: usize) -> Font {
+        match rows {
+            43.. => Font::vga_8x8(),
+            28 => Font::vga_8x14(),
+            _ => Font::vga_8x16(),
+        }
     }
 
     /// For 50-line modes.
@@ -314,6 +325,41 @@ impl<'a> Frame<'a> {
             tiles: None,
         }
     }
+}
+
+/// The terminal rows on view, `scroll` lines back from the live screen.
+pub fn terminal_rows(session: &Session, scroll: usize) -> Vec<&[Cell]> {
+    let sc = &session.term.screen;
+    let sb = sc.scrollback_len();
+    let top = sb - scroll.min(sb);
+    (top..top + sc.rows()).map(|i| if i < sb { sc.scrollback_line(i) } else { sc.row(i - sb) }).collect()
+}
+
+/// A RIP, IGS or SkyPix system's graphics, to draw under its screen.
+pub fn bbs_graphics(session: &Session) -> Option<Graphics<'_>> {
+    if let Some(igs) = session.term.igs() {
+        return Some(Graphics {
+            pixels: igs.pixels(),
+            width: igs.width(),
+            height: igs.height(),
+            palette: igs.palette(),
+        });
+    }
+    if let Some(sky) = session.term.skypix() {
+        return Some(Graphics {
+            pixels: sky.pixels(),
+            width: badterm_core::skypix::WIDTH,
+            height: badterm_core::skypix::HEIGHT,
+            palette: sky.palette(),
+        });
+    }
+    let rip = session.term.rip()?;
+    Some(Graphics {
+        pixels: rip.pixels(),
+        width: badterm_core::rip::WIDTH,
+        height: badterm_core::rip::HEIGHT,
+        palette: rip.palette(),
+    })
 }
 
 pub struct Renderer {

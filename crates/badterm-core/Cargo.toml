@@ -12,6 +12,21 @@ keywords.workspace = true
 categories = ["network-programming", "emulators", "parser-implementations"]
 rust-version.workspace = true
 
+[features]
+default = ["net"]
+# Connections of its own (TCP, TLS, SSH, modems), scripts and the update
+# check. Without it the crate builds for the web (see crates/badterm-web).
+net = [
+    "dep:russh",
+    "dep:ring",
+    "dep:rustls",
+    "dep:tokio",
+    "dep:tokio-rustls",
+    "dep:webpki-roots",
+    "dep:serialport",
+    "dep:rhai",
+]
+
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
@@ -19,16 +34,16 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 csv.workspace = true
-russh.workspace = true
-ring.workspace = true
-rustls.workspace = true
-tokio.workspace = true
-tokio-rustls.workspace = true
-webpki-roots.workspace = true
+russh = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 zmodem2.workspace = true
-serialport.workspace = true
+serialport = { workspace = true, optional = true }
 jxl-oxide.workspace = true
-rhai.workspace = true
+rhai = { workspace = true, optional = true }
 chrono.workspace = true
 ym2149.workspace = true
 ym2149-gist-replayer.workspace = true

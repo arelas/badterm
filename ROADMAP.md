@@ -157,6 +157,13 @@ The next things to do, in order.
 - [x] macOS builds back on (2026-12-12): the Mac runner was offline 2026-12-05 to 12-12, so 0.4.11 went out without a
       disk image; the macOS job is on again in `.forgejo/workflows/ci.yml`, and the next release has one
 
+## BadTerm for the web
+
+- [x] `<badterm-terminal>`, the terminal as an element for a BBS's own site, in WebAssembly: the same picture, SyncTERM sound,
+      ANSI music, mouse and ZMODEM as the desktop's (`crates/badterm-web`, 2026-12-15)
+- [ ] Try it in Safari and on real phones; hear it in Firefox
+- [ ] Built and offered for download with each release (CI only checks that it compiles, so far)
+
 ## Done (0.4.12): Color 64's logon readable
 
 Found by nuke (2026-12-09): BadTerm started C64 and C128 sessions in the upper case/graphics set, but Color 64 (7.37 and up)

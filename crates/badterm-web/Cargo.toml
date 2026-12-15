@@ -1,0 +1,26 @@
+[package]
+name = "badterm-web"
+description = "BadTerm for a web page: the same terminal, renderer and mixer, in WebAssembly"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+# Built by build.sh and hosted with a page, not a library to depend on.
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+# The renderer and mixer are the desktop app's own files (see src/lib.rs),
+# whose unit tests need the rest of the app and run there. This crate's are
+# in tests/.
+test = false
+bench = false
+doctest = false
+
+[dependencies]
+badterm-core = { path = "../badterm-core", version = "0.4.8", default-features = false }
+serde.workspace = true
+serde_json.workspace = true

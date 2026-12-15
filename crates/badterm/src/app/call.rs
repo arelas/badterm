@@ -610,7 +610,7 @@ impl App {
             }
             SaveFormat::Png => {
                 let mut r = Renderer::new(Font::vga_8x16(), sc.cols(), sc.rows());
-                let font = if Font::eight_only(sc.look.fonts[0]) { Font::vga_8x8() } else { Self::font_for(sc.rows()) };
+                let font = if Font::eight_only(sc.look.fonts[0]) { Font::vga_8x8() } else { Font::for_rows(sc.rows()) };
                 r.set_layout(font, self.cell_width(), sc.cols(), sc.rows());
                 let rows = terminal_rows(session, tab.scroll);
                 let look_rows = rows.len();
