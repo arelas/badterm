@@ -185,6 +185,8 @@ pub struct Terminal {
     pub syncterm: crate::syncterm::SyncTerm,
     /// The mouse reporting the BBS has asked for.
     pub mouse: crate::mouse::MouseModes,
+    /// The key reports the BBS has asked for (kitty's or CTerm's).
+    pub keys: crate::keyreport::KeyReports,
     /// `CSI ? 2004 h`: pasted text comes between `ESC [ 200 ~` and
     /// `ESC [ 201 ~`, so the BBS can tell it from typing.
     pub bracketed_paste: bool,
@@ -238,6 +240,7 @@ impl Terminal {
             dcs: Vec::new(),
             syncterm: Default::default(),
             mouse: Default::default(),
+            keys: Default::default(),
             bracketed_paste: false,
             private: 0,
             intermediate: 0,
@@ -792,6 +795,7 @@ impl Terminal {
             b'c' => {
                 self.screen.reset();
                 self.mouse = Default::default();
+                self.keys.reset();
                 self.bracketed_paste = false;
             }
             b'D' => self.screen.line_feed(),
@@ -959,14 +963,35 @@ impl Terminal {
                 }
                 return;
             }
+            // CTerm's own modes, asked after (`CSI = Ps $ p`).
+            if self.intermediate == b'$' && b == b'p' && self.private == b'=' {
+                let mode = self.params.first().copied().unwrap_or(0);
+                let reply = format!("\x1b[={mode};{}$y", self.keys.state(mode));
+                return self.replies.extend_from_slice(reply.as_bytes());
+            }
             log::debug!("unhandled CSI with intermediate {:?} {:?}", self.intermediate as char, b as char);
             return;
         }
         match self.private {
             0 => {}
+            // The kitty keyboard protocol.
+            which if b == b'u' => {
+                let reply = self.keys.kitty_request(which, &self.params);
+                return self.replies.extend_from_slice(&reply);
+            }
             b'?' if b == b'S' => return self.graphics_attributes(),
             b'?' => return self.dec_mode(b),
             b'=' if b == b'n' => return self.cterm_report(),
+            // CTerm's own modes: the key reports.
+            b'=' if b == b'h' || b == b'l' => {
+                for &mode in &self.params {
+                    match self.keys.set(mode, b == b'h') {
+                        Some(report) => self.replies.extend_from_slice(&report),
+                        None => log::debug!("unhandled CTerm mode {mode} {:?}", b as char),
+                    }
+                }
+                return;
+            }
             // CTerm's older way to load a font: the font's bytes follow.
             b'=' if b == b'{' => {
                 let slot = self.params.first().copied().unwrap_or(255).min(255) as u8;
@@ -981,7 +1006,8 @@ impl Terminal {
             }
             // CTerm Device Attributes: what this CTerm-like terminal can do.
             b'<' if b == b'c' && self.params.first().is_none_or(|&v| v == 0) => {
-                return self.replies.extend_from_slice(b"\x1b[<0;1;2;3;4;5;6;7c");
+                let keys = if self.keys.available { ";8" } else { "" };
+                return self.replies.extend_from_slice(format!("\x1b[<0;1;2;3;4;5;6;7{keys}c").as_bytes());
             }
             // XTVERSION (xterm's name-and-version report): who this terminal is. BadTerm answers Device
             // Attributes exactly as CTerm does, so this is how a BBS tells BadTerm from SyncTERM.
@@ -1550,6 +1576,51 @@ mod tests {
         assert_eq!(t.take_replies(), b"\x1b[=2;7;25;1003;1006n");
         t.feed(b"\x1b[?1003l\x1b[?1006l");
         assert!(!t.mouse.tracking());
+    }
+
+    #[test]
+    fn a_game_turns_key_reports_on_and_off() {
+        let mut t = term();
+        // A front end that can't tell a key coming up (none has said it can) promises nothing, and stays off.
+        t.feed(b"\x1b[<0c\x1b[=1h\x1b[=2h\x1b[=1$p");
+        assert_eq!(t.take_replies(), b"\x1b[<0;1;2;3;4;5;6;7c\x1b[=1;0$y");
+        assert!(!t.keys.on() && !t.keys.quiet());
+
+        t.keys.available = true;
+        t.feed(b"\x1b[<0c\x1b[=1$p\x1b[=4$p");
+        assert_eq!(t.take_replies(), b"\x1b[<0;1;2;3;4;5;6;7;8c\x1b[=1;2$y\x1b[=4;0$y");
+        // A key down as the game starts is told at once.
+        let enter = crate::kitty::KeyEvent { key: crate::kitty::key::ENTER, ..Default::default() };
+        assert!(t.keys.press(28, &enter).0.is_empty());
+        t.feed(b"\x1b[=1hgame");
+        assert_eq!(t.take_replies(), b"\x1b[=28K");
+        assert_eq!(line(&t, 0), "game", "and nothing of it is printed");
+        t.feed(b"\x1b[=1$p\x1b[=1l");
+        assert_eq!(t.take_replies(), b"\x1b[=1;1$y");
+        assert!(!t.keys.on());
+        // A reset turns them off too.
+        t.feed(b"\x1b[=1;2h");
+        assert!(t.keys.on() && t.keys.quiet());
+        t.feed(b"\x1bc");
+        assert!(!t.keys.on() && !t.keys.quiet() && t.keys.available);
+    }
+
+    #[test]
+    fn the_kitty_protocol_is_asked_for_and_given_back() {
+        // As a program looks for it: the question, and Device Attributes after it, which every terminal answers.
+        let mut t = term();
+        t.feed(b"\x1b[?u\x1b[c");
+        assert_eq!(t.take_replies(), CTERM_DA, "not there until the front end says so");
+        t.keys.available = true;
+        t.feed(b"\x1b[?u\x1b[c");
+        assert_eq!(t.take_replies(), [b"\x1b[?0u".as_slice(), CTERM_DA].concat());
+        t.feed(b"\x1b[>11u\x1b[?u\x1b[=4;2u\x1b[?u\x1b[<u\x1b[?u");
+        assert_eq!(t.take_replies(), b"\x1b[?11u\x1b[?15u\x1b[?0u");
+        // Saving and restoring the cursor is another thing.
+        t.feed(b"\x1b[5;7H\x1b[s\x1b[>1u\x1b[H\x1b[u");
+        assert_eq!((t.screen.cursor(), t.keys.kitty()), ((6, 4), 1));
+        t.feed(b"\x1bc");
+        assert_eq!(t.keys.kitty(), 0);
     }
 
     #[test]

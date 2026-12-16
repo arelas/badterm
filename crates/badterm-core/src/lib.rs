@@ -18,6 +18,8 @@ pub mod iff;
 pub mod igs;
 pub mod igs_sound;
 pub mod kermit;
+pub mod keyreport;
+pub mod kitty;
 pub mod modem;
 pub mod mouse;
 pub mod music;

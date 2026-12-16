@@ -550,9 +550,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                self.on_key(event_loop, &event)
-            }
+            WindowEvent::KeyboardInput { event, .. } => match event.state {
+                ElementState::Pressed => self.on_key(event_loop, &event),
+                ElementState::Released => self.key_up(&event),
+            },
+            WindowEvent::Focused(false) => self.keys_up(),
             WindowEvent::CursorMoved { position, .. } => self.on_mouse_move(position.x, position.y),
             WindowEvent::MouseInput { state, button, .. } => self.on_mouse_button(button, state),
             WindowEvent::MouseWheel { delta, .. } => {

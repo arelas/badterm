@@ -111,6 +111,8 @@ The next things to do, in order.
 - [x] CTerm's loadable fonts, and xterm mouse reporting (9, 1000, 1002,
       1003, 1006, 1016)
 - [x] CTerm's built-in code-page fonts (IDs 1-31), and bracketed paste
+- [x] Held keys for games: the kitty keyboard protocol, and the physical key
+      reports of CTerm's development version
 - [x] Typing, pasting and copying in the code page the BBS's font is in (all 31)
 - [x] More fonts: CP437 8x14 (80x28), `.fnt`/`.psf` files; Amiga fonts in
       8-line modes

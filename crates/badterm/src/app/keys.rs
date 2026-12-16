@@ -4,6 +4,8 @@
 use super::call::Slot;
 use super::*;
 use crate::hotkeys::label as hk;
+use crate::keycodes::Told;
+use badterm_core::kitty::Encoded;
 
 /// The font files in the fonts folder, by name, in order.
 fn font_files(dir: &std::path::Path) -> Vec<String> {
@@ -31,6 +33,9 @@ impl App {
             && let PhysicalKey::Code(code) = event.physical_key
             && self.hotkey(event_loop, code)
         {
+            return self.request_redraw();
+        }
+        if self.typing() && self.key_down(event, mods) {
             return self.request_redraw();
         }
         let Some(key) = input::translate(event) else { return };
@@ -81,6 +86,73 @@ impl App {
         // With no call and the dialer closed (the idle screen), only the
         // hotkeys do anything.
         self.request_redraw();
+    }
+
+    /// Whether keys go to the BBS on screen: nothing of BadTerm's own is in
+    /// front, and the call is up.
+    fn typing(&self) -> bool {
+        let mine = self.confirm_exit
+            || self.help_open
+            || self.settings_open
+            || self.art_picker.is_some()
+            || self.art.is_some()
+            || self.dialer_open;
+        !mine
+            && self.tab().is_some_and(|t| {
+                t.login.is_none()
+                    && t.save_prompt.is_none()
+                    && t.upload_prompt.is_none()
+                    && t.download_prompt.is_none()
+                    && t.session.transfer().is_none()
+                    && t.scroll == 0
+                    && t.session.state == State::Connected
+            })
+    }
+
+    /// Note a key going down, and send what the BBS asked to hear of it.
+    /// True when that is all there is to send; otherwise the key types as
+    /// ever.
+    fn key_down(&mut self, event: &KeyEvent, mods: Mods) -> bool {
+        // Scrolling back and pasting stay BadTerm's own.
+        if mods.shift && matches!(input::translate(event), Some(Key::PageUp | Key::Insert)) {
+            return false;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else { return false };
+        let session = &mut tab.session;
+        let told = Told::new(event, mods, &session.term.keys);
+        let (mut bytes, encoded) = session.term.keys.press(told.code, &told.event());
+        let all = encoded != Encoded::Usual;
+        if let Encoded::Bytes(b) = encoded {
+            bytes.extend(b);
+        }
+        if !bytes.is_empty() {
+            session.term.interrupt();
+            session.send(&bytes);
+        }
+        if all && !told.is_modifier() {
+            self.selection = None;
+        }
+        all
+    }
+
+    /// A key came up. The call it went down in hears of it, whatever is in
+    /// front now.
+    pub(super) fn key_up(&mut self, event: &KeyEvent) {
+        let mods = Mods::from(self.mods);
+        for tab in &mut self.tabs {
+            let told = Told::new(event, mods, &tab.session.term.keys);
+            let bytes = tab.session.term.keys.release(told.code, &told.event());
+            tab.session.send(&bytes);
+        }
+    }
+
+    /// The window lost the keyboard: a key held as it went is up, to every
+    /// call, or a game would go on turning.
+    pub(super) fn keys_up(&mut self) {
+        for tab in &mut self.tabs {
+            let bytes = tab.session.term.keys.release_all();
+            tab.session.send(&bytes);
+        }
     }
 
     pub(super) fn dialer_key(&mut self, key: Key, mods: Mods) {

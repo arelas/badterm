@@ -33,6 +33,7 @@ impl App {
             None => entry.screen_mode(),
         };
         let mut session = Session::new(entry, cols as usize, rows as usize, config);
+        session.term.keys.available = true;
         session.term.music_on_csi_m = self.settings.music == Music::All;
         session.term.music_enabled = self.settings.music != Music::Off;
         session.term.syncterm.cache_dir = Some(self.paths.bbs_cache.join(cache_folder(&session.entry)));

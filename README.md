@@ -121,6 +121,19 @@ fonts and colors of a host terminal.
   feature query `ESC _ SyncTERM:Q;CacheAppend ESC \` with `ESC [ = 7 ; 102 ;
   1 n` (0.4.14 takes the pieces but says nothing; a BBS can tell it by its
   XTVERSION). Other terminals ignore both.
+- **Held keys, for games**: a BBS can ask to be told when a key goes down
+  and when it comes up, so holding an arrow steers for as long as it's held
+  instead of at the keyboard's repeat rate. A game turns this on as it
+  starts and off as it ends; at all other times keys are sent, and repeat,
+  as they always have. It can ask in two ways, both described by others:
+  the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/),
+  all of it (press, repeat and release, alternate keys, every key as a
+  code, the text with it, and serials; `ESC [ ? u` asks whether it's there),
+  or the physical key reports of SyncTERM's development version
+  (`ESC [ = 1 h`; item 8 in the answer to `ESC [ < 0 c`). Caps Lock and Num
+  Lock being on isn't reported, as BadTerm isn't told of it. Every key is
+  let up when the window loses the keyboard. BadTerm's hotkeys,
+  `Shift-PgUp` and `Shift-Ins` stay its own.
 - **AVATAR** (AVT/0 and AVT/0+), the compact codes of Opus, Maximus and
   other FidoNet-era BBSes, alongside ANSI: set the entry's emulation to
   Avatar

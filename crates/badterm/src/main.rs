@@ -16,6 +16,7 @@ mod console;
 mod crt;
 mod hotkeys;
 mod input;
+mod keycodes;
 #[cfg(target_os = "macos")]
 mod macos_urls;
 mod macros;
