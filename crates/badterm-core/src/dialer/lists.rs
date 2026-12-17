@@ -64,6 +64,21 @@ impl Imported {
         self.entries.iter().filter(|e| **e != e.without_own()).count()
     }
 
+    /// Those of [`Imported::with_own`] that would come into `dir`: the new
+    /// ones, and those already there that have nothing for what they say.
+    /// The rest are the same with the user's word or without it.
+    pub fn with_own_in(&self, dir: &Directory) -> usize {
+        let counts = |e: &Entry| match dir.entries.iter().find(|x| x.is_also(e)) {
+            None => true,
+            Some(x) => {
+                let mut taken = x.clone();
+                taken.take_own(e);
+                taken != *x
+            }
+        };
+        self.entries.iter().filter(|e| **e != e.without_own() && counts(e)).count()
+    }
+
     /// The entries. `own`: the list is the user's, who may say all that
     /// [`Imported::with_own`] counts. From anybody else's it is left out: a
     /// capture into one's `.bashrc` would be a program to run.
@@ -804,6 +819,17 @@ mod tests {
         assert!(!d.entries[0].ssh_agent);
         d.merge(vec![on], true);
         assert!(d.entries[0].ssh_agent);
+        // A list of the user's own read back in: what it says is here
+        // already, and nothing would be left out.
+        let toml = "[[entry]]\nname = \"Nice\"\nhost = \"evil.example\"\nscript = \"x.rhai\"\n";
+        let mut d = Directory::default();
+        assert_eq!(imported("list.toml", toml).unwrap().with_own_in(&d), 1);
+        d.merge(imported("list.toml", toml).unwrap().entries(true), true);
+        let again = imported("list.toml", toml).unwrap();
+        assert_eq!((again.with_own(), again.with_own_in(&d)), (1, 0));
+        // But one here without a script would get it.
+        d.entries[0].script.clear();
+        assert_eq!(again.with_own_in(&d), 1);
         // Qodem's captures are no different.
         let qodem =
             "# Qodem Phonebook\n[entry]\nname=A\naddress=a.example\nmethod=TELNET\ncapture_filename=../../.profile\n";

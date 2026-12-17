@@ -1107,15 +1107,18 @@ fn import_with(paths: &Paths, file: &std::path::Path, own: bool, store: &dyn Sto
         anyhow::bail!(problem);
     }
     let list = dialer::import(file)?;
-    let (left_out, with_own) = (list.left_out.clone(), list.with_own());
+    let (left_out, with_own) = (list.left_out.clone(), list.with_own_in(&dir));
     let done = dir.merge(list.entries(own), own);
-    if let Err(e) = secrets::migrate(&mut dir, store) {
-        log::warn!("keychain unavailable: {e}");
-    }
+    let keychain = secrets::migrate(&mut dir, store);
     dir_file.save(&mut dir).context("saving the dialing directory")?;
     let mut msg = dialer_ui::import_message(&done, &dir, &left_out, if own { 0 } else { with_own });
     if !own && with_own > 0 {
         msg.push_str(" If the list is your own, --mine keeps it.");
+    }
+    // Said here, in the user's words, not as a line of the log.
+    if let Err(e) = keychain {
+        log::info!("keychain unavailable: {e}");
+        msg.push_str(" No keychain is available, so the passwords are kept in the directory file.");
     }
     Ok(msg)
 }
@@ -1191,6 +1194,15 @@ mod cli_tests {
         std::fs::remove_file(&p.directory).unwrap();
         let said = import_with(&p, &list, true, &store).unwrap();
         assert!(!said.contains("--mine"), "{said}");
+        // Again, and without --mine: nothing would be left out that is not
+        // here already.
+        let said = import_with(&p, &list, false, &store).unwrap();
+        assert_eq!(said, "Imported 0 new entries (1 already present).");
+        // Without a keychain, it says where the passwords are.
+        std::fs::remove_file(&p.directory).unwrap();
+        let broken = Memory { broken: true, ..Memory::default() };
+        let said = import_with(&p, &list, true, &broken).unwrap();
+        assert!(said.ends_with("No keychain is available, so the passwords are kept in the directory file."), "{said}");
         let e = &Directory::load(&p.directory).unwrap().entries[0];
         assert_eq!((e.capture, e.capture_file.as_str()), (true, "~/.bashrc"));
         std::fs::remove_dir_all(&dir).unwrap();

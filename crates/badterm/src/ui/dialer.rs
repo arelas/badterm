@@ -740,7 +740,11 @@ impl DialerUi {
                     for e in &gone {
                         secrets::forget(e, dir, &*self.secrets);
                     }
-                    self.show_message(format!("The import is undone: {} entries are gone again.", gone.len()));
+                    let gone = match gone.len() {
+                        1 => "1 entry is".to_string(),
+                        n => format!("{n} entries are"),
+                    };
+                    self.show_message(format!("The import is undone: {gone} gone again."));
                     return Action::Changed;
                 }
             }
@@ -978,7 +982,7 @@ impl DialerUi {
     /// whether it is the user's own.
     pub fn import(&mut self, path: &Path, dir: &mut Directory) -> Action {
         match dialer::import(path) {
-            Ok(list) if list.with_own() > 0 => {
+            Ok(list) if list.with_own_in(dir) > 0 => {
                 self.mode = Mode::ConfirmOwn(Box::new(list));
                 Action::None
             }
@@ -991,7 +995,7 @@ impl DialerUi {
     }
 
     fn merge(&mut self, list: Imported, own: bool, dir: &mut Directory) -> Action {
-        let (left_out, with_own) = (list.left_out.clone(), list.with_own());
+        let (left_out, with_own) = (list.left_out.clone(), list.with_own_in(dir));
         let done = dir.merge(list.entries(own), own);
         let msg = import_message(&done, dir, &left_out, if own { 0 } else { with_own });
         self.mode = Mode::Imported(msg, done);
@@ -1248,7 +1252,7 @@ impl DialerUi {
                 None
             }
             Mode::ConfirmOwn(list) => {
-                let n = list.with_own();
+                let n = list.with_own_in(dir);
                 let msg = format!(
                     "{n} of its entries say where files go or what runs: captures, folders, scripts, keys, macros. \
                      Keep that? Only for a list of your own."
@@ -1481,10 +1485,10 @@ fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
 /// what was left out and why.
 pub fn import_message(done: &Merged, dir: &Directory, left_out: &[(String, String)], dropped: usize) -> String {
     let added = done.added.len();
-    let mut msg = match (added, done.present.len()) {
-        (1, 0) => "Imported 1 new entry.".to_string(),
-        (n, 0) => format!("Imported {n} new entries."),
-        (n, present) => format!("Imported {n} new entries ({present} already present)."),
+    let new = if added == 1 { "1 new entry".to_string() } else { format!("{added} new entries") };
+    let mut msg = match done.present.len() {
+        0 => format!("Imported {new}."),
+        present => format!("Imported {new} ({present} already present)."),
     };
     let groups: Vec<&str> =
         done.added.iter().filter_map(|id| dir.position(id)).map(|i| dir.entries[i].group.trim()).collect();
@@ -1492,7 +1496,7 @@ pub fn import_message(done: &Merged, dir: &Directory, left_out: &[(String, Strin
         msg.push_str(&format!(" They are in the group \"{g}\" (G)."));
     }
     if dropped > 0 {
-        msg.push_str(&format!(" What {dropped} of them said about files and scripts was left out."));
+        msg.push_str(&format!(" What {dropped} of them said about files, keys and scripts was left out."));
     }
     if let [first, rest @ ..] = left_out {
         let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
@@ -1844,6 +1848,20 @@ mod tests {
         assert!(ui.status_help().contains("G The whole group"));
         assert!(matches!(key(&mut ui, &mut d, Key::Char('g')), Action::Changed));
         assert_eq!(d.entries, before.entries);
+
+        // One board, then one more and the same again: "entry", not "entries".
+        let one = files.join("one.lst");
+        std::fs::write(&one, "[Board 1]\n\tAddress=b1.example\n").unwrap();
+        ui.import(&one, &mut d);
+        key(&mut ui, &mut d, Key::Char('u'));
+        let Mode::Message(msg) = &ui.mode else { panic!() };
+        assert_eq!(msg, "The import is undone: 1 entry is gone again.");
+        ui.import(&one, &mut d);
+        key(&mut ui, &mut d, Key::Enter);
+        std::fs::write(&one, "[Board 1]\n\tAddress=b1.example\n[Board 2]\n\tAddress=b2.example\n").unwrap();
+        ui.import(&one, &mut d);
+        let Mode::Imported(msg, _) = &ui.mode else { panic!() };
+        assert!(msg.starts_with("Imported 1 new entry (1 already present)."), "{msg}");
         std::fs::remove_dir_all(&files).unwrap();
     }
 
