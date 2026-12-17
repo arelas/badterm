@@ -20,6 +20,9 @@ pub const CHANNELS: usize = 16;
 /// The first channel the BBS may queue sound on; 0 is ANSI music, 1
 /// sound effects (RIP), which are the terminal's own.
 pub const FIRST_APC_CHANNEL: usize = 2;
+/// RIP's sound effects (`$BEEP$` and the rest): SyncTERM's own effects
+/// stream, at -12 dB as the BBS's channels are.
+pub const EFFECTS_CHANNEL: usize = 1;
 /// APC channels start at -12 dB.
 pub const BASE_DB: f32 = -12.0;
 /// Longer sounds are cut off (ten minutes).
@@ -385,8 +388,14 @@ impl Shape {
 /// sound the same; the ends are softened over a few zero crossings so
 /// they don't click.
 fn synth(shape: Shape, hz: f64, frames: usize) -> Vec<i16> {
+    stereo(&wave(shape, hz, frames, true))
+}
+
+/// One channel of [`synth`]'s tone, its ends softened if `soften_ends`
+/// (`WAVE_SHAPE_NO_CLEAN` is without).
+fn wave(shape: Shape, hz: f64, frames: usize, soften_ends: bool) -> Vec<i16> {
     if hz <= 0.0 || shape == Shape::Silence {
-        return vec![0; frames * 2];
+        return vec![0; frames];
     }
     use std::f64::consts::{PI, TAU};
     let inc = TAU * hz / RATE as f64;
@@ -420,8 +429,69 @@ fn synth(shape: Shape, hz: f64, frames: usize) -> Vec<i16> {
             }
         })
         .collect();
-    soften(&mut mono, hz);
+    if soften_ends {
+        soften(&mut mono, hz);
+    }
+    mono
+}
+
+/// The same on both sides.
+fn stereo(mono: &[i16]) -> Vec<i16> {
     mono.iter().flat_map(|&v| [v, v]).collect()
+}
+
+/// A sine sweeping from `start` Hz to `end` over `frames`, from `phase`,
+/// as SyncTERM's RIP sounds make it (ripper.c `sweep`, at -12 dB; its rising
+/// sweep starts below zero, as SyncTERM's does). Returns the phase it ends at.
+fn sweep(phase: f64, start: f64, end: f64, frames: usize, out: &mut Vec<i16>) -> f64 {
+    use std::f64::consts::TAU;
+    let k = TAU / RATE as f64;
+    let (pc0, dpc) = if start < end {
+        (-k * start, k * (end - start) / frames as f64)
+    } else {
+        (k * start, -k * (start - end) / frames as f64)
+    };
+    let mut phase = phase;
+    for i in 0..frames {
+        phase += pc0 + i as f64 * dpc;
+        if phase > TAU {
+            phase -= TAU;
+        }
+        out.push((phase.sin() * 8192.0) as i16);
+    }
+    phase
+}
+
+/// RIP's sound effects (`$BEEP$`, `$BLIP$`, `$ALARM$`, `$MUSIC$`, `$PHASER$`,
+/// `$REVPHASER$`), as SyncTERM plays them (ripper.c `rv_sound`), for
+/// [`EFFECTS_CHANNEL`]; None for any other name.
+pub fn rip_effect(name: &str) -> Option<Pcm> {
+    let frames = |ms: usize| ms * RATE as usize / 1000;
+    let tone = |hz: f64, ms: usize| wave(Shape::Sine, hz, frames(ms), true);
+    let mut mono = Vec::new();
+    match name {
+        "BEEP" => mono = tone(1000.0, 75),
+        "BLIP" => mono = wave(Shape::Sine, 50.0, frames(25), false),
+        "ALARM" => {
+            for _ in 0..3 {
+                mono.extend(tone(320.0, 200));
+                mono.extend(tone(160.0, 425));
+            }
+        }
+        // Four warbles, 360 ms in all.
+        "MUSIC" => {
+            let mut phase = 0.0;
+            for _ in 0..4 {
+                phase = sweep(phase, 1300.0, 700.0, 3086, &mut mono);
+                phase = sweep(phase, 700.0, 850.0, 442, &mut mono);
+                phase = sweep(phase, 850.0, 1300.0, 440, &mut mono);
+            }
+        }
+        "PHASER" => _ = sweep(0.0, 2500.0, 50.0, 10760, &mut mono),
+        "REVPHASER" => _ = sweep(0.0, 50.0, 2500.0, 10760, &mut mono),
+        _ => return None,
+    }
+    Some(stereo(&mono).into())
 }
 
 /// `xptone_makewave`'s click prevention: drop the last partial wave and
@@ -746,6 +816,8 @@ fn decode_aiff(d: &[u8]) -> Option<(u32, usize, Vec<f32>)> {
 fn decode_voc(d: &[u8]) -> Option<(u32, usize, Vec<f32>)> {
     let mut at = u16le(d, 20)? as usize;
     let (mut rate, mut channels, mut bits) = (0u32, 1usize, 8u16);
+    // Block 8's codec, for the block 1 after it.
+    let mut extended = None;
     let mut samples = Vec::new();
     while let Some(&kind) = d.get(at) {
         if kind == 0 {
@@ -756,14 +828,31 @@ fn decode_voc(d: &[u8]) -> Option<(u32, usize, Vec<f32>)> {
         at += 4 + size;
         let pcm = match kind {
             // Sound data: a time constant and a codec (0: 8-bit unsigned).
+            // After a block 8, its own time constant and codec are ignored.
             1 => {
-                if rate == 0 {
-                    rate = 1_000_000 / (256 - *body.first()? as u32);
-                }
-                (*body.get(1)? == 0).then(|| body.get(2..)).flatten()
+                let codec = match extended.take() {
+                    Some(codec) => codec,
+                    None => {
+                        if rate == 0 {
+                            rate = 1_000_000 / (256 - *body.first()? as u32);
+                        }
+                        *body.get(1)?
+                    }
+                };
+                (codec == 0).then(|| body.get(2..)).flatten()
             }
             // More of the same.
             2 => Some(body),
+            // Extended (how stereo and high rates are written): a time
+            // constant of 65536 - 256000000 / (channels * rate), a codec, and
+            // 1 for stereo; for the block 1 that follows.
+            8 => {
+                channels = if *body.get(3)? == 1 { 2 } else { 1 };
+                let tc = u16le(body, 0)? as u32;
+                rate = 256_000_000 / (channels as u32 * (65_536 - tc));
+                extended = Some(*body.get(2)?);
+                None
+            }
             // The newer header: rate, bits, channels, codec (0 or 4).
             9 => {
                 rate = u32le(body, 0)?;
@@ -891,6 +980,37 @@ mod tests {
         aiff.extend([0x40, 0x00, 0xC0, 0x00]);
         assert_eq!(&decode(&aiff).unwrap().wait()[..], &[16384, 16384, -16384, -16384]);
         assert!(decode(b"not a sound").is_none());
+    }
+
+    #[test]
+    fn a_stereo_voc_with_the_extended_block_plays_at_its_rate() {
+        // As ffmpeg and Creative's tools write stereo: block 8 (the real
+        // time constant, 65536 - 256000000 / (2 * 44100), 8-bit, stereo),
+        // then a block 1 whose own time constant (233: 43478 Hz, mono) is
+        // to be ignored, then more data in a block 2.
+        let mut voc = b"Creative Voice File\x1a\x1a\x00\x14\x01\x1f\x11".to_vec();
+        voc.extend([8, 4, 0, 0]);
+        voc.extend(62634u16.to_le_bytes());
+        voc.extend([0, 1]);
+        // Left loud, right quiet, 100 frames in all.
+        let frames = |n: usize| (0..n).flat_map(|_| [255u8, 128]).collect::<Vec<u8>>();
+        voc.extend([1, 2 + 120, 0, 0, 233, 0]);
+        voc.extend(frames(60));
+        voc.extend([2, 80, 0, 0]);
+        voc.extend(frames(40));
+        voc.push(0);
+        let pcm = decode(&voc).unwrap().wait().clone();
+        // 44107 Hz played at 44100: still 100 stereo frames, not 200.
+        assert!((99..=100).contains(&(pcm.len() / 2)), "{} frames", pcm.len() / 2);
+        // Both channels kept apart: left loud, right silent.
+        assert!(pcm.chunks(2).take(98).all(|f| f[0] > 30000 && f[1] == 0), "{:?}", &pcm[..8]);
+        // A mono VOC with no block 8 still takes block 1's own rate.
+        let mut mono = b"Creative Voice File\x1a\x1a\x00\x0a\x01\x29\x11".to_vec();
+        mono.extend([1, 2 + 100, 0, 0, 156, 0]);
+        mono.extend([255u8; 100]);
+        let pcm = decode(&mono).unwrap().wait().clone();
+        // 1 MHz / (256 - 156) = 10 kHz: 100 samples are 441 frames.
+        assert!((440..=442).contains(&(pcm.len() / 2)), "{} frames", pcm.len() / 2);
     }
 
     #[test]

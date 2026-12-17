@@ -22,6 +22,9 @@ pub struct LoginPrompt {
     pub keychain: bool,
     /// A RIPscrip text variable's question, not a login.
     pub rip: bool,
+    /// The answer the BBS offered, untouched and shown selected: typing
+    /// replaces it.
+    pub fresh: bool,
 }
 
 pub enum LoginAction {
@@ -42,6 +45,7 @@ impl LoginPrompt {
             remember: false,
             keychain,
             rip: false,
+            fresh: false,
         }
     }
 
@@ -57,6 +61,7 @@ impl LoginPrompt {
             remember: false,
             keychain: false,
             rip: true,
+            fresh: !q.value.is_empty(),
         }
     }
 
@@ -66,6 +71,20 @@ impl LoginPrompt {
             Key::Escape => return LoginAction::Cancel,
             Key::Tab if self.can_remember => self.remember = !self.remember,
             _ => {
+                // The BBS's answer, selected: a letter typed replaces it,
+                // Backspace or Delete clears it; anything else keeps it.
+                if std::mem::take(&mut self.fresh) {
+                    match key {
+                        Key::Char(c) if !mods.ctrl && !c.is_control() => self.field.value.clear(),
+                        Key::Backspace | Key::Delete => {
+                            self.field.value.clear();
+                            self.field.cursor = 0;
+                            return LoginAction::None;
+                        }
+                        _ => {}
+                    }
+                    self.field.cursor = self.field.cursor.min(self.field.value.chars().count());
+                }
                 self.field.handle_key(key, mods);
             }
         }
@@ -92,6 +111,12 @@ impl LoginPrompt {
         }
         text(s, x + 3, row, w - 6, &truncate(&self.question, w - 6), t.window_text.fg(), t.window_text.bg());
         let cursor = self.field.draw(s, x + 3, row + 1, w - 6, !self.echo, t.input.fg(), t.input.bg());
+        if self.fresh {
+            // Selected: in the field's colors the other way round.
+            let start = (self.field.cursor + 1).saturating_sub(w - 6);
+            let shown: String = self.field.value.chars().skip(start).take(w - 6).collect();
+            text(s, x + 3, row + 1, shown.chars().count(), &shown, t.input.bg(), t.input.fg());
+        }
         row += 3;
         if self.can_remember {
             let mark = if self.remember { 'x' } else { ' ' };
@@ -101,7 +126,8 @@ impl LoginPrompt {
             spot(x + 3, row, w - 6, Key::Tab);
             row += 1;
         }
-        key_line(s, x + 3, row, w - 6, "Enter log in   Esc cancel", t.keys, t.window_text);
+        let keys = if self.rip { "Enter answer   Esc cancel" } else { "Enter log in   Esc cancel" };
+        key_line(s, x + 3, row, w - 6, keys, t.keys, t.window_text);
         cursor
     }
 }
@@ -121,6 +147,7 @@ pub mod tests {
             remember: false,
             keychain: true,
             rip: false,
+            fresh: false,
         }
     }
 
@@ -140,5 +167,42 @@ pub mod tests {
         let mut p = sample(false);
         p.handle_key(Key::Tab, m);
         assert!(!p.remember);
+    }
+
+    #[test]
+    fn a_rip_question_is_answered_over_its_default() {
+        let m = Mods::default();
+        let q = badterm_core::rip::Question {
+            name: "CITY".into(),
+            prompt: "Which city are you in?".into(),
+            value: "Toledo".into(),
+            width: 20,
+        };
+        let answer = |keys: &[Key]| {
+            let mut p = LoginPrompt::rip_question(&q, "The BBS");
+            for &k in keys {
+                p.handle_key(k, m);
+            }
+            match p.handle_key(Key::Enter, m) {
+                LoginAction::Answer(a) => a,
+                _ => panic!("no answer"),
+            }
+        };
+        // The BBS's answer is taken as it is, or typed over, as a selected
+        // default is; moving into it first keeps it.
+        assert_eq!(answer(&[]), "Toledo");
+        assert_eq!(answer(&[Key::Char('Z'), Key::Char('a')]), "Za");
+        assert_eq!(answer(&[Key::Backspace]), "");
+        assert_eq!(answer(&[Key::End, Key::Char('!')]), "Toledo!");
+        assert_eq!(answer(&[Key::Left, Key::Backspace]), "Toleo");
+        // It says what Enter does here: answers.
+        let mut s = Screen::new(80, 25, 0);
+        LoginPrompt::rip_question(&q, "The BBS").draw(&mut s);
+        let shown: Vec<String> = (0..25).map(|y| Screen::row_text(s.row(y))).collect();
+        assert!(shown.iter().any(|l| l.contains("Enter answer")), "{shown:#?}");
+        assert!(!shown.iter().any(|l| l.contains("log in")));
+        let mut s = Screen::new(80, 25, 0);
+        sample(false).draw(&mut s);
+        assert!((0..25).any(|y| Screen::row_text(s.row(y)).contains("Enter log in")));
     }
 }

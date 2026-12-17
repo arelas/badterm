@@ -180,6 +180,8 @@ pub struct MouseRegion {
     pub y1: usize,
     /// Show the area inverted while it is clicked.
     pub invert: bool,
+    /// How far round the area it is inverted too: a button's bevel.
+    pub edge: usize,
     /// Clicked, it first makes the text window full-screen and clear.
     pub clear: bool,
     /// A button's key: typed, it sends `text` (255: any key).
@@ -294,16 +296,23 @@ pub struct Rip {
     /// User text variables, the saved ones read in once.
     vars: std::collections::BTreeMap<String, String>,
     vars_loaded: bool,
-    /// Where the graphics were last clicked, for `$X$` and the like.
+    /// Where the graphics were clicked, while what the click sends is
+    /// filled in (`$X$` and the like); otherwise they say where the pointer
+    /// is.
     mouse: Option<(usize, usize)>,
+    /// The mouse pointer on the graphics, where it was last seen.
+    pointer: (usize, usize),
+    /// A click held down: on a mouse area (shown inverted while it is held,
+    /// if it inverts), or None inside for a query waiting for a click.
+    held: Option<Option<MouseRegion>>,
     /// A query to answer when the graphics are clicked outside buttons.
     deferred: Option<Vec<u8>>,
     /// A question for the user (taken by [`Rip::take_question`]), and what
     /// to do with the answer.
     question: Option<Question>,
     pending: Option<Pending>,
-    /// `$BEEP$` and the other sounds: ring the bell.
-    pub bell: bool,
+    /// `$BEEP$` and the other sounds, for the effects channel.
+    pub audio: Vec<crate::audio::AudioOp>,
     /// `ESC [ 1 !` turns RIP off (lines are text), `ESC [ 2 !` back on.
     pub enabled: bool,
     /// Buttons' hot keys work (`$HKEYON$`, `$HKEYOFF$`).
@@ -404,10 +413,12 @@ impl Default for Rip {
             vars: Default::default(),
             vars_loaded: false,
             mouse: None,
+            pointer: (0, 0),
+            held: None,
             deferred: None,
             question: None,
             pending: None,
-            bell: false,
+            audio: Vec::new(),
             enabled: true,
             hotkeys: true,
             last: 0,
@@ -438,20 +449,96 @@ impl Rip {
         &self.regions
     }
 
-    /// A click on the canvas at (x, y): what it sends, with its text
-    /// variables filled in. A mouse region's command, or else a query
-    /// waiting for a click (`1 ESC`, modes 1 and 2). None if nothing, or if
-    /// the user must answer a question first (see [`Rip::take_question`]).
+    /// A click on the canvas at (x, y), down and up at once: what it
+    /// sends (see [`Rip::up`]).
     pub fn press(&mut self, s: &mut Screen, x: usize, y: usize, io: &mut Io) -> Option<Vec<u8>> {
-        self.mouse = Some((x, y));
-        if self.region_at(x, y).is_some_and(|r| r.clear) {
-            // The area asks for a full, clear text window before it sends.
-            self.text_window = (0, 0, COLS - 1, ROWS - 1);
-            s.set_scroll_region(0, s.rows() - 1);
-            self.action(s, "ETW");
+        if !self.down(x, y) {
+            return None;
         }
-        let text = self.click(x, y).or_else(|| self.deferred.clone())?;
-        self.expand_or_ask(s, text, io)
+        self.up(s, Some((x, y)), io)
+    }
+
+    /// The mouse button went down on the canvas at (x, y). A mouse area
+    /// there that inverts is shown inverted until it comes up, as in
+    /// RIPterm and SyncTERM. True if letting go can send something: an area
+    /// is there, or a query waits for a click (`1 ESC`, modes 1 and 2).
+    pub fn down(&mut self, x: usize, y: usize) -> bool {
+        self.let_go();
+        let area = self.region_at(x, y).cloned();
+        if area.is_none() && self.deferred.is_none() {
+            return false;
+        }
+        if let Some(r) = area.as_ref().filter(|r| r.invert) {
+            self.invert_area(r);
+        }
+        self.held = Some(area);
+        true
+    }
+
+    /// The mouse button came up, at (x, y) on the canvas or off it (None):
+    /// what the click sends, with its text variables filled in. A mouse
+    /// area's command, if it comes up on the area it went down on (sliding
+    /// off it is how to change your mind), or else the query waiting for a
+    /// click. None if nothing, or if the user must answer a question first
+    /// (see [`Rip::take_question`]).
+    pub fn up(&mut self, s: &mut Screen, at: Option<(usize, usize)>, io: &mut Io) -> Option<Vec<u8>> {
+        let area = self.let_go()?;
+        let (x, y) = at?;
+        let text = match area {
+            Some(r) if (r.x0..=r.x1).contains(&x) && (r.y0..=r.y1).contains(&y) => {
+                if r.clear {
+                    // The area asks for a full, clear text window before it
+                    // sends.
+                    self.text_window = (0, 0, COLS - 1, ROWS - 1);
+                    s.set_scroll_region(0, s.rows() - 1);
+                    self.action(s, "ETW");
+                }
+                r.text
+            }
+            Some(_) => return None,
+            None => self.deferred.clone()?,
+        };
+        self.mouse = Some((x, y));
+        let out = self.expand_or_ask(s, text, io);
+        self.mouse = None;
+        out
+    }
+
+    /// Where the mouse pointer is on the canvas, for `$X$`, `$Y$` and the
+    /// like.
+    pub fn pointer(&mut self, x: usize, y: usize) {
+        self.pointer = (x.min(WIDTH - 1), y.min(HEIGHT - 1));
+    }
+
+    /// A held click let go of: its area drawn back as it was.
+    fn let_go(&mut self) -> Option<Option<MouseRegion>> {
+        let held = self.held.take()?;
+        if let Some(r) = held.as_ref().filter(|r| r.invert) {
+            self.invert_area(r);
+        }
+        Some(held)
+    }
+
+    /// The mouse areas taken away (one held is drawn back first, and its
+    /// click does nothing).
+    fn kill_regions(&mut self) {
+        self.let_go();
+        self.regions.clear();
+    }
+
+    /// An area (and its button's bevel) in the opposite colors: each
+    /// palette entry n as 15 - n, as SyncTERM inverts it.
+    fn invert_area(&mut self, r: &MouseRegion) {
+        let (x0, y0) = (r.x0.saturating_sub(r.edge), r.y0.saturating_sub(r.edge));
+        let (x1, y1) = ((r.x1 + r.edge).min(WIDTH - 1), (r.y1 + r.edge).min(HEIGHT - 1));
+        for y in y0..=y1 {
+            for x in x0..=x1.max(x0) {
+                if x < WIDTH && y < HEIGHT {
+                    self.pixels[y * WIDTH + x] ^= 0x0F;
+                }
+            }
+        }
+        self.dirty = true;
     }
 
     pub fn has_question(&self) -> bool {
@@ -537,7 +624,11 @@ impl Rip {
             {
                 let name = String::from_utf8_lossy(&text[i + 1..i + 1 + len]).to_ascii_uppercase();
                 if crate::ripvars::is_name(&name) {
-                    let value = match crate::ripvars::builtin(&name, self.mouse) {
+                    // A click's own place and button while what it sends is
+                    // filled in; the pointer otherwise.
+                    let (x, y) = self.mouse.unwrap_or(self.pointer);
+                    let buttons = if self.mouse.is_some() || self.held.is_some() { 1 } else { 0 };
+                    let value = match crate::ripvars::builtin(&name, (x, y, buttons)) {
                         Some(v) => Some(v),
                         None if self.action(s, &name) => Some(String::new()),
                         None => self.vars.get(&name).cloned(),
@@ -571,8 +662,22 @@ impl Rip {
                 s.fill_rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, Cell { ch: b' ', link: 0, ..s.pen });
                 s.move_to(x0, y0);
             }
-            "MKILL" => self.regions.clear(),
-            "BEEP" | "BLIP" | "MUSIC" | "ALARM" | "PHASER" | "REVPHASER" => self.bell = true,
+            "MKILL" => self.kill_regions(),
+            // SyncTERM's six sounds, one after another on its effects
+            // channel.
+            "BEEP" | "BLIP" | "MUSIC" | "ALARM" | "PHASER" | "REVPHASER" => {
+                if let Some(pcm) = crate::audio::rip_effect(name) {
+                    self.audio.push(crate::audio::AudioOp::Queue {
+                        channel: crate::audio::EFFECTS_CHANNEL,
+                        sound: crate::audio::Sound::ready(pcm),
+                        fade_in: 0,
+                        fade_out: 0,
+                        crossfade: false,
+                        looped: false,
+                        volume: (0.0, 0.0),
+                    });
+                }
+            }
             "HKEYON" | "HKEYOFF" => self.hotkeys = name == "HKEYON",
             "CON" => s.cursor_visible = true,
             "COFF" => s.cursor_visible = false,
@@ -879,7 +984,7 @@ impl Rip {
                 let v = self.view;
                 self.region((x0 + v.x0, y0 + v.y0, x1 + v.x0, y1 + v.y0), clk == 1, clr == 1, text);
             }
-            (1, b'K') => self.regions.clear(),
+            (1, b'K') => self.kill_regions(),
             (1, b'T') => {
                 let (x0, y0, x1) = (a.i2(), a.i2(), a.i2());
                 self.text_block = Some(TextBlock { x0, x1, y: y0 });
@@ -1051,7 +1156,8 @@ impl Rip {
     /// `RIP_RESET_WINDOWS`: the windows, palette, mouse areas and screen
     /// back as they start. As in RIPterm (SyncTERM checked it against
     /// RIPterm), the drawing color, the line and fill styles, the font
-    /// and the clipboard stay as they were.
+    /// and the clipboard stay as they were; a font that was missing is
+    /// looked for again at its next `|Y`.
     fn reset(&mut self, s: &mut Screen) {
         *self = Rip {
             line: self.line.take(),
@@ -1069,9 +1175,12 @@ impl Rip {
             font: self.font,
             font_size: self.font_size,
             vertical: self.vertical,
-            stroke_fonts: std::mem::take(&mut self.stroke_fonts),
+            // A font found missing is looked for again: the user may
+            // have put it in the fonts folder since.
+            stroke_fonts: std::mem::take(&mut self.stroke_fonts).map(|f| f.filter(Option::is_some)),
             button: self.button,
             clipboard: self.clipboard.take(),
+            pointer: self.pointer,
             ..Rip::default()
         };
         s.set_scroll_region(0, s.rows() - 1);
@@ -1125,7 +1234,7 @@ impl Rip {
         match (self.font, self.stroke_font()) {
             (0, _) => text.len() as i32 * 8 * self.font_size as i32,
             (_, Some(f)) => f.width(text, self.font_size),
-            (n, None) => text.len() as i32 * font::nominal(n, self.font_size),
+            (n, None) => text.len() as i32 * font::nominal_width(n, self.font_size),
         }
     }
 
@@ -1135,20 +1244,28 @@ impl Rip {
     /// puts it.
     fn text(&mut self, text: &[u8]) {
         match (self.font, self.stroke_font()) {
-            (0, _) => self.bitmap_text(text, 8 * self.font_size as i32),
+            (0, _) => {
+                let h = 8 * self.font_size as i32;
+                self.bitmap_text(text, h, h)
+            }
             (_, Some(f)) => self.stroke_text(&f, text),
-            // Without the font's file: the 8x8 font at about its size, so
-            // a title is not three times too big.
-            (n, None) => self.bitmap_text(text, font::nominal(n, self.font_size)),
+            // Without the font's file: the 8x8 font at about its size, as
+            // high and about as wide, so a title is not three times too big
+            // and a label stays in its button.
+            (n, None) => {
+                let (w, h) = (font::nominal_width(n, self.font_size), font::nominal(n, self.font_size));
+                self.bitmap_text(text, w, h)
+            }
         }
     }
 
-    /// The 8x8 font, each character `h` pixels square.
-    fn bitmap_text(&mut self, text: &[u8], h: i32) {
-        // Glyph pixel `i` covers [i * h / 8, (i + 1) * h / 8).
-        let span = |i: i32| i * h / 8..(i + 1) * h / 8;
+    /// The 8x8 font, each character `w` pixels wide and `h` high.
+    fn bitmap_text(&mut self, text: &[u8], w: i32, h: i32) {
+        // Glyph pixel `i` covers [i * w / 8, (i + 1) * w / 8) across and
+        // [i * h / 8, (i + 1) * h / 8) down.
+        let span = |i: i32, n: i32| i * n / 8..(i + 1) * n / 8;
         let (x0, y0) = self.pos;
-        let total = text.len() as i32 * h;
+        let total = text.len() as i32 * w;
         let mut at = if self.vertical { y0 + total } else { x0 };
         for &ch in text {
             for gy in 0..8 {
@@ -1157,8 +1274,8 @@ impl Rip {
                     if bits & (0x80 >> gx) == 0 {
                         continue;
                     }
-                    for sy in span(gy) {
-                        for sx in span(gx) {
+                    for sy in span(gy, h) {
+                        for sx in span(gx, w) {
                             // Vertical text is turned a quarter left, its
                             // baseline on the left.
                             let (px, py) = if self.vertical { (x0 + sy - h, at - sx - 1) } else { (at + sx, y0 + sy) };
@@ -1167,7 +1284,7 @@ impl Rip {
                     }
                 }
             }
-            at += if self.vertical { -h } else { h };
+            at += if self.vertical { -w } else { w };
         }
         self.pos = if self.vertical { (x0 + total, y0) } else { (at, y0) };
     }
@@ -1203,7 +1320,7 @@ impl Rip {
             return log::debug!("RIP: more than {MAX_REGIONS} mouse areas");
         }
         let (x1, y1) = (x1.max(x0).min(WIDTH - 1), y1.max(y0).min(HEIGHT - 1));
-        self.regions.push(MouseRegion { x0, y0, x1, y1, invert, clear, hotkey: None, text });
+        self.regions.push(MouseRegion { x0, y0, x1, y1, invert, edge: 0, clear, hotkey: None, text });
     }
 
     fn copy_to_clipboard(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
@@ -1409,6 +1526,7 @@ impl Rip {
             self.region(area, invert, false, host_command(command));
             if let Some(r) = self.regions.last_mut() {
                 r.hotkey = (hotkey != 0).then_some(hotkey);
+                r.edge = if st.flags & button::BEVEL != 0 { st.bevel } else { 0 };
             }
         }
     }
@@ -1723,10 +1841,10 @@ mod tests {
         assert_eq!((q.name.as_str(), q.prompt.as_str(), q.value.as_str(), q.width), ("NAME", "Your name", "Ann", 20));
         t.rip_answer(Some("Bob".into()));
         assert!(std::fs::read_to_string(dir.join("RIP/variables.ini")).unwrap().contains("NAME=Bob"));
-        // A button sends it, and the mouse position; the bell rings.
+        // A button sends it, and the mouse position; it beeps.
         t.feed(b"!|1M00000010101100000hi $name$ $X$$BEEP$\r\n");
         assert_eq!(t.rip_press(5, 7), Some(b"hi Bob 0005".to_vec()));
-        assert_eq!(t.take_events(), [TermEvent::Bell]);
+        assert!(matches!(&t.take_events()[..], [TermEvent::Audio(crate::audio::AudioOp::Queue { channel: 1, .. })]));
         // One not known yet is asked for, and the query sent after.
         t.feed(b"!|1\x1b0000age=$AGE$\r\n");
         assert!(t.take_replies().is_empty());
@@ -1779,6 +1897,161 @@ mod tests {
         let t = term(b"!|Y020004|@0A0AA\r\n");
         let lit = |y0: usize, y1: usize| (y0..y1).any(|y| (0..60).any(|x| px(&t, x, y) != 0));
         assert!(lit(10, 19) && !lit(19, 60));
+    }
+
+    #[test]
+    fn a_held_click_shows_inverted_and_is_sent_when_let_go() {
+        // A white bar, and over it an area shown inverted while it is held
+        // (clk 1): (0, 0) to (10, 10).
+        let mut t = term(b"!|c0F|S010F|B00002S2S|1M0000000A0A1000000one^m\r\n");
+        let before = t.rip().unwrap().pixels().to_vec();
+        let inverted = |t: &Terminal, (x0, y0, x1, y1): (usize, usize, usize, usize)| {
+            let p = t.rip().unwrap().pixels();
+            (0..HEIGHT).all(|y| {
+                (0..WIDTH).all(|x| {
+                    let inside = (x0..=x1).contains(&x) && (y0..=y1).contains(&y);
+                    p[y * WIDTH + x] == if inside { before[y * WIDTH + x] ^ 0x0F } else { before[y * WIDTH + x] }
+                })
+            })
+        };
+        // Down: shown inverted, nothing sent yet.
+        assert!(t.rip_down(5, 5));
+        assert!(inverted(&t, (0, 0, 10, 10)), "not inverted while held");
+        assert!(t.take_replies().is_empty());
+        // Up on it: drawn back, and sent.
+        assert_eq!(t.rip_up(Some((6, 6))), Some(b"one\r".to_vec()));
+        assert_eq!(t.rip().unwrap().pixels(), &before[..]);
+        // Slid off it before letting go, or off the graphics: drawn back,
+        // and nothing is sent.
+        for off in [Some((200, 200)), None] {
+            assert!(t.rip_down(5, 5));
+            assert_eq!(t.rip_up(off), None);
+            assert_eq!(t.rip().unwrap().pixels(), &before[..]);
+        }
+        // Where there is nothing to click, nothing is held.
+        assert!(!t.rip_down(300, 300));
+        assert_eq!(t.rip_up(Some((300, 300))), None);
+        // A button that inverts (flag 2) is inverted with its bevel (2).
+        let mut t = term(b"!|1B00000200EA020F000F080700000000000000|1U1E0A2S1E0000<>B<>two^m\r\n");
+        let before = t.rip().unwrap().pixels().to_vec();
+        assert!(t.rip_down(75, 30));
+        let p = t.rip().unwrap().pixels();
+        let flipped = |x: usize, y: usize| p[y * WIDTH + x] == before[y * WIDTH + x] ^ 0x0F;
+        assert!(flipped(48, 8) && flipped(102, 52) && flipped(75, 30) && !flipped(47, 8) && !flipped(103, 52));
+        assert_eq!(t.rip_up(Some((75, 30))), Some(b"two\r".to_vec()));
+        assert_eq!(t.rip().unwrap().pixels(), &before[..]);
+        // Areas taken away while one is held: it is drawn back first.
+        assert!(t.rip_down(75, 30));
+        t.feed(b"!|1K\r\n");
+        assert_eq!(t.rip().unwrap().pixels(), &before[..]);
+        assert_eq!(t.rip_up(Some((75, 30))), None);
+    }
+
+    #[test]
+    fn mouse_variables_say_where_the_pointer_is() {
+        let mut t = term(b"");
+        t.rip_pointer(320, 175);
+        t.feed(b"!|1\x1b0000Q3 $X$ $Y$ $XY$ $XYM$ $M$^M\r\n");
+        assert_eq!(t.take_replies(), b"Q3 0320 0175 0320:0175 0320:0175:000 000\r");
+        // What a click sends has the click's own place, the left button
+        // down.
+        t.feed(b"!|1M0000000A0A0000000at $XY$ $M$\r\n");
+        assert_eq!(t.rip_press(5, 6), Some(b"at 0005:0006 100".to_vec()));
+        // And after it, the pointer's again.
+        t.rip_pointer(7, 8);
+        t.feed(b"!|1\x1b0000$XYM$\r\n");
+        assert_eq!(t.take_replies(), b"0007:0008:000");
+    }
+
+    #[test]
+    fn rip_sounds_are_syncterm_s_six_effects() {
+        use crate::ansi::TermEvent;
+        use crate::audio::{AudioOp, RATE};
+        // What each one plays, on the effects channel (1): one channel of it.
+        let heard = |name: &str| -> Vec<i16> {
+            let mut t = term(b"");
+            t.feed(format!("!|1\x1b0000${name}$\r\n").as_bytes());
+            match &t.take_events()[..] {
+                [TermEvent::Audio(AudioOp::Queue { channel: 1, sound, .. })] => {
+                    sound.wait().iter().step_by(2).copied().collect()
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+        };
+        // Its pitch over frames `a..b`, by upward zero crossings.
+        let hz = |pcm: &[i16], a: usize, b: usize| {
+            let up = pcm[a..b].windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
+            (up * RATE as usize / (b - a)) as i32
+        };
+        let ms = |n: usize| n * RATE as usize / 1000;
+        // $BEEP$ 1000 Hz for 75 ms; $BLIP$ 50 Hz for 25 ms.
+        let beep = heard("BEEP");
+        assert_eq!(beep.len(), ms(75));
+        assert!((hz(&beep, 0, beep.len()) - 1000).abs() < 30, "{}", hz(&beep, 0, beep.len()));
+        assert_eq!(heard("BLIP").len(), ms(25));
+        // $ALARM$: three times 320 Hz for 200 ms, then 160 Hz for 425.
+        let alarm = heard("ALARM");
+        let (a, b) = (ms(200), ms(425));
+        assert_eq!(alarm.len(), 3 * (a + b));
+        for i in 0..3 {
+            let at = i * (a + b);
+            assert!((hz(&alarm, at, at + a) - 320).abs() < 15, "{}", hz(&alarm, at, at + a));
+            assert!((hz(&alarm, at + a, at + a + b) - 160).abs() < 10, "{}", hz(&alarm, at + a, at + a + b));
+        }
+        // $MUSIC$: four warbles in 360 ms, each starting high.
+        let music = heard("MUSIC");
+        assert_eq!(music.len(), 15872);
+        assert!(hz(&music, 0, 1000) > 1000 && hz(&music, 2000, 3000) < 1000);
+        // $PHASER$ sweeps down, $REVPHASER$ up, a quarter second each.
+        let (down, up) = (heard("PHASER"), heard("REVPHASER"));
+        assert_eq!((down.len(), up.len()), (10760, 10760));
+        assert!(hz(&down, 0, 1000) > 2000 && hz(&down, 9760, 10760) < 400);
+        assert!(hz(&up, 0, 1000) < 400 && hz(&up, 9760, 10760) > 2000);
+        // With the BBS's sounds off (Alt-M), nothing, not even the bell.
+        let mut t = term(b"");
+        t.music_enabled = false;
+        t.feed(b"!|1\x1b0000$ALARM$\r\n");
+        assert!(t.take_events().is_empty());
+    }
+
+    #[test]
+    fn fonts_put_in_the_folder_during_a_call_are_used_by_the_next_scene() {
+        let dir = std::env::temp_dir().join(format!("badterm-rip-fonts-later-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut t = Terminal::new(COLS, ROWS, 0);
+        t.encoding = Encoding::Rip;
+        t.fonts_dir = Some(dir.clone());
+        t.start_emulation();
+        // Not there yet: the 8x8 stand-in (a solid block of an 'A' has
+        // pixels where the caret's thin lines have none).
+        let scene = b"!|*|Y020004|@0A0AA\r\n";
+        t.feed(scene);
+        let caret = |t: &Terminal| (px(t, 10, 35), px(t, 15, 15), px(t, 20, 35), px(t, 15, 30));
+        assert_ne!(caret(&t), (15, 15, 15, 0));
+        // The user copies the font in; the BBS's next scene uses it.
+        std::fs::write(dir.join("LITT.CHR"), font::tests::sample_font()).unwrap();
+        t.feed(scene);
+        assert_eq!(caret(&t), (15, 15, 15, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_its_file_a_font_takes_about_its_own_room() {
+        // Sans Serif at size 4 is 32 high and its letters average 18 wide.
+        // Without the file, ten letters in the 8x8 font are drawn about
+        // that size: 180 wide, not 320 (each letter as wide as it is tall).
+        let t = term(b"!|Y030004|@0A0AWWWWWWWWWW\r\n");
+        let lit = |x0: usize, x1: usize, y0: usize, y1: usize| (y0..y1).any(|y| (x0..x1).any(|x| px(&t, x, y) != 0));
+        assert!(lit(10, 30, 10, 42), "nothing drawn");
+        assert!(lit(150, 190, 10, 42) && !lit(190, 400, 0, 100), "not about 180 wide");
+        assert!(!lit(0, 640, 42, 100), "taller than the font");
+        // A button's label is centred on that width, so it stays in the
+        // button: "Sample" in a 100-wide button, font 3 at size 1.
+        let t = term(b"!|Y030001|1B0000020000000F000F0807000000000000000000|1U0A0A2S1E0000<>Sample<>\r\n");
+        let lit = |x0: usize, x1: usize| (10..50).any(|y| (x0..x1).any(|x| px(&t, x, y) == 15));
+        assert!(lit(20, 80), "no label");
+        assert!(!lit(0, 10) && !lit(101, 200), "the label left its button");
     }
 
     #[test]

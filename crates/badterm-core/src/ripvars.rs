@@ -50,11 +50,13 @@ pub fn is_name(s: &str) -> bool {
         && s.starts_with(|c: char| c.is_ascii_alphabetic())
 }
 
-/// The built-in variables that give a value. `mouse`: where the mouse was
-/// last clicked on the graphics, if it was.
-pub fn builtin(name: &str, mouse: Option<(usize, usize)>) -> Option<String> {
+/// The built-in variables that give a value. `mouse`: where the mouse is on
+/// the graphics (or was clicked, for what the click sends), and its buttons
+/// (1 left, 2 middle, 4 right).
+pub fn builtin(name: &str, mouse: (usize, usize, u8)) -> Option<String> {
     let now = Local::now();
-    let (x, y) = mouse.unwrap_or((0, 0));
+    let (x, y, b) = mouse;
+    let lmr = format!("{}{}{}", b & 1, b >> 1 & 1, b >> 2 & 1);
     let hour12 = match now.hour() % 12 {
         0 => 12,
         h => h,
@@ -84,8 +86,8 @@ pub fn builtin(name: &str, mouse: Option<(usize, usize)>) -> Option<String> {
         "X" => format!("{x:04}"),
         "Y" => format!("{y:04}"),
         "XY" => format!("{x:04}:{y:04}"),
-        "XYM" => format!("{x:04}:{y:04}:000"),
-        "M" => "000".into(),
+        "XYM" => format!("{x:04}:{y:04}:{lmr}"),
+        "M" => lmr,
         "MSTAT" => "YES".into(),
         "STATBAR" | "TWIN" | "CURSOR" => "ON".into(),
         _ => return None,
@@ -129,9 +131,11 @@ mod tests {
         let d = Define::parse(b"AGE:").unwrap();
         assert_eq!((d.width, d.prompt(), d.default.as_str()), (60, "Enter AGE".into(), ""));
         assert!(Define::parse(b"_X:").is_none() && Define::parse(b"no colon").is_none());
-        assert_eq!(builtin("RIPVER", None).as_deref(), Some("RIPSCRIP015400"));
-        assert_eq!(builtin("XY", Some((297, 321))).as_deref(), Some("0297:0321"));
-        assert_eq!(builtin("DATE", None).unwrap().len(), 8);
-        assert!(builtin("NOPE", None).is_none());
+        assert_eq!(builtin("RIPVER", (0, 0, 0)).as_deref(), Some("RIPSCRIP015400"));
+        assert_eq!(builtin("XY", (297, 321, 0)).as_deref(), Some("0297:0321"));
+        assert_eq!(builtin("XYM", (123, 297, 3)).as_deref(), Some("0123:0297:110"));
+        assert_eq!(builtin("M", (0, 0, 4)).as_deref(), Some("001"));
+        assert_eq!(builtin("DATE", (0, 0, 0)).unwrap().len(), 8);
+        assert!(builtin("NOPE", (0, 0, 0)).is_none());
     }
 }
