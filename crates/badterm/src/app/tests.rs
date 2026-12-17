@@ -235,6 +235,16 @@ fn the_fire_stands_still_in_the_background() {
     assert_eq!(at(&mut s.app, 40.0), now);
 }
 
+/// Copy a report: its first line says where the sound goes, or that it has
+/// not been opened yet.
+#[test]
+fn a_report_says_where_the_sound_is() {
+    let s = Seat::new("report");
+    let report = s.app.report();
+    let first = report.lines().next().unwrap();
+    assert!(first.ends_with("sound: not opened yet (nothing has played)"), "{first}");
+}
+
 #[test]
 fn a_key_held_as_the_window_came_up_is_not_typed() {
     let mut held = keys::HeldBefore::default();

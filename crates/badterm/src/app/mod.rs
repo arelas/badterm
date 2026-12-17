@@ -653,7 +653,12 @@ impl App {
     /// What to send with a bug, for the settings' "Copy a report".
     fn report(&self) -> String {
         let window = self.gfx.as_ref().map_or("no window", |g| window_system(&g.window));
-        crate::logfile::report(&self.paths.logs, &format!("{window}, sound: {}", self.player.status()))
+        // The sound is opened when something first plays.
+        let sound = match self.player.status() {
+            s if s.is_empty() => "not opened yet (nothing has played)".to_string(),
+            s => s,
+        };
+        crate::logfile::report(&self.paths.logs, &format!("{window}, sound: {sound}"))
     }
 
     /// The window's close button: in a call it asks first, as Alt-X does.
