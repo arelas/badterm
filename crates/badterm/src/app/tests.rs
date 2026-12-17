@@ -537,6 +537,36 @@ fn the_directory_answers_the_mouse() {
     assert_eq!(s.app.front(), Front::Terminal);
 }
 
+/// A damaged directory and settings file are each kept beside it, and the
+/// window says where, in full: the names are on the screen, not cut off.
+#[test]
+fn a_damaged_files_copy_is_named_whole() {
+    let home = std::env::temp_dir()
+        .join(format!("badterm-app-damaged-{}", std::process::id()))
+        .join("a-folder-with-a-name-as-long-as-some-peoples-home-folders-are")
+        .join("BadTerm");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings.toml"), "check_updates = false\nsplash = false\ncrt = \"amb").unwrap();
+    std::fs::write(home.join("dialer.toml"), "version = 1\n\n[[entry]]\nname = \"A\"\nhost = \"a.exa").unwrap();
+    let (tell, _events) = channel();
+    let mut app = App::new(Proxy::Test(tell), paths(&home), None, None);
+    assert!(app.dialer_open);
+    let mut page = Screen::new(80, 25, 0);
+    app.dialer.draw(&mut page, &app.directory);
+    let shown: String = (0..25).map(|y| Screen::row_text(page.row(y)) + "\n").collect();
+    for file in ["dialer.toml", "settings.toml"] {
+        let kept = std::fs::read_dir(&home)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.starts_with(&format!("{file}.bad-")))
+            .unwrap_or_else(|| panic!("{file} kept"));
+        assert!(shown.contains(&kept), "{kept}: {shown}");
+    }
+    std::fs::remove_dir_all(home.parent().unwrap().parent().unwrap()).unwrap();
+}
+
 /// An entry with a protocol only a newer BadTerm has is not called as
 /// telnet (with its login): the user is told why.
 #[test]

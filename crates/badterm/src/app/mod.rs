@@ -353,10 +353,12 @@ impl App {
         let mut dialer = DialerUi::new(paths.files.clone(), secrets.clone());
         dialer.scripts_dir = paths.scripts.clone();
         // The app starts on the idle screen; the dialer opens only to show a
-        // problem with the directory file.
-        let dialer_open = load_error.is_some();
-        if let Some(msg) = load_error {
-            dialer.show_message(msg);
+        // problem with the directory file or the settings, where the name
+        // of the copy that was kept can be read whole.
+        let problems: Vec<String> = load_error.into_iter().chain(settings_problem).collect();
+        let dialer_open = !problems.is_empty();
+        if dialer_open {
+            dialer.show_message(problems.join(" "));
         }
         let running = updater::running(&paths.update);
         App {
@@ -431,7 +433,7 @@ impl App {
             ime: None,
             tick: 0,
             next_tick: Instant::now() + TICK,
-            notice: settings_problem.map(|m| (m, Instant::now() + NOTICE_TIME * 3)),
+            notice: None,
             startup,
             last_bell: None,
             last_flash: None,
