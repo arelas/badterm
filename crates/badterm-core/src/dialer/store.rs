@@ -96,6 +96,9 @@ pub(super) fn read(path: &Path) -> Result<Option<Contents>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
+    // Letters that are not UTF-8 (a hand edit in an editor of a code page)
+    // are read as U+FFFD: the file as it was is kept too.
+    let utf8 = std::str::from_utf8(&bytes).is_ok();
     let text = String::from_utf8_lossy(&bytes).into_owned();
     if text.trim().is_empty() {
         return Ok(None);
@@ -103,7 +106,7 @@ pub(super) fn read(path: &Path) -> Result<Option<Contents>> {
     let (table, whole) = files::read_toml(&text);
     let mut directory = Directory::from_table(table);
     give_ids(&mut directory, None);
-    Ok(Some(Contents { directory, text, damaged: (!whole).then_some(bytes) }))
+    Ok(Some(Contents { directory, text, damaged: (!whole || !utf8).then_some(bytes) }))
 }
 
 impl Directory {
@@ -317,8 +320,15 @@ impl DirectoryFile {
             Ok(to) => format!("The file as it was is kept as {}.", to.display()),
             Err(e) => format!("It could not be kept: {e}."),
         };
-        self.problem =
-            Some(format!("The dialing directory's file was damaged. {entries} of its entries could be read. {kept}"));
+        self.problem = Some(match std::str::from_utf8(bytes) {
+            Ok(_) => {
+                format!("The dialing directory's file was damaged. {entries} of its entries could be read. {kept}")
+            }
+            Err(_) => format!(
+                "The dialing directory's file has letters in it that are not UTF-8, which are read as unknown \
+                 ones. {kept}"
+            ),
+        });
     }
 
     /// The file as it is now, if that is not as it was last read here. One
@@ -677,6 +687,26 @@ mod tests {
             file.save(&mut d).unwrap();
             assert_eq!(names(&DirectoryFile::open(&path).1), ["One", "Two"]);
         }
+        clear(&path);
+    }
+
+    /// Letters that are not UTF-8 (Latin-1, as an older editor saves a hand
+    /// edit) are read as they can be, and the file as it was is kept.
+    #[test]
+    fn a_file_not_in_utf8_is_kept() {
+        let path = scratch("latin1");
+        let mut bytes = OLD.replace("\"Two\"", "\"Caf\u{1}\"").into_bytes();
+        let at = bytes.iter().position(|&b| b == 1).unwrap();
+        bytes[at] = 0xE9;
+        fs::write(&path, &bytes).unwrap();
+        let (mut file, mut d) = DirectoryFile::open(&path);
+        assert_eq!(d.entries.len(), 4);
+        assert!(d.entries.iter().any(|e| e.name == "Caf\u{FFFD}"));
+        let said = file.problem().unwrap();
+        assert!(file.damaged() && said.contains(".bad-"), "{said}");
+        file.save(&mut d).unwrap();
+        let bad = fs::read_dir(path.parent().unwrap()).unwrap().flatten().find(|e| is_bad(&e.path())).unwrap();
+        assert_eq!(fs::read(bad.path()).unwrap(), bytes);
         clear(&path);
     }
 

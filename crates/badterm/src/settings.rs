@@ -380,14 +380,15 @@ impl SettingsFile {
             Err(e) => return Err(e).with_context(|| format!("reading {}", self.path.display())),
         };
         let (table, whole) = files::read_toml(&String::from_utf8_lossy(&bytes));
-        if !whole {
+        // (Letters that are not UTF-8 are read as U+FFFD: kept too.)
+        if !whole || std::str::from_utf8(&bytes).is_err() {
             let kept = match files::set_aside(&self.path, &bytes) {
                 Ok(to) => format!("it is kept as {}", to.display()),
                 Err(e) => format!("it could not be kept: {e}"),
             };
             log::warn!("{} was damaged; {kept}", self.path.display());
-            self.problem =
-                Some(format!("The settings file was damaged: what could be read of it is used, and {kept}."));
+            let what = if whole { "has letters in it that are not UTF-8" } else { "was damaged" };
+            self.problem = Some(format!("The settings file {what}: what could be read of it is used, and {kept}."));
         }
         self.had = table.keys().cloned().collect();
         Ok(table)
@@ -652,6 +653,21 @@ mod tests {
                 }
             }
         }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// A folder's name in Latin-1, as an older editor saves a hand edit:
+    /// read as it can be, and the file as it was kept.
+    #[test]
+    fn a_file_not_in_utf8_is_kept() {
+        let path = scratch("latin1");
+        let bytes = b"volume = 40\n\n[folders]\ndownloads = \"/home/me/T\xe9l\xe9chargements\"\n".to_vec();
+        std::fs::write(&path, &bytes).unwrap();
+        let (mut file, s) = SettingsFile::open(&path);
+        assert_eq!(s.volume, 40);
+        assert!(file.problem().unwrap().contains(".bad-"));
+        file.save(&s).unwrap();
+        assert_eq!(set_aside(&path), [bytes]);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
