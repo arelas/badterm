@@ -160,6 +160,13 @@ The next things to do, in order.
 - [x] macOS builds back on (2026-12-12): the Mac runner was offline 2026-12-05 to 12-12, so 0.4.11 went out without a
       disk image; the macOS job is on again in `.forgejo/workflows/ci.yml`, and the next release has one
 
+## Done (1.1): the first round of the grand review
+
+Every feature of 1.0 used in a real window against servers of the kinds BBSes
+run: 77 findings, 59 fixed, each with a test that fails without it; the rest
+left for the owner or refuted. The ZMODEM upload that 1.0 broke works again.
+See [CHANGELOG.md](CHANGELOG.md).
+
 ## Done (1.0): as the others do it
 
 An audit of every feature against SyncTERM, the other BBS terminals and the

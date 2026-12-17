@@ -3,6 +3,114 @@
 What changed in each release, for the people who use BadTerm. The newest is
 first. Each release's section is also its release notes.
 
+## 1.1.0
+
+The first of two rounds of a grand review of 1.0: every feature used as a
+person uses it, in a real window, against servers of the kinds BBSes run,
+and set beside what SyncTERM does. What it found, fixed, each with a test that
+fails without the fix:
+
+### Calls and file transfers
+
+- Big uploads work again: a ZMODEM upload of a few megabytes finishes in
+  seconds, as in 0.4.18. In 1.0.0 one over about 256 KB stalled, and the
+  rest of the file spilled onto the BBS's menu. YMODEM-G uploads, SSH and
+  modem calls too.
+- An SSH entry with an SSH login of its own logs in to SSH with that name,
+  and keeps its user name and password for the BBS's own login.
+- Alt-U with ZMODEM types `rz` and Enter first, as sz does, and gives up
+  after ten tries at a prompt that only echoes, instead of sending forever.
+- An XMODEM or YMODEM upload started after the BBS's receiver begins at
+  once, instead of about ten seconds later.
+- A modem call stays up when the board's first screen says "NO CARRIER".
+- Kermit files keep the names they have on the BBS (small.txt, not
+  SMALL.TXT).
+- Notices on the status bar take turns and are read whole: a new SSH key's
+  fingerprint, an old board's encryption.
+- The transfer windows show their figures and keys on a 40-column screen,
+  and a long fingerprint or path is shown whole in a box.
+- RLogin tells the board the entry's baud rate.
+
+### The screen
+
+- A board that changes fonts no longer redraws what is already on the
+  screen: a line written in CP866 stays Cyrillic after the board switches
+  back to CP437, and copied text comes out in each line's own font.
+- A tab with no tab stop left on the line goes to the start of the next
+  line, and `ESC 8` restores only where the cursor was, not its colors, as
+  in SyncTERM.
+- Underlines are drawn for Unix hosts (UTF-8) only. SyncTERM draws none on
+  a BBS, as a VGA in color had none.
+- Blinking text and the cursor blink at SyncTERM's and the VGA's rate,
+  twice as fast as before.
+- A chat or reader that keeps a title at the top fills the scrollback, and
+  the scrollback holds still while the board sends more.
+- Links a board makes (OSC 8) have a dotted line under them, as in
+  SyncTERM, and a double-clicked web address that wraps onto the next row
+  is copied whole.
+- The ANSI viewer starts long files at their first line.
+- Screenshots (Alt-S) and `--render` pictures are compressed: tens of
+  kilobytes, not most of a megabyte.
+- On 40-column screens the status bar fits its message, and keeps Help and
+  Hang up.
+- Avatar colors with their top bit set no longer blink, and on UTF-8 boards
+  an accent sent after its letter combines with it.
+- A scrolling region past the bottom of the screen is ignored, and the
+  origin-mode and color queries are answered as SyncTERM answers them.
+
+### Pictures and sound
+
+- IGS boards' login prompts show whole.
+- ANSI music written with note numbers is in tune (N33 is 440 Hz), and a
+  doubled dot lasts as SyncTERM has it.
+- A stereo VOC sound plays at its own pitch and length.
+- RIP: buttons show pressed while held and send when let go; `$X$` and
+  `$Y$` follow the mouse; the six RIP sounds are six different sounds, as in
+  SyncTERM; labels stay inside their buttons without Borland's fonts, and
+  fonts added during a call are used from the next screen; the question box
+  says "Enter answer".
+
+### Keys and the desktop
+
+- A letter typed in an empty dialing directory no longer closes BadTerm.
+- F1 to F4 send what SyncTERM sends (`ESC [ 11 ~` to `ESC [ 14 ~`).
+- Doors that turn on DoorWay mode get the PC's scan codes.
+- Viewdata, BBC Mode 7, C64 and Atari ST boards get the keys SyncTERM
+  sends them.
+- The window keeps its size when the directory, help or settings opens over
+  a 40- or 132-column call.
+- The fire behind the directory stands still while BadTerm is in the
+  background.
+- An AppImage that updates itself no longer leaves the old one mounted
+  (from the next update on).
+- `badterm host 2 3` is refused instead of calling port 3.
+
+### The dialing directory
+
+- Somebody else's list can no longer turn on SSH agent keys.
+- With two windows open, saving an entry's form saves only what was changed
+  there.
+- On RLogin and SSH boards, Alt-L sends the system password at once.
+- Music Off survives an export to SyncTERM's list and back.
+- An entry made by a newer BadTerm is not dialed as telnet.
+- A 0.4 window still open no longer loses what 1.x added.
+- A damaged file's message shows the whole name it was kept under, and a
+  file with letters that are not UTF-8 is kept before it is rewritten.
+- With `--config` or a portable copy, the log is kept in that folder too.
+- Boards from icy_term's phonebook arrive in a group of their own.
+
+### Changes you may notice
+
+- Underlines show only on Unix hosts, and blinking is twice as fast.
+- RIP's sounds are silent when sound is off (Alt-M), like every other sound
+  a BBS makes.
+- A settings file from 0.4.17 or earlier has the update check turned on,
+  once, as 1.0 did.
+- With a 0.4 window open beside a 1.x one, an entry deleted in the old
+  window comes back; delete it again.
+- Each character cell keeps its own font: about 3 MB more for a full
+  scrollback.
+
 ## 1.0.0
 
 The first BadTerm that is not a test release. Every feature was checked
