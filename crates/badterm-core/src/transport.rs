@@ -348,11 +348,17 @@ where
             crate::tls::spawn_tls(entry.host.clone(), entry.port, tls_pins_path(&opts.known_hosts), sink)
         }
         Protocol::Ssh => {
+            // An SSH login of its own: the entry's user name and password
+            // are then the BBS's, for after, and SSH does not get them.
+            let (user, password) = match entry.ssh_user.trim() {
+                "" => (entry.username.clone(), entry.password.clone()),
+                own => (own.to_string(), String::new()),
+            };
             let params = SshParams {
                 host: entry.host.clone(),
                 port: entry.port,
-                user: entry.username.clone(),
-                password: entry.password.clone(),
+                user,
+                password,
                 key_file: (!entry.key_file.trim().is_empty()).then(|| expand_home(entry.key_file.trim())),
                 agent: opts.ssh_agent && entry.ssh_agent,
                 key_dir: opts.ssh_key_dir.clone().filter(|_| entry.ssh_agent),

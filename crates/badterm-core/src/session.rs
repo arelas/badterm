@@ -616,6 +616,14 @@ impl Session {
         self.auth_prompt.as_ref()
     }
 
+    /// Whether the answer to the waiting login question is the entry's own
+    /// password, worth offering to keep: not for an SSH login of its own,
+    /// whose entry's password is the BBS's.
+    pub fn prompt_is_the_entrys_password(&self) -> bool {
+        self.auth_prompt.as_ref().is_some_and(|p| p.kind == PromptKind::Password)
+            && self.entry.ssh_user.trim().is_empty()
+    }
+
     /// Answer the waiting login question; `None` cancels the login.
     pub fn answer_prompt(&mut self, answer: Option<String>) {
         if let Some(p) = self.auth_prompt.take() {

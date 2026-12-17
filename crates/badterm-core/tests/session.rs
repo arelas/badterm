@@ -337,6 +337,8 @@ mod ssh {
         client_key: Option<PublicKey>,
         /// Ask for a verification code (answer "1234") instead of a password.
         code: bool,
+        /// Every user name and password tried, as "user:password".
+        tried: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl server::Server for Bbs {
@@ -350,6 +352,7 @@ mod ssh {
         type Error = russh::Error;
 
         async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+            self.tried.lock().unwrap().push(format!("{user}:{password}"));
             if user == "sysop" && password == "secret" && !self.code {
                 return Ok(Auth::Accept);
             }
@@ -556,8 +559,27 @@ mod ssh {
         let (mut session, rx) = dial(ssh_entry(port, ""), config("ssh-ask"));
         let (kind, why, ..) = next_prompt(&mut session, &rx);
         assert_eq!((kind, why.as_str()), (PromptKind::Password, ""));
+        assert!(session.prompt_is_the_entrys_password());
         session.answer_prompt(Some("secret".into()));
         welcomed(&mut session, &rx);
+    }
+
+    /// An entry with an SSH login of its own logs in to SSH with it; its
+    /// user name and password are the BBS's, for after, and never go to SSH.
+    #[test]
+    fn the_ssh_login_is_its_own() {
+        let bbs = Bbs::default();
+        let tried = bbs.tried.clone();
+        let port = start_bbs(31, bbs);
+        let entry = Entry { ssh_user: "sysop".into(), username: "alice".into(), ..ssh_entry(port, "hunter2") };
+        let (mut session, rx) = dial(entry, config("ssh-own"));
+        let (_, _, prompt, echo) = next_prompt(&mut session, &rx);
+        assert_eq!((prompt.as_str(), echo), ("Password for sysop:", false));
+        // Typed for SSH, it is not the entry's password (the BBS's).
+        assert!(!session.prompt_is_the_entrys_password());
+        session.answer_prompt(Some("secret".into()));
+        welcomed(&mut session, &rx);
+        assert_eq!(*tried.lock().unwrap(), ["sysop:secret"]);
     }
 
     #[test]
