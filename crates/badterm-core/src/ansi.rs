@@ -935,10 +935,11 @@ impl Terminal {
         if dcs.get(start) == Some(&b'q') {
             let params: Vec<u32> =
                 String::from_utf8_lossy(&dcs[..start]).split(';').map(|p| p.parse().unwrap_or(0)).collect();
+            let (fg, _, _) = self.screen.pen.resolve_with(self.screen.ice_colors, &self.screen.look);
             let background = self.screen.look.rgb(self.screen.pen.bg);
             let mut own = crate::sixel::Registers::default();
             let registers = if self.sixel_private_registers { &mut own } else { &mut self.sixel_registers };
-            let img = crate::sixel::decode(&params, &dcs[start + 1..], background, registers);
+            let img = crate::sixel::decode(&params, &dcs[start + 1..], (fg, background), registers);
             self.screen.place_image(&img, !self.sixel_display_mode);
         } else {
             log::debug!("unhandled DCS {:?}", String::from_utf8_lossy(&dcs[..dcs.len().min(32)]));
@@ -1646,11 +1647,19 @@ mod tests {
     }
 
     #[test]
+    fn a_sixel_picture_starts_in_the_texts_color() {
+        // Green text, a picture that picks no color: drawn green, as CTerm.
+        let mut t = term();
+        t.feed(b"\x1b[1;32m\x1bPq~~~~\x1b\\");
+        assert_eq!(t.screen.pixel_at(1, 1), 0x55FF55);
+    }
+
+    #[test]
     fn sixel_pixels_take_the_raster_shape() {
         let size = |raster: &[u8]| {
             let mut data = raster.to_vec();
             data.extend_from_slice(b"#1~~~~");
-            let img = crate::sixel::decode(&[0, 1], &data, 0, &mut Default::default());
+            let img = crate::sixel::decode(&[0, 1], &data, (0, 0), &mut Default::default());
             (img.width, img.height)
         };
         // `"pan;pad;w;h`: each sixel pad pixels wide and pan high, the size
@@ -1660,7 +1669,7 @@ mod tests {
         assert_eq!(size(b"\"1;2;4;6"), (8, 6));
         assert_eq!(size(b"\"1;1;4;6"), (4, 6));
         // A repeat that runs off the right edge stops at it, whole sixels.
-        let img = crate::sixel::decode(&[0, 1], b"\"1;3!5000~", 0, &mut Default::default());
+        let img = crate::sixel::decode(&[0, 1], b"\"1;3!5000~", (0, 0), &mut Default::default());
         assert_eq!((img.width, img.height), (2046, 6));
         // On the screen, a 4x6 picture at 2;2 covers 8x12 pixels.
         let mut t = term();

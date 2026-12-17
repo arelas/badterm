@@ -202,7 +202,8 @@ impl Reader<'_> {
         loop {
             match self.next()? {
                 d @ b'0'..=b'9' => {
-                    num = num * 10 + (d - b'0') as i32;
+                    // A long number wraps, as IG's own arithmetic does.
+                    num = num.wrapping_mul(10).wrapping_add((d - b'0') as i32);
                     digits += 1;
                 }
                 // Line breaks may split a number (IG 2.18), and `_` marks
@@ -1172,26 +1173,43 @@ impl Igs {
             _ => 13,
         } * scale;
         let (cw, ch) = (cell.min(8) * scale, cell * scale);
+        // Outlined (16): each character a pixel bigger all round, hollow,
+        // so two pixels wider, as the VDI draws it.
+        let outlined = t.effects & 16 != 0;
+        let advance = cw + if outlined { 2 } else { 0 };
+        let row = |c: u8, gy: i32| {
+            if !(0..ch).contains(&gy) {
+                return 0;
+            }
+            let mut bits = glyph_row(c, (gy / scale) as usize, cell as usize) as u32;
+            if t.effects & 1 != 0 {
+                bits |= bits >> 1;
+            }
+            if t.effects & 2 != 0 && gy % 2 == 1 {
+                bits &= 0x55;
+            }
+            if t.effects & 8 != 0 && gy == ascent + scale {
+                bits = 0xFF;
+            }
+            bits
+        };
+        let lit = |c: u8, gx: i32, gy: i32| (0..cw).contains(&gx) && row(c, gy) & (0x80 >> (gx / scale)) != 0;
+        let pad = if outlined { 1 } else { 0 };
         for (i, &c) in text.iter().enumerate() {
-            for gy in 0..ch {
-                let mut bits = glyph_row(c, (gy / scale) as usize, cell as usize) as u32;
-                if t.effects & 1 != 0 {
-                    bits |= bits >> 1;
-                }
-                if t.effects & 2 != 0 && gy % 2 == 1 {
-                    bits &= 0x55;
-                }
-                if t.effects & 8 != 0 && gy == ascent + scale {
-                    bits = 0xFF;
-                }
+            for gy in -pad..ch + pad {
                 let skew = if t.effects & 4 != 0 { (ch - gy) / 4 } else { 0 };
-                for gx in 0..cw {
-                    let on = bits & (0x80 >> (gx / scale)) != 0;
+                for gx in -pad..cw + pad {
+                    let on = if outlined {
+                        // The ring round the glyph, not the glyph itself.
+                        !lit(c, gx, gy) && (-1..=1).any(|dy| (-1..=1).any(|dx| lit(c, gx + dx, gy + dy)))
+                    } else {
+                        lit(c, gx, gy)
+                    };
                     if !on && self.attrs.mode != 1 {
                         continue;
                     }
                     // Along the text and down from its top, turned.
-                    let (ax, ay) = ((i as i32) * cw + gx + skew, gy - ascent);
+                    let (ax, ay) = ((i as i32) * advance + gx + skew, gy - ascent);
                     let (px, py) = match t.rotation % 4 {
                         1 => (x + ay, y - ax),
                         2 => (x - ax, y - ay),
@@ -1296,6 +1314,11 @@ impl Igs {
     /// command follows.
     fn command(&mut self, r: &mut Reader) -> Res2<bool> {
         let mut key = r.next()?;
+        // A chained line may end in LF alone, or CR LF: the next command
+        // follows on the next line.
+        while matches!(key, b'\r' | b'\n') {
+            key = r.next()?;
+        }
         // A new G# where a chained command was expected starts over.
         while key == b'G' && r.data.get(r.pos) == Some(&b'#') {
             r.pos += 1;
@@ -2077,6 +2100,29 @@ mod tests {
         assert_eq!(at(&g, 50, 50), 1);
         // The text after the chain is text: "ok" at the cursor, in black.
         assert!((0..8).any(|y| (0..16).any(|x| at(&g, x, y) == 3)));
+    }
+
+    #[test]
+    fn a_chained_line_may_end_in_lf_alone() {
+        // `C>` chains: the next command is due, here on the next line after
+        // a bare LF; its G is not taken for anything else.
+        let g = igs(b"G#C>2,2:\nG#B>0,0,10,10,0:\n");
+        assert_eq!(at(&g, 5, 5), 1);
+    }
+
+    #[test]
+    fn outlined_text_is_a_hollow_ring() {
+        let lit = |fx: &str| {
+            let g = igs(format!("G#E>{fx},9,0:W>20,50,I@").as_bytes());
+            let w = g.width();
+            (0..g.pixels.len()).filter(|&i| g.pixels[i] != 0).map(|i| (i % w, i / w)).collect::<Vec<_>>()
+        };
+        let (plain, outlined) = (lit("0"), lit("16"));
+        assert!(!plain.is_empty() && outlined.len() > plain.len());
+        // Around the glyph, never on it, a pixel away at most.
+        assert!(outlined.iter().all(|p| !plain.contains(p)));
+        let near = |a: &(usize, usize), b: &(usize, usize)| a.0.abs_diff(b.0) <= 1 && a.1.abs_diff(b.1) <= 1;
+        assert!(outlined.iter().all(|o| plain.iter().any(|p| near(o, p))));
     }
 
     #[test]

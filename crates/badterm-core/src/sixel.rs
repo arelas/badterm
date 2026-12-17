@@ -116,10 +116,11 @@ fn numbers(data: &[u8]) -> (Vec<u32>, usize) {
 }
 
 /// Decode a sixel string: `params` are the DCS parameters before `q`,
-/// `data` what follows it. Unset pixels are `background` (opaque) unless
-/// `p2` is 1, when they stay see-through. Colors are picked from, and
-/// defined in, `registers`.
-pub fn decode(params: &[u32], data: &[u8], background: Rgb, registers: &mut Registers) -> Image {
+/// `data` what follows it, `(foreground, background)` the text's colors.
+/// A picture draws in the foreground until it picks a color, as in CTerm;
+/// unset pixels are the background (opaque) unless `p2` is 1, when they
+/// stay see-through. Colors are picked from, and defined in, `registers`.
+pub fn decode(params: &[u32], data: &[u8], (foreground, background): (Rgb, Rgb), registers: &mut Registers) -> Image {
     let p1 = params.first().copied().unwrap_or(0);
     let transparent = params.get(1).copied() == Some(1);
     // Pixel height from p1 (deprecated; raster attributes override it).
@@ -132,7 +133,7 @@ pub fn decode(params: &[u32], data: &[u8], background: Rgb, registers: &mut Regi
     // Pixel width: one, unless the raster attributes say otherwise.
     let mut wide = 1usize;
     let palette = &mut registers.0;
-    let mut color = palette[0];
+    let mut color = foreground;
     let mut rows: Vec<Vec<u32>> = Vec::new();
     // `x` counts sixels across; each is `wide` pixels.
     let (mut x, mut band) = (0usize, 0usize);
@@ -244,7 +245,7 @@ mod tests {
     #[test]
     fn bands_colors_and_repeats() {
         // A 3x12 picture: red column, then two green columns, over two bands.
-        let img = decode(&[0, 1], b"#1;2;100;0;0#2;2;0;100;0\"1;1#1~#2!2~-#1~#2!2~", 0, &mut Registers::default());
+        let img = decode(&[0, 1], b"#1;2;100;0;0#2;2;0;100;0\"1;1#1~#2!2~-#1~#2!2~", (0, 0), &mut Registers::default());
         assert_eq!((img.width, img.height), (3, 12));
         assert_eq!(img.pixels[0], solid(0xFF0000));
         assert_eq!(img.pixels[1], solid(0x00FF00));
@@ -254,10 +255,10 @@ mod tests {
     #[test]
     fn passes_and_transparency() {
         // Bit 0 red, then over the same band ($) bit 1 blue; bits 2-5 unset.
-        let img = decode(&[0, 1], b"\"1;1#1;2;100;0;0@$#2;2;0;0;100A", 0, &mut Registers::default());
+        let img = decode(&[0, 1], b"\"1;1#1;2;100;0;0@$#2;2;0;0;100A", (0, 0), &mut Registers::default());
         assert_eq!(img.pixels[..6], [solid(0xFF0000), solid(0x0000FF), 0, 0, 0, 0]);
         // Without p2 = 1, unset pixels are the background.
-        let img = decode(&[], b"\"1;1;2;6@", 0x123456, &mut Registers::default());
+        let img = decode(&[], b"\"1;1;2;6@", (0, 0x123456), &mut Registers::default());
         assert_eq!((img.width, img.height), (2, 6));
         assert_eq!(img.pixels[1], solid(0x123456));
         assert_eq!(img.pixels[0], solid(0));
@@ -266,9 +267,9 @@ mod tests {
     #[test]
     fn pixel_shape() {
         // The default (p1 = 0) is pixels two high.
-        let img = decode(&[], b"~", 0, &mut Registers::default());
+        let img = decode(&[], b"~", (0, 0), &mut Registers::default());
         assert_eq!((img.width, img.height), (1, 12));
-        let img = decode(&[9], b"~", 0, &mut Registers::default());
+        let img = decode(&[9], b"~", (0, 0), &mut Registers::default());
         assert_eq!(img.height, 6);
     }
 
@@ -285,12 +286,12 @@ mod tests {
                     alphabet[seed as usize % alphabet.len()]
                 })
                 .collect();
-            let img = decode(&[0, 0], &data, 0, &mut Registers::default());
+            let img = decode(&[0, 0], &data, (0, 0), &mut Registers::default());
             assert!(img.width <= MAX_SIZE && img.height <= MAX_SIZE);
             assert_eq!(img.pixels.len(), img.width * img.height);
         }
         // A huge repeat or raster size is cut off.
-        let img = decode(&[9], b"\"1;1;99999;99999!999999~", 0, &mut Registers::default());
+        let img = decode(&[9], b"\"1;1;99999;99999!999999~", (0, 0), &mut Registers::default());
         assert_eq!((img.width, img.height), (MAX_SIZE, MAX_SIZE));
     }
 

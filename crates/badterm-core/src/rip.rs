@@ -640,6 +640,25 @@ impl Rip {
                 self.eat_lf = b == b'\r';
                 Feed::Done
             }
+            // A bar not escaped ends a command: it runs now, as SyncTERM
+            // runs it, so a scene draws as it comes and one ending in
+            // `|#|#|#` with no line end is drawn.
+            b'|' if line.iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 0 => {
+                if line.last() == Some(&0) {
+                    line.pop();
+                }
+                if line.len() > 2 {
+                    let first = line[0];
+                    let done = std::mem::replace(line, vec![first]);
+                    self.run_line(s, &done, io);
+                    if let Some(line) = self.line.as_mut() {
+                        line.push(b'|');
+                    }
+                } else {
+                    line.push(b'|');
+                }
+                Feed::Done
+            }
             _ => {
                 if line.last() == Some(&0) {
                     line.pop();
@@ -1776,6 +1795,21 @@ mod tests {
         let t = term(b"Prompt: !|c0F|B00001010\r\n");
         assert_eq!(Screen::row_text(t.screen.row(0)).trim_end(), "Prompt: !|c0F|B00001010");
         assert_eq!(px(&t, 20, 20), 0);
+    }
+
+    #[test]
+    fn commands_run_as_their_bars_arrive() {
+        // A scene that ends with |#|#|# and no line end is drawn.
+        let mut t = term(b"!|c0F|B00001010|#|#|#");
+        assert_eq!(px(&t, 20, 20), 15);
+        // Each command as its bar comes, the last at the line's end; an
+        // escaped bar is text.
+        t.feed(b"!|c0E|L00000A00|@0K0KA\\|B");
+        assert_eq!(px(&t, 5, 0), 14);
+        t.feed(b"\r\n");
+        assert!((20..27).all(|y| (20..60).any(|x| px(&t, x, y) == 14)));
+        // "A|B": the bar is the third character.
+        assert!((20..27).any(|y| (36..44).any(|x| px(&t, x, y) == 14)));
     }
 
     #[test]
