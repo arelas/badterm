@@ -15,6 +15,10 @@ use toml::{Table, Value};
 /// How long to wait for another BadTerm to have done with a file.
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
+/// A write's temporary file this old was left by one that was cut off, lock
+/// or no lock: a write takes moments.
+const LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
+
 /// Write a file of the user's own (passwords, settings, pins): the whole of
 /// it or, should anything go wrong, nothing. Only its owner can read it,
 /// and folders made for it are only theirs as well.
@@ -128,6 +132,56 @@ pub fn make_private(path: &Path) {
 /// another doing the same waits its turn.
 pub struct Lock {
     _held: Option<File>,
+}
+
+impl Lock {
+    /// Whether it is this BadTerm's turn indeed: not where there are no
+    /// locks, or one was held too long.
+    pub fn held(&self) -> bool {
+        self._held.is_some()
+    }
+}
+
+/// Clear away what writes of `path` (and of its `.bak`) left when they were
+/// cut off (a crash, a power cut, a program killed): their temporary files,
+/// `.dialer.toml.<pid>-<n>.tmp`, which nothing else removes. Those of a
+/// write going on now are left: the file's turn (see [`lock`]) is taken
+/// first, and where it cannot be had, only an old one goes.
+pub fn clear_leftovers(path: &Path) {
+    let path = &follow(path);
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mine = format!("{}-", std::process::id());
+    let leftover = |file: &str| {
+        let Some(part) = file.strip_prefix(&format!(".{name}.")).and_then(|f| f.strip_suffix(".tmp")) else {
+            return false;
+        };
+        let part = part.strip_prefix("bak.").unwrap_or(part);
+        let numbered = part
+            .split_once('-')
+            .is_some_and(|(pid, no)| [pid, no].iter().all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())));
+        numbered && !part.starts_with(&mine)
+    };
+    let found: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| leftover(&e.file_name().to_string_lossy()))
+        .map(|e| e.path())
+        .collect();
+    if found.is_empty() {
+        return;
+    }
+    let turn = lock(path);
+    for file in found {
+        let age = fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if turn.held() || age.is_some_and(|a| a > LEFTOVER_AGE) {
+            match fs::remove_file(&file) {
+                Ok(()) => log::info!("cleared away {}, left by a write that was cut off", file.display()),
+                Err(e) => log::info!("clearing away {}: {e}", file.display()),
+            }
+        }
+    }
 }
 
 /// Wait for the turn to change `path`. Where there are no locks (some
@@ -358,6 +412,45 @@ mod tests {
     fn mode(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// A write cut off (a program killed in the middle of a save) leaves its
+    /// temporary file: the next start clears it away, and nothing else. Of
+    /// a write that may be going on (its turn held by another), only an
+    /// old one.
+    #[test]
+    fn what_a_write_cut_off_left_is_cleared() {
+        let dir = scratch("leftovers");
+        let path = dir.join("dialer.toml");
+        fs::write(&path, "x").unwrap();
+        let gone = std::process::id().wrapping_add(1);
+        let left = [format!(".dialer.toml.{gone}-1.tmp"), format!(".dialer.toml.bak.{gone}-0.tmp")];
+        let others = [
+            ".dialer.toml.notes.tmp".to_string(),
+            format!(".dialer.toml.{gone}-x.tmp"),
+            format!(".settings.toml.{gone}-1.tmp"),
+            format!(".dialer.toml.{}-7.tmp", std::process::id()),
+            "dialer.toml.bak".into(),
+        ];
+        for f in left.iter().chain(&others) {
+            fs::write(dir.join(f), "entries").unwrap();
+        }
+        clear_leftovers(&path);
+        assert!(left.iter().all(|f| !dir.join(f).exists()), "cleared");
+        assert!(others.iter().all(|f| dir.join(f).exists()), "kept");
+        // Another holds the file's turn: a fresh one may be a write going
+        // on; one an hour old is not.
+        let (fresh, old) =
+            (dir.join(format!(".dialer.toml.{gone}-2.tmp")), dir.join(format!(".dialer.toml.{gone}-3.tmp")));
+        fs::write(&fresh, "entries").unwrap();
+        fs::write(&old, "entries").unwrap();
+        let hour_ago = std::time::SystemTime::now() - LEFTOVER_AGE - Duration::from_secs(60);
+        File::options().write(true).open(&old).unwrap().set_modified(hour_ago).unwrap();
+        let theirs = lock(&path);
+        clear_leftovers(&path);
+        drop(theirs);
+        assert_eq!((fresh.exists(), old.exists()), (true, false));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -344,6 +344,7 @@ impl SettingsFile {
     /// is kept as it was beside it.
     pub fn open(path: &Path) -> (SettingsFile, Settings) {
         files::make_private(path);
+        files::clear_leftovers(path);
         let mut file = SettingsFile { path: path.to_path_buf(), base: Table::new(), had: Vec::new(), problem: None };
         let table = match file.read() {
             Ok(t) => t,

@@ -274,6 +274,7 @@ impl DirectoryFile {
     /// file it is empty.
     pub fn open(path: &Path) -> (DirectoryFile, Directory) {
         files::make_private(path);
+        files::clear_leftovers(path);
         let mut file = DirectoryFile {
             path: path.to_path_buf(),
             text: None,
@@ -788,6 +789,20 @@ mod tests {
         assert!(!file.unsaved());
         assert_eq!(names(&Directory::load(&path).unwrap()), ["One", "Two"]);
         assert_eq!(fs::read_to_string(path.with_file_name("dialer.toml.bak")).unwrap(), was);
+        clear(&path);
+    }
+
+    /// A save cut off (the program killed) left its temporary file: the
+    /// next start clears it away.
+    #[test]
+    fn a_start_clears_what_a_save_cut_off_left() {
+        let path = scratch("leftover");
+        fs::write(&path, OLD).unwrap();
+        let left = path.with_file_name(format!(".dialer.toml.{}-1.tmp", std::process::id().wrapping_add(1)));
+        fs::write(&left, OLD).unwrap();
+        let (_, d) = DirectoryFile::open(&path);
+        assert!(!left.exists());
+        assert_eq!(d, DirectoryFile::open(&path).1, "the file itself is as it was");
         clear(&path);
     }
 
