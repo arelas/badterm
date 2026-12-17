@@ -2607,7 +2607,7 @@ mod tests {
         assert_eq!(line(&t, 0), "\u{e9}X\u{e4}\u{f1}q|");
         assert_eq!(t.screen.cursor(), (6, 0));
         // At the end of a row too, and after a wide character nothing moves.
-        t.feed(format!("\x1b[1;80He\u{301}\u{4e2d}\u{301}*").as_bytes());
+        t.feed("\x1b[1;80He\u{301}\u{4e2d}\u{301}*".as_bytes());
         assert_eq!((t.screen.row(0)[79].ch, line(&t, 1)), (0x82, "? *".to_string()));
     }
 
