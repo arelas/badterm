@@ -399,6 +399,9 @@ impl Entry {
             upload_dir: String::new(),
             script: String::new(),
             key_file: String::new(),
+            // Offering the agent's keys and ~/.ssh's tells the board who
+            // the user is.
+            ssh_agent: false,
             font_file: if by_name { self.font_file.clone() } else { String::new() },
             macros: Vec::new(),
             syncterm,
@@ -416,6 +419,7 @@ impl Entry {
             }
         };
         self.capture |= list.capture;
+        self.ssh_agent |= list.ssh_agent;
         fill(&mut self.capture_file, &list.capture_file);
         fill(&mut self.download_dir, &list.download_dir);
         fill(&mut self.upload_dir, &list.upload_dir);

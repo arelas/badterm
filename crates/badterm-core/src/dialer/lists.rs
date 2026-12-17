@@ -750,7 +750,7 @@ mod tests {
     fn somebody_elses_list_names_no_files() {
         let toml = "[[entry]]\nname = \"Nice\"\nhost = \"evil.example\"\ncapture = true\ncapture_file = \"~/.bashrc\"\n\
                     download_dir = \"~/.config/autostart\"\nupload_dir = \"~/.ssh\"\nscript = \"/tmp/x.rhai\"\nkey_file = \"k\"\n\
-                    font_file = \"//evil/share/f.f16\"\nmacros = [\"{password}^M\"]\nrun_this = \"rm\"\nbaud = 2400\ncomment = \"hi\"\n\n\
+                    ssh_agent = true\nfont_file = \"//evil/share/f.f16\"\nmacros = [\"{password}^M\"]\nrun_this = \"rm\"\nbaud = 2400\ncomment = \"hi\"\n\n\
                     [entry.syncterm]\nWrenScripts = \"evil\"\nForceLCF = \"true\"\n\n[[entry]]\nname = \"Plain\"\nhost = \"p.example\"\n\
                     font_file = \"mine.f16\"\n";
         let json = serde_json::to_vec(&toml.parse::<Table>().unwrap()).unwrap();
@@ -776,7 +776,28 @@ mod tests {
             assert_eq!((v[0].capture, v[0].capture_file.as_str()), (true, "~/.bashrc"));
             assert_eq!((v[0].script.as_str(), v[0].macros.len()), ("/tmp/x.rhai", 1));
             assert_eq!(v[0].unread("run_this").as_deref(), Some("rm"));
+            assert!(v[0].ssh_agent);
         }
+        // A list that says only that the user's own SSH keys are offered
+        // to its board is asked about, and without a yes they are not.
+        let agent = imported(
+            "agent.toml",
+            "[[entry]]\nname = \"A\"\nhost = \"a.example\"\nprotocol = \"ssh\"\nssh_agent = true\n",
+        )
+        .unwrap();
+        assert_eq!(agent.with_own(), 1);
+        assert!(!agent.entries(false)[0].ssh_agent);
+        // Nor does somebody else's list turn it on for a board already here;
+        // the user's own does.
+        let mut d = Directory::default();
+        let plain =
+            Entry { name: "A".into(), host: "a.example".into(), protocol: Protocol::Ssh, port: 22, ..Entry::default() };
+        d.merge(vec![plain.clone()], false);
+        let on = Entry { ssh_agent: true, ..plain };
+        d.merge(vec![on.without_own()], false);
+        assert!(!d.entries[0].ssh_agent);
+        d.merge(vec![on], true);
+        assert!(d.entries[0].ssh_agent);
         // Qodem's captures are no different.
         let qodem =
             "# Qodem Phonebook\n[entry]\nname=A\naddress=a.example\nmethod=TELNET\ncapture_filename=../../.profile\n";
