@@ -3,11 +3,9 @@
 
 use badterm_core::keyreport::KeyReports;
 use badterm_core::kitty::{self, Kind, key, modifier};
-use winit::event::{ElementState, KeyEvent};
 use winit::keyboard::{Key as WKey, KeyCode, KeyLocation, NamedKey, PhysicalKey};
-use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
-use crate::input::Mods;
+use crate::input::{self, Mods, Press};
 
 /// A key event as the reports need it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,22 +21,21 @@ pub struct Told {
 }
 
 impl Told {
-    pub fn new(event: &KeyEvent, mods: Mods, reports: &KeyReports) -> Told {
-        let (key, shifted, base) =
-            identify(&event.logical_key, &event.key_without_modifiers(), event.physical_key, event.location);
-        let kind = match event.state {
-            ElementState::Released => Kind::Release,
-            ElementState::Pressed if event.repeat => Kind::Repeat,
-            ElementState::Pressed => Kind::Press,
+    pub fn new(event: &Press, mods: Mods, reports: &KeyReports) -> Told {
+        let (key, shifted, base) = identify(&event.logical, &event.plain, event.physical, event.location);
+        let kind = match (event.down, event.repeat) {
+            (false, _) => Kind::Release,
+            (true, true) => Kind::Repeat,
+            (true, false) => Kind::Press,
         };
         Told {
-            code: code_of(event.physical_key),
+            code: code_of(event.physical),
             key,
             shifted,
             base,
             mods: held(mods, key, kind, reports),
             kind,
-            text: if kind == Kind::Release { String::new() } else { typed(event.text.as_deref(), mods, key) },
+            text: input::typed(event, mods).filter(|_| event.down).unwrap_or("").to_string(),
         }
     }
 
@@ -57,20 +54,6 @@ impl Told {
     pub fn is_modifier(&self) -> bool {
         matches!(self.key, key::CAPS_LOCK..=key::NUM_LOCK | key::LEFT_SHIFT..=57454)
     }
-}
-
-/// The text a key types. With Ctrl, Alt or Super held it types none, but for
-/// the characters Alt Gr (Ctrl and Alt, to Windows) and the Mac's Option make.
-fn typed(text: Option<&str>, mods: Mods, key: u32) -> String {
-    let text: String = text.unwrap_or("").chars().filter(|c| !c.is_control()).collect();
-    let composed = || text.chars().next().is_some_and(|c| c as u32 != key && !c.is_ascii_alphanumeric());
-    let allowed = match (mods.ctrl, mods.alt, mods.logo) {
-        (false, false, false) => true,
-        (true, true, false) => cfg!(windows) && composed(),
-        (false, true, false) => cfg!(target_os = "macos") && composed(),
-        _ => false,
-    };
-    if allowed { text } else { String::new() }
 }
 
 /// The modifiers held, a modifier key's own event counted: its bit is set as
@@ -367,7 +350,8 @@ fn code_of(physical: PhysicalKey) -> u16 {
     KEYS.iter().find(|k| k.0 == code).map_or(0, |k| k.1)
 }
 
-fn us_key(code: KeyCode) -> Option<char> {
+/// The character a key types on a US keyboard.
+pub fn us_key(code: KeyCode) -> Option<char> {
     KEYS.iter().find(|k| k.0 == code).map(|k| k.2).filter(|&c| c != '\0')
 }
 
@@ -434,15 +418,5 @@ mod tests {
         reports.press(54, &kitty::KeyEvent { key: key::RIGHT_SHIFT, ..Default::default() });
         assert_eq!(held(shift, key::LEFT_SHIFT, Kind::Release, &reports), modifier::SHIFT);
         assert_eq!(held(shift, key::UP, Kind::Press, &reports), modifier::SHIFT);
-    }
-
-    #[test]
-    fn a_key_with_ctrl_types_nothing() {
-        let none = Mods::default();
-        assert_eq!(typed(Some("a"), none, 97), "a");
-        assert_eq!(typed(Some("a"), Mods { ctrl: true, ..none }, 97), "");
-        assert_eq!(typed(Some("a"), Mods { alt: true, ..none }, 97), "");
-        assert_eq!(typed(Some("\r"), none, key::ENTER), "");
-        assert_eq!(typed(None, none, key::UP), "");
     }
 }

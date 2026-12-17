@@ -12,11 +12,13 @@
 
 mod app;
 mod bezel;
+mod clipboard;
 mod console;
 mod crt;
 mod hotkeys;
 mod input;
 mod keycodes;
+mod links;
 #[cfg(target_os = "macos")]
 mod macos_urls;
 mod macros;
@@ -226,7 +228,7 @@ fn run(paths: app::Paths, startup: Option<Entry>, view: Option<PathBuf>) -> anyh
             let _ = proxy.send_event(app::UserEvent::OpenUrl(url));
         });
     }
-    let mut app = app::App::new(event_loop.create_proxy(), paths, startup, view);
+    let mut app = app::App::new(app::Proxy::Loop(event_loop.create_proxy()), paths, startup, view);
     event_loop.run_app(&mut app)?;
     Ok(())
 }

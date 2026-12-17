@@ -108,6 +108,12 @@ const OPTION_FIELDS: [usize; 11] =
 const PATH_FIELDS: [usize; 5] = [F_SCRIPT, F_KEY_FILE, F_CAPTURE_FILE, F_DOWNLOADS, F_UPLOADS];
 /// How many fields the form shows at once; it scrolls through the rest.
 const FORM_ROWS: usize = 19;
+/// Its window: the title, a blank row, the fields, the error line and the
+/// border.
+const FORM_W: usize = 64;
+const FORM_H: usize = FORM_ROWS + 4;
+const FORM_X: usize = (COLS - FORM_W) / 2;
+const FORM_Y: usize = (ROWS - FORM_H) / 2;
 
 struct Form {
     /// Index of the entry being edited, or None for a new entry.
@@ -687,6 +693,75 @@ impl DialerUi {
         Action::None
     }
 
+    /// What a paste goes into.
+    pub fn takes(&self) -> Takes {
+        match &self.mode {
+            Mode::List if self.finding => Takes::Text,
+            Mode::Edit(form) => match &form.browse {
+                Some((_, picker)) => picker.takes(),
+                None if OPTION_FIELDS.contains(&form.focus) => Takes::Nothing,
+                None if form.focus == F_PASSWORD => Takes::Secret,
+                None => Takes::Text,
+            },
+            Mode::Prompt(..) | Mode::Macros(..) => Takes::Text,
+            Mode::Pick(_, picker) => picker.takes(),
+            _ => Takes::Nothing,
+        }
+    }
+
+    /// A click at (x, y): an entry, a field of its form, or a file.
+    pub fn click(&mut self, x: usize, y: usize, dir: &Directory) -> Hit {
+        match &mut self.mode {
+            Mode::List => {
+                let (top, foot) = list_window();
+                let n = dir.view_group(&self.filter.value, self.group.as_deref()).len();
+                let inside = y > top && y < foot && (1..COLS - 1).contains(&x);
+                let Some(pos) = inside.then(|| self.top + y - top - 1).filter(|p| *p < n) else { return Hit::Nothing };
+                self.selected = pos;
+                Hit::Row
+            }
+            Mode::Edit(form) => {
+                if let Some((_, picker)) = &mut form.browse {
+                    return picker.click(y);
+                }
+                let row = y.checked_sub(FORM_Y + 2).filter(|r| *r < FORM_ROWS && form.top + r < FIELDS.len());
+                let Some(row) = row.filter(|_| (FORM_X..FORM_X + FORM_W).contains(&x)) else { return Hit::Nothing };
+                // Its value steps on when it is clicked again, or by its arrow.
+                let before = std::mem::replace(&mut form.focus, form.top + row);
+                match x.checked_sub(FORM_X + 18) {
+                    Some(at) if OPTION_FIELDS.contains(&form.focus) => match at {
+                        0..=1 => Hit::Key(Key::Left),
+                        _ if before == form.focus => Hit::Key(Key::Right),
+                        _ => Hit::Focus,
+                    },
+                    _ => Hit::Focus,
+                }
+            }
+            Mode::Pick(_, picker) => picker.click(y),
+            Mode::Macros(i, editor) => {
+                dir.entries.get(*i).map_or(Hit::Nothing, |e| editor.click(y, e.macros.as_slice()))
+            }
+            Mode::Message(_) => Hit::Key(Key::Escape),
+            Mode::Prompt(..) | Mode::ConfirmDelete | Mode::ConfirmHangUp(..) => Hit::Nothing,
+        }
+    }
+
+    /// The mouse wheel: up is positive.
+    pub fn scroll(&mut self, lines: isize, dir: &Directory) {
+        match &mut self.mode {
+            Mode::List => {
+                let n = dir.view_group(&self.filter.value, self.group.as_deref()).len();
+                scroll_list(&mut self.top, &mut self.selected, n, list_rows(), lines);
+            }
+            Mode::Edit(form) => match &mut form.browse {
+                Some((_, picker)) => picker.scroll(lines),
+                None => scroll_list(&mut form.top, &mut form.focus, FIELDS.len(), FORM_ROWS, lines),
+            },
+            Mode::Pick(_, picker) => picker.scroll(lines),
+            _ => {}
+        }
+    }
+
     /// Keys while typing a filter.
     fn find_key(&mut self, key: Key, mods: Mods, dir: &Directory, current: Option<usize>) -> Action {
         let n = dir.view_group(&self.filter.value, self.group.as_deref()).len();
@@ -867,9 +942,11 @@ impl DialerUi {
         // Scroll indicators.
         if self.top > 0 {
             label(s, COLS - 1, list_top, "\u{25B2}", t.headings.fg(), t.border.bg());
+            spot(COLS - 1, list_top, 1, Key::PageUp);
         }
         if self.top + list_rows < n {
             label(s, COLS - 1, foot - 1, "\u{25BC}", t.headings.fg(), t.border.bg());
+            spot(COLS - 1, foot - 1, 1, Key::PageDown);
         }
 
         if let Some(e) = view.get(self.selected).map(|&i| &dir.entries[i]) {
@@ -908,6 +985,7 @@ impl DialerUi {
 
         // What the keys go to now stands in front of it all.
         if !matches!(self.mode, Mode::List) {
+            take_spots();
             metal::dim(s, &theme::ui_look(), true);
         }
         match &mut self.mode {
@@ -988,9 +1066,7 @@ impl DialerUi {
 }
 
 fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
-    // The title, a blank row, the fields, the error line and the border.
-    let (w, h) = (64, FORM_ROWS + 4);
-    let (x, y) = ((COLS - w) / 2, (ROWS - h) / 2);
+    let (x, y, w, h) = (FORM_X, FORM_Y, FORM_W, FORM_H);
     let title = if form.index.is_some() { "Edit Entry" } else { "New Entry" };
     let t = theme::current();
     frame(s, x, y, w, h, title, t.window.fg(), t.window.bg());

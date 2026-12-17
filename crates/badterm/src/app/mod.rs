@@ -16,17 +16,18 @@ use badterm_core::transfer::{Direction, Outcome};
 use badterm_core::{Encoding, TermEvent};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState};
 use winit::window::{Fullscreen, UserAttentionType, Window, WindowId};
 
 use crate::bezel::{self, Bezel};
-use crate::input::{self, Key, Mods};
+use crate::clipboard::{Clip, Which};
+use crate::input::{self, AltCode, Key, Mods, OS, Os, Press};
 use crate::render::{Display, Font, Frame, Renderer, Scaling};
 use crate::secrets::{self, Keychain, Store};
 use crate::selection::Selection;
-use crate::settings::{BellMode, Folders, Music, ScaleMode, Settings};
+use crate::settings::{BellMode, Folders, Music, RightClick, ScaleMode, Settings};
 use crate::sound::Player;
 use crate::ui::art::{self as art_ui, ArtAction, ArtView};
 use crate::ui::dialer::{self as dialer_ui, Action, DialerUi};
@@ -36,7 +37,7 @@ use crate::ui::save::{SaveAction, SaveFormat, SavePrompt};
 use crate::ui::settings::{self as settings_ui, SettingsUi};
 use crate::ui::theme::{self, ThemeFile};
 use crate::ui::transfer::{self as transfer_ui, DownloadAction, DownloadPrompt, Proto, UploadAction, UploadPrompt};
-use crate::ui::{self, HOTKEY, expand_home, format_date};
+use crate::ui::{self, HOTKEY, Hit, Spot, Takes, expand_home, format_date};
 use crate::updater;
 
 mod call;
@@ -48,7 +49,10 @@ mod prefs;
 mod script;
 mod shape;
 mod tabs;
+#[cfg(test)]
+mod tests;
 
+use keys::Front;
 use tabs::Tab;
 
 const COLS: usize = 80;
@@ -85,6 +89,28 @@ pub enum UserEvent {
     /// The script of the call with this id has something to do.
     Script(u64),
 }
+
+/// Where other threads leave word for the app: the event loop, or a test.
+#[derive(Clone)]
+pub enum Proxy {
+    Loop(EventLoopProxy<UserEvent>),
+    #[cfg(test)]
+    Test(std::sync::mpsc::Sender<UserEvent>),
+}
+
+impl Proxy {
+    /// Fails only when the event loop has exited.
+    fn send_event(&self, event: UserEvent) -> Result<(), ()> {
+        match self {
+            Proxy::Loop(p) => p.send_event(event).map_err(|_| ()),
+            #[cfg(test)]
+            Proxy::Test(p) => p.send(event).map_err(|_| ()),
+        }
+    }
+}
+
+/// Opens a web address: with the system's browser, or in a test a note.
+type OpenUrl = Box<dyn Fn(&str) -> Result<(), String>>;
 
 /// A busy call waiting to be dialed again.
 struct Redial {
@@ -174,7 +200,12 @@ struct Gfx {
 }
 
 pub struct App {
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: Proxy,
+    /// The clipboard (before the window, whose connection it may be on: they
+    /// go in this order).
+    clip: Clip,
+    /// Opens a web address (in a test, notes it).
+    open_url: OpenUrl,
     gfx: Option<Gfx>,
     renderer: Renderer,
     paths: Paths,
@@ -228,12 +259,15 @@ pub struct App {
     /// The protocols last chosen for an upload and a download, for the next.
     upload_protocol: usize,
     download_protocol: usize,
-    /// Terminal text selected with the mouse.
+    /// Terminal text selected with the mouse, and the drag selecting it.
     selection: Option<Selection>,
-    /// The left button is down, extending `selection`.
-    dragging: bool,
+    drag: Option<mouse::Drag>,
+    clicks: mouse::Clicks,
+    wheel: mouse::Wheel,
     /// Mouse position in window pixels.
     mouse: (f64, f64),
+    /// What can be clicked on the screen in front, as it was last drawn.
+    spots: Vec<Spot>,
     /// For the BBS's mouse reports: the button held, and where the mouse
     /// was last reported (cell and pixel), so moves within it aren't sent.
     mouse_held: Option<u8>,
@@ -269,6 +303,10 @@ pub struct App {
     /// The dialer was opened with Alt-N: what is dialed goes in a new tab.
     new_tab_dial: bool,
     mods: ModifiersState,
+    /// A character being typed by its number (Alt and the keypad).
+    alt_code: AltCode,
+    /// BadTerm is to close, as soon as what is going on is done.
+    quit: bool,
     tick: u64,
     next_tick: Instant,
     notice: Option<(String, Instant)>,
@@ -279,7 +317,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(proxy: EventLoopProxy<UserEvent>, paths: Paths, startup: Option<Entry>, view: Option<PathBuf>) -> App {
+    pub fn new(proxy: Proxy, paths: Paths, startup: Option<Entry>, view: Option<PathBuf>) -> App {
         let (mut directory, mut load_error) = load_directory(&paths.directory);
         directory.sort();
         // New default entries (the first time, the whole starter directory).
@@ -307,6 +345,8 @@ impl App {
         }
         App {
             proxy,
+            clip: Clip::default(),
+            open_url: Box::new(crate::links::open),
             gfx: None,
             renderer: Renderer::new(Font::vga_8x16(), COLS, GRID_ROWS),
             paths,
@@ -340,8 +380,11 @@ impl App {
             upload_protocol: 0,
             download_protocol: 0,
             selection: None,
-            dragging: false,
+            drag: None,
+            clicks: Default::default(),
+            wheel: Default::default(),
             mouse: (0.0, 0.0),
+            spots: Vec::new(),
             mouse_held: None,
             mouse_reported: None,
             view_rect: (0, 0, 1, 1),
@@ -361,6 +404,8 @@ impl App {
             last_id: 0,
             new_tab_dial: false,
             mods: ModifiersState::empty(),
+            alt_code: AltCode::default(),
+            quit: false,
             tick: 0,
             next_tick: Instant::now() + TICK,
             notice: None,
@@ -407,6 +452,7 @@ impl App {
             _ => attrs,
         };
         let window = Rc::new(event_loop.create_window(attrs)?);
+        self.clip = Clip::of_window(&window);
         self.shape.min = (nw, nh);
         let context = softbuffer::Context::new(window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
         let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -490,6 +536,15 @@ impl App {
         if let Err(e) = self.directory.save(&self.paths.directory) {
             self.dialer.show_message(format!("Could not save the dialing directory: {e:#}"));
         }
+    }
+
+    /// The window's close button: in a call it asks first, as Alt-X does.
+    fn close_window(&mut self) {
+        match self.in_call() && !self.confirm_exit {
+            true => self.confirm_exit = true,
+            false => self.quit = true,
+        }
+        self.request_redraw();
     }
 
     /// Ask for the user's attention if the window is in the background.
@@ -602,15 +657,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
-            // Closing the window in a call asks first, as Alt-X does.
-            WindowEvent::CloseRequested => {
-                if self.in_call() && !self.confirm_exit {
-                    self.confirm_exit = true;
-                    self.request_redraw();
-                } else {
-                    event_loop.exit();
-                }
-            }
+            WindowEvent::CloseRequested => self.close_window(),
             WindowEvent::Moved(_) => {
                 self.note_window_size();
                 self.note_monitor();
@@ -638,10 +685,11 @@ impl ApplicationHandler<UserEvent> for App {
                 self.present_all |= !covered;
                 self.pace.covered(covered);
             }
-            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
-            WindowEvent::KeyboardInput { event, .. } => match event.state {
-                ElementState::Pressed => self.on_key(event_loop, &event),
-                ElementState::Released => self.key_up(&event),
+            WindowEvent::ModifiersChanged(m) => self.modifiers_changed(m.state()),
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => match Press::from(&event) {
+                key if !keys::is_meant(key.down, is_synthetic) => {}
+                key if key.down => self.on_key(&key),
+                key => self.key_up(&key),
             },
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
@@ -651,13 +699,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => self.on_mouse_move(position.x, position.y),
             WindowEvent::MouseInput { state, button, .. } => self.on_mouse_button(button, state),
-            WindowEvent::MouseWheel { delta, .. } => {
-                let lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => (y * 3.0) as isize,
-                    MouseScrollDelta::PixelDelta(p) => (p.y / 16.0) as isize,
-                };
-                self.on_wheel(lines);
-            }
+            WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),
             // Art dropped while not in a call opens the viewer.
             WindowEvent::DroppedFile(path)
                 if self.session().is_none_or(|s| s.state != State::Connected) && !self.dialer_open && is_art(&path) =>
@@ -688,6 +730,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.request_redraw();
             }
             _ => {}
+        }
+        if self.quit {
+            event_loop.exit();
         }
     }
 
@@ -836,6 +881,10 @@ fn macro_index(code: KeyCode) -> Option<usize> {
     DIGITS.iter().position(|&d| d == code)
 }
 
+/// The keys the idle screen names without the art, and the row they are on.
+const IDLE_KEYS: [(&str, &str); 4] = [("D", "Dialing directory"), ("O", "Settings"), ("Z", "Help"), ("X", "Exit")];
+const IDLE_KEYS_ROW: usize = 5;
+
 /// The screen shown with no session and the dialer closed: the logo, and the
 /// keys to go on with. Without the art, the same in a few lines.
 pub(crate) fn idle_screen() -> Screen {
@@ -859,21 +908,28 @@ pub(crate) fn idle_screen() -> Screen {
         ("Free software under the GNU GPL, version 3 or later; no warranty.".to_string(), t.help),
         (badterm_core::update::DOWNLOAD_PAGE.to_string(), t.help),
         (String::new(), t.help),
-        (
-            format!(
-                "{} Dialing directory   {} Settings   {} Help   {} Exit",
-                crate::hotkeys::label("D"),
-                crate::hotkeys::label("O"),
-                crate::hotkeys::label("Z"),
-                crate::hotkeys::label("X")
-            ),
-            t.help_key,
-        ),
+        (IDLE_KEYS.map(|(key, what)| format!("{} {what}", crate::hotkeys::label(key))).join("   "), t.help_key),
     ];
+    debug_assert_eq!(lines.len(), IDLE_KEYS_ROW + 1);
     for (i, (text, a)) in lines.iter().enumerate() {
         ui::label(&mut s, 0, i, text, a.fg(), a.bg());
     }
     s
+}
+
+/// The hotkey a click on the idle screen is for, by its usual letter.
+fn idle_key(x: usize, y: usize) -> Option<&'static str> {
+    if ui::metal::art() != ui::metal::Art::Plain {
+        return ui::splash::key_at(x, y);
+    }
+    // The line of keys, as `idle_screen` writes it.
+    let mut at = 0;
+    IDLE_KEYS.into_iter().find_map(|(key, what)| {
+        let end = at + crate::hotkeys::label(key).chars().count() + 1 + what.chars().count();
+        let hit = y == IDLE_KEYS_ROW && (at..end).contains(&x);
+        at = end + 3;
+        hit.then_some(key)
+    })
 }
 
 /// Headless import used by the command line.

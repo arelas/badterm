@@ -1315,7 +1315,7 @@ mod tests {
         let entry = |name: &str, host: &str, calls: u32| Entry {
             name: name.into(),
             host: host.into(),
-            calls: calls.into(),
+            calls,
             ..Entry::default()
         };
         let mut d = Directory::default();
@@ -1739,7 +1739,8 @@ mod tests {
 
         // A mouse selection over the terminal, and the same screen as a PNG.
         let rows: Vec<&[Cell]> = (0..25).map(|y| t.screen.row(y)).collect();
-        let selection = Some(crate::selection::Selection { anchor: (20, 0), head: (9, 4) });
+        let selection =
+            Some(crate::selection::Selection { anchor: (20, 0), head: (9, 4), shape: crate::selection::Shape::Run });
         r.draw(&Frame { selection, ..Frame::plain(rows, None, true) }, true, true);
         write_ppm(&mut r, &dir.join("selection.ppm"));
         let png = crate::png::encode(r.pixels(), r.native_width(), r.native_height());

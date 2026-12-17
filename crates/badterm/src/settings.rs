@@ -131,6 +131,16 @@ impl ScaleMode {
     }
 }
 
+/// What the right mouse button does over a BBS's screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RightClick {
+    /// Pastes, as in SyncTERM and Windows's own console.
+    #[default]
+    Paste,
+    Nothing,
+}
+
 /// The folders the user has chosen, in [`Folders::NAMES`] order; `None`
 /// is BadTerm's default.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +211,9 @@ pub struct Settings {
     pub volume: u8,
     /// What the bell (Ctrl-G) does; a directory entry can choose its own.
     pub bell: BellMode,
+    /// Whether text and the cursor blink.
+    pub blinking: bool,
+    pub right_click: RightClick,
     /// Call a busy or unreachable BBS again, a few times.
     pub redial: bool,
     /// The colors of BadTerm's own screens.
@@ -264,6 +277,8 @@ impl Default for Settings {
             music: Music::On,
             volume: 100,
             bell: BellMode::default(),
+            blinking: true,
+            right_click: RightClick::Paste,
             redial: true,
             colors: Theme::default(),
             bezel: String::new(),
@@ -328,6 +343,8 @@ mod tests {
             music: Music::All,
             volume: 40,
             bell: BellMode::Visual,
+            blinking: false,
+            right_click: RightClick::Nothing,
             redial: false,
             colors,
             bezel: "Beige".into(),

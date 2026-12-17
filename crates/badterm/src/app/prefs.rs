@@ -107,7 +107,7 @@ impl App {
 
     /// U in the dialing directory: get the newer version, or once it is
     /// there, close BadTerm and start it.
-    pub(super) fn update_key(&mut self, event_loop: &ActiveEventLoop) {
+    pub(super) fn update_key(&mut self) {
         let Some((version, state)) = &mut self.update else { return };
         match state {
             updater::State::Available | updater::State::Failed(_) => {
@@ -133,7 +133,7 @@ impl App {
                 // A call is never hung up unasked.
                 match self.in_call() {
                     true => self.confirm_exit = true,
-                    false => event_loop.exit(),
+                    false => self.quit = true,
                 }
             }
             updater::State::Getting(_) | updater::State::Installing => {}

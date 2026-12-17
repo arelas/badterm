@@ -39,6 +39,9 @@ libloading = "0.9"
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 cpal = { version = "0.18.2", default-features = false }
 
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+smithay-clipboard.workspace = true
+
 # Receiving telnet:// links (an Apple Event).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.3"

@@ -14,8 +14,10 @@ pub mod splash;
 pub mod theme;
 pub mod transfer;
 
-use badterm_core::cp437;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+
+use badterm_core::cp437;
 
 use badterm_core::screen::{Cell, Color, Screen};
 
@@ -23,6 +25,83 @@ use crate::input::{Key, Mods};
 
 /// The modifier for BadTerm's own hotkeys, as shown in help text.
 pub const HOTKEY: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Alt" };
+
+/// What a click on one of BadTerm's own screens comes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    Nothing,
+    /// A field or a window of no consequence: the keys go there now.
+    Focus,
+    /// A row of a list, chosen; a second click opens it, as Enter does.
+    Row,
+    /// The same as this key.
+    Key(Key),
+}
+
+/// What has the text cursor, for a paste.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Takes {
+    Nothing,
+    Text,
+    /// Text that is taken as it is: a space at the end of a password may be
+    /// part of it.
+    Secret,
+}
+
+/// A part of the screen that is as good as a key: a hint such as "Esc
+/// Cancel", a choice in a question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spot {
+    x: usize,
+    y: usize,
+    w: usize,
+    pub key: Key,
+}
+
+impl Spot {
+    pub fn has(&self, (x, y): (usize, usize)) -> bool {
+        y == self.y && (self.x..self.x + self.w).contains(&x)
+    }
+}
+
+thread_local! {
+    /// The spots of what is being drawn (see [`take_spots`]).
+    static SPOTS: RefCell<Vec<Spot>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn spot(x: usize, y: usize, w: usize, key: Key) {
+    SPOTS.with_borrow_mut(|s| s.push(Spot { x, y, w, key }));
+}
+
+/// The spots drawn since the last time this was asked.
+pub fn take_spots() -> Vec<Spot> {
+    SPOTS.take()
+}
+
+/// The key a hint names: "Enter", "Esc", "F2", "Y".
+fn named_key(name: &str) -> Option<Key> {
+    let mut chars = name.chars();
+    Some(match (name, chars.next(), chars.as_str()) {
+        ("Enter", ..) => Key::Enter,
+        ("Esc", ..) => Key::Escape,
+        ("Tab", ..) => Key::Tab,
+        ("Space", ..) => Key::Char(' '),
+        ("Ins", ..) => Key::Insert,
+        ("Del", ..) => Key::Delete,
+        ("Bksp", ..) => Key::Backspace,
+        (_, Some('F'), n) if !n.is_empty() => Key::F(n.parse().ok()?),
+        (_, Some(c), "") if c.is_ascii_uppercase() || c == '/' => Key::Char(c.to_ascii_lowercase()),
+        _ => return None,
+    })
+}
+
+/// Scroll a list of `n` by `lines` (up is positive), `rows` of which show
+/// from `top`: what is chosen comes along at the edge.
+pub fn scroll_list(top: &mut usize, selected: &mut usize, n: usize, rows: usize, lines: isize) {
+    let last = n.saturating_sub(rows);
+    *top = top.saturating_add_signed(-lines).min(last);
+    *selected = (*selected).clamp(*top, (*top + rows).min(n.max(1)) - 1);
+}
 
 /// Draw `text` at (x, y), truncated or space-padded to `width` cells.
 pub fn text(s: &mut Screen, x: usize, y: usize, width: usize, text: &str, fg: Color, bg: Color) {
@@ -77,6 +156,9 @@ pub fn confirm_box(s: &mut Screen, title: &str, msg: &str, choices: &[(&str, &st
             cx += gap.len();
         }
         label(s, cx, row_y, key, t.keys.fg(), bg);
+        if let Some(k) = named_key(key) {
+            spot(cx, row_y, key.chars().count() + 1 + what.chars().count(), k);
+        }
         cx += key.chars().count() + 1;
         label(s, cx, row_y, what, t.field_value.fg(), bg);
         cx += what.chars().count();
@@ -106,18 +188,38 @@ pub fn page(s: &mut Screen, title: &str) {
 /// bracket, or with "Press", "Type" or "Any", is only words.
 pub fn key_line(s: &mut Screen, x: usize, y: usize, width: usize, line: &str, key: theme::Attr, words: theme::Attr) {
     text(s, x, y, width, &truncate(line, width), words.fg(), words.bg());
-    let mut at = 0;
+    for (at, name, part) in hints(line).into_iter().filter(|(at, name, _)| at + name.chars().count() <= width) {
+        label(s, x + at, y, name, key.fg(), words.bg());
+        if let Some(k) = named_key(name) {
+            spot(x + at, y, part.min(width - at), k);
+        }
+    }
+}
+
+/// The keys in a line of hints, as spots.
+pub fn spots_in(x: usize, y: usize, line: &str) {
+    for (at, name, part) in hints(line) {
+        if let Some(k) = named_key(name) {
+            spot(x + at, y, part, k);
+        }
+    }
+}
+
+/// The keys a line of hints names: where each is, and how long it is with
+/// the words after it.
+fn hints(line: &str) -> Vec<(usize, &str, usize)> {
+    let (mut at, mut found) = (0, Vec::new());
     for part in line.split("  ") {
         let lead = part.len() - part.trim_start().len();
         let first = part.trim_start().split(' ').next().unwrap_or("");
-        let n = first.chars().count();
         let only_words = first.starts_with(|c: char| c.is_lowercase() || c == '(')
             || ["Press", "Type", "Any", "Same"].contains(&first);
-        if !first.is_empty() && !only_words && at + lead + n <= width {
-            label(s, x + at + lead, y, first, key.fg(), words.bg());
+        if !first.is_empty() && !only_words {
+            found.push((at + lead, first, part.trim().chars().count()));
         }
         at += part.chars().count() + 2;
     }
+    found
 }
 
 /// A single-line text input.
@@ -309,6 +411,42 @@ mod tests {
         assert_eq!(words, [1, at("\u{2191}"), 1 + line.chars().count() - "Esc Close".len()], "{keys}");
         // One that is cut off is cut as text, not in the middle of a color.
         key_line(&mut s, 0, 0, 14, line, t.help_key, t.help);
+    }
+
+    /// Every key a line of hints or a question names can be clicked.
+    #[test]
+    fn hints_are_spots() {
+        let t = theme::current();
+        let mut s = Screen::new(80, 25, 0);
+        take_spots();
+        key_line(&mut s, 1, 24, 78, "Enter Dial  Ins Add  \u{2191}\u{2193} Select  Esc Close", t.keys, t.help);
+        let keys = take_spots();
+        assert_eq!(keys.iter().map(|k| k.key).collect::<Vec<_>>(), [Key::Enter, Key::Insert, Key::Escape]);
+        assert!(keys[0].has((1, 24)) && keys[0].has((10, 24)) && !keys[0].has((11, 24)) && !keys[0].has((1, 23)));
+        confirm_box(&mut s, "Exit BadTerm?", "", &[("Y", "Exit"), ("N", "Stay")]);
+        let y = (0..25).find(|&y| Screen::row_text(s.row(y)).contains("Exit    N Stay")).expect("the choices");
+        let x = s.row(y).iter().position(|c| c.ch == b'N').unwrap();
+        let no = take_spots().into_iter().find(|k| k.has((x + 2, y))).expect("the answer");
+        assert_eq!(no.key, Key::Char('n'));
+    }
+
+    #[test]
+    fn scrolling_takes_what_is_chosen_along() {
+        let (mut top, mut on) = (0, 1);
+        scroll_list(&mut top, &mut on, 30, 10, -3);
+        assert_eq!((top, on), (3, 3));
+        scroll_list(&mut top, &mut on, 30, 10, -100);
+        assert_eq!((top, on), (20, 20));
+        on = 29;
+        scroll_list(&mut top, &mut on, 30, 10, 100);
+        assert_eq!((top, on), (0, 9));
+        // A short list stays, and an empty one is no trouble.
+        (top, on) = (0, 2);
+        scroll_list(&mut top, &mut on, 3, 10, -3);
+        assert_eq!((top, on), (0, 2));
+        (top, on) = (0, 0);
+        scroll_list(&mut top, &mut on, 0, 10, -3);
+        assert_eq!((top, on), (0, 0));
     }
 
     #[test]

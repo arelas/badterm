@@ -41,11 +41,19 @@ impl MacroEditor {
         EditAction::None
     }
 
+    /// A click on a row of the screen: the macro on it has the keys now.
+    pub fn click(&mut self, y: usize, values: &[String]) -> Hit {
+        let Some(line) = y.checked_sub(TOP + 2).filter(|l| *l < COUNT) else { return Hit::Nothing };
+        self.line = line;
+        self.field = TextField::new(values.get(line).map_or("", String::as_str), 200);
+        Hit::Focus
+    }
+
     /// Draw it, titled `title`. `fallback`: the settings' macros, shown
     /// where an entry has none of its own.
     pub fn draw(&self, s: &mut Screen, title: &str, values: &[String], fallback: Option<&[String]>) -> (usize, usize) {
         let t = theme::current();
-        let (x, y, w) = (3, 2, COLS_80 - 6);
+        let (x, y, w) = (3, TOP, COLS_80 - 6);
         frame(s, x, y, w, 21, title, t.window.fg(), t.window.bg());
         let mut cursor = (0, 0);
         for i in 0..COUNT {
@@ -91,3 +99,5 @@ impl MacroEditor {
 }
 
 const COLS_80: usize = 80;
+/// The row the window starts on.
+const TOP: usize = 2;

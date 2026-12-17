@@ -1,0 +1,531 @@
+//! The app without its window: keys and the mouse go in, and a pretend BBS on
+//! this computer says what reached it.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{Receiver, channel};
+
+use winit::dpi::PhysicalPosition;
+use winit::keyboard::{Key as WKey, NamedKey};
+
+use super::*;
+use crate::clipboard::tests::Fake;
+use crate::input::tests::{letter, named, press};
+use crate::secrets::tests::Memory;
+
+struct Seat {
+    app: App,
+    events: Receiver<UserEvent>,
+    bbs: TcpStream,
+    clipboard: Fake,
+    opened: Rc<std::cell::RefCell<Vec<String>>>,
+    home: PathBuf,
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn paths(home: &std::path::Path) -> Paths {
+    let at = |name: &str| home.join(name);
+    Paths {
+        directory: at("dialer.toml"),
+        settings: at("settings.toml"),
+        captures: at("captures"),
+        known_hosts: at("known_hosts"),
+        downloads: at("downloads"),
+        files: at("files"),
+        ssh_keys: None,
+        themes: at("themes"),
+        bezels: at("bezels"),
+        bbs_cache: at("cache"),
+        scripts: at("scripts"),
+        update: at("update"),
+        fonts: at("fonts"),
+    }
+}
+
+impl Seat {
+    /// In a call to a BBS that has said nothing yet.
+    fn new(name: &str) -> Seat {
+        let home = std::env::temp_dir().join(format!("badterm-app-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("settings.toml"), "check_updates = false\n").unwrap();
+        let (tell, events) = channel();
+        let mut app = App::new(Proxy::Test(tell), paths(&home), None, None);
+        let clipboard = Fake::default();
+        let opened = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let note = opened.clone();
+        app.clip = clipboard.clip();
+        app.open_url = Box::new(move |url| {
+            note.borrow_mut().push(url.to_string());
+            Ok(())
+        });
+        app.secrets = Rc::new(Memory::default());
+        app.dialer = DialerUi::new(home.clone(), app.secrets.clone());
+        // Two pixels of the window to one of the picture, under a border.
+        app.view_rect = (10, 20, 1280, 832);
+        let door = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut entry = Entry::from_address(&format!("raw://{}", door.local_addr().unwrap())).unwrap();
+        (entry.username, entry.password) = ("caller".into(), "secret".into());
+        app.open_call(entry, None, call::Slot::New);
+        let bbs = door.accept().unwrap().0;
+        bbs.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+        let mut seat = Seat { app, events, bbs, clipboard, opened, home };
+        seat.until(|app| app.in_call());
+        seat
+    }
+
+    fn until(&mut self, done: impl Fn(&App) -> bool) {
+        while !done(&self.app) {
+            match self.events.recv_timeout(Duration::from_secs(10)).expect("nothing more comes of it") {
+                UserEvent::Net(id, ev) => self.app.on_net(id, ev),
+                _ => panic!("only the call was expected to say something"),
+            }
+        }
+    }
+
+    /// The BBS sends this, and it is on the screen.
+    fn says(&mut self, text: &str) {
+        self.bbs.write_all(text.as_bytes()).unwrap();
+        self.bbs.write_all(b"\x1b]2;said\x07").unwrap();
+        self.until(|app| app.tabs[app.active].title.ends_with("said"));
+        let t = self.app.active;
+        self.app.tabs[t].title.clear();
+    }
+
+    /// What the BBS has been sent since it was last asked.
+    fn heard(&mut self) -> Vec<u8> {
+        let mut all = Vec::new();
+        let mut buf = [0; 4096];
+        while let Ok(n) = self.bbs.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n]);
+        }
+        all
+    }
+
+    fn hold(&mut self, mods: ModifiersState) {
+        self.app.modifiers_changed(mods);
+    }
+
+    /// A key typed with these held.
+    fn key(&mut self, mods: ModifiersState, press: Press) {
+        self.hold(mods);
+        self.app.on_key(&press);
+        self.hold(ModifiersState::empty());
+    }
+
+    /// The mouse over the middle of a cell of the screen.
+    fn point(&mut self, (x, y): (usize, usize)) {
+        self.app.on_mouse_move(10.0 + x as f64 * 16.0 + 8.0, 20.0 + y as f64 * 32.0 + 16.0);
+    }
+
+    fn down(&mut self, at: (usize, usize)) {
+        self.point(at);
+        self.app.on_mouse_button(MouseButton::Left, ElementState::Pressed);
+    }
+
+    fn up(&mut self, at: (usize, usize)) {
+        self.point(at);
+        self.app.on_mouse_button(MouseButton::Left, ElementState::Released);
+    }
+
+    fn click(&mut self, button: MouseButton, at: (usize, usize)) {
+        self.point(at);
+        self.app.on_mouse_button(button, ElementState::Pressed);
+        self.app.on_mouse_button(button, ElementState::Released);
+    }
+
+    fn copied(&self) -> String {
+        self.clipboard.clipboard.borrow().clone()
+    }
+
+    fn has_to_paste(&self, text: &str) {
+        *self.clipboard.clipboard.borrow_mut() = text.into();
+    }
+
+    fn file_coming(&mut self) {
+        self.app.tabs[0].session.start_kermit_download().unwrap();
+        self.heard();
+    }
+}
+
+const NONE: ModifiersState = ModifiersState::empty();
+/// The modifier of the hotkeys.
+const HOT: ModifiersState = if cfg!(target_os = "macos") { ModifiersState::SUPER } else { ModifiersState::ALT };
+
+fn ch(c: char) -> Press {
+    letter(c, crate::hotkeys::code(&c.to_uppercase().to_string()).unwrap_or(KeyCode::Quote))
+}
+
+#[test]
+fn what_was_typed_is_what_is_sent() {
+    let mut s = Seat::new("typed");
+    // A dead key, then Space: the accent. One that does not go with the letter.
+    s.key(NONE, press(WKey::Named(NamedKey::Space), " ", KeyCode::Space, Some("'")));
+    s.key(NONE, press(WKey::Character("t".into()), "t", KeyCode::KeyT, Some("'t")));
+    s.key(NONE, press(WKey::Named(NamedKey::Space), " ", KeyCode::Space, Some(" ")));
+    s.key(NONE, named(NamedKey::Enter, KeyCode::Enter));
+    assert_eq!(s.heard(), b"''t \r");
+    // What an input method makes of several keys.
+    s.app.type_text("\u{e9}\u{2019}");
+    assert_eq!(s.heard(), b"\x82'");
+}
+
+#[test]
+fn a_letter_with_alt_is_no_letter() {
+    let mut s = Seat::new("alt");
+    // Q is no hotkey's.
+    s.key(HOT, ch('q'));
+    assert_eq!(s.heard(), b"");
+    s.key(NONE, ch('q'));
+    s.key(ModifiersState::CONTROL, ch('q'));
+    assert_eq!(s.heard(), b"q\x11");
+}
+
+#[test]
+fn a_key_held_as_the_window_came_up_is_not_typed() {
+    assert!(!keys::is_meant(true, true));
+    assert!(keys::is_meant(false, true) && keys::is_meant(true, false) && keys::is_meant(false, false));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn alt_and_a_number_on_the_keypad() {
+    use KeyCode::*;
+    let mut s = Seat::new("number");
+    let number = |s: &mut Seat, keys: &[KeyCode]| {
+        s.hold(HOT);
+        for &k in keys {
+            let digit = char::from(b'0' + (format!("{k:?}").as_bytes()[6] - b'0'));
+            s.app.on_key(&letter(digit, k));
+        }
+        s.hold(NONE);
+        s.heard()
+    };
+    assert_eq!(number(&mut s, &[Numpad1, Numpad7, Numpad6]), [0xB0]);
+    assert_eq!(number(&mut s, &[Numpad0, Numpad2, Numpad3, Numpad3]), [0x82]);
+    assert_eq!(number(&mut s, &[]), b"");
+    s.app.tabs[0].session.term.encoding = Encoding::Utf8;
+    assert_eq!(number(&mut s, &[Numpad1, Numpad7, Numpad6]), "\u{2591}".as_bytes());
+    // The row over the letters is the macros' still.
+    s.app.tabs[0].session.entry.macros = vec!["hi^M".into()];
+    s.key(HOT, letter('1', Digit1));
+    assert_eq!(s.heard(), b"hi\r");
+}
+
+#[test]
+fn nothing_is_sent_into_a_file() {
+    let mut s = Seat::new("transfer");
+    s.has_to_paste("PASTED");
+    s.app.tabs[0].session.entry.macros = vec!["MACRO^M".into()];
+    s.file_coming();
+    s.key(HOT, ch('v'));
+    s.key(HOT, letter('1', KeyCode::Digit1));
+    s.key(HOT, ch('l'));
+    s.click(MouseButton::Right, (5, 5));
+    assert_eq!(String::from_utf8_lossy(&s.heard()), "");
+    // A macro that was pausing goes on after it.
+    s.app.tabs[0].session.cancel_transfer();
+    s.app.session_events(0);
+    s.heard();
+    s.app.tabs[0].macro_steps = vec![crate::macros::Step::Send("later".into())].into();
+    s.file_coming();
+    s.app.run_macro(0);
+    assert!(!s.app.tabs[0].macro_steps.is_empty());
+    assert_eq!(String::from_utf8_lossy(&s.heard()), "");
+    s.app.tabs[0].session.cancel_transfer();
+    s.app.session_events(0);
+    s.heard();
+    s.app.tabs[0].macro_at = Instant::now();
+    s.app.run_macro(0);
+    assert_eq!(s.heard(), b"later");
+}
+
+#[test]
+fn a_paste_goes_where_the_cursor_is() {
+    let mut s = Seat::new("paste");
+    s.has_to_paste("one\ntwo\n");
+    // To the BBS, also from the scrollback, which it returns from.
+    s.says(&"line\r\n".repeat(60));
+    s.app.tabs[0].scroll = 5;
+    s.key(HOT, ch('v'));
+    assert_eq!((s.heard(), s.app.scroll()), (b"one\rtwo\r".to_vec(), 0));
+    s.key(ModifiersState::SHIFT, named(NamedKey::Insert, KeyCode::Insert));
+    assert_eq!(s.heard(), b"one\rtwo\r");
+    // Into a question of BadTerm's, and not past it.
+    s.has_to_paste("  my.ans \nrest");
+    s.key(HOT, ch('s'));
+    assert_eq!(s.app.front(), Front::Save);
+    s.key(ModifiersState::CONTROL, ch('u'));
+    for paste in [(HOT, ch('v')), (ModifiersState::CONTROL, ch('v'))] {
+        s.key(paste.0, paste.1);
+    }
+    s.key(ModifiersState::SHIFT, named(NamedKey::Insert, KeyCode::Insert));
+    assert_eq!(s.heard(), b"");
+    s.key(NONE, named(NamedKey::Enter, KeyCode::Enter));
+    let saved: Vec<_> =
+        std::fs::read_dir(s.home.join("downloads")).unwrap().flatten().map(|f| f.file_name()).collect();
+    assert_eq!(saved, ["my.ansmy.ansmy.ans"]);
+    // Ctrl-V is the BBS's at its own screen.
+    s.key(ModifiersState::CONTROL, ch('v'));
+    assert_eq!(s.heard(), [0x16]);
+}
+
+#[test]
+fn a_password_is_pasted_as_it_is() {
+    let mut s = Seat::new("secret");
+    let mut question = crate::ui::login::tests::sample(false);
+    s.app.tabs[0].login = Some(question);
+    s.has_to_paste(" pass word \n");
+    s.key(HOT, ch('v'));
+    assert_eq!(s.app.tabs[0].login.as_ref().unwrap().field.value, " pass word ");
+    question = crate::ui::login::tests::sample(false);
+    question.echo = true;
+    s.app.tabs[0].login = Some(question);
+    s.key(HOT, ch('v'));
+    assert_eq!(s.app.tabs[0].login.as_ref().unwrap().field.value, "pass word");
+    assert_eq!(s.heard(), b"");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn ctrl_shift_c_and_v_are_not_the_bbss() {
+    let mut s = Seat::new("ctrlshift");
+    let both = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    s.has_to_paste("pasted");
+    s.key(both, ch('V'));
+    assert_eq!(s.heard(), b"pasted");
+    s.key(both, ch('C'));
+    assert_eq!(s.heard(), b"", "no Ctrl-C, which stops a listing");
+    s.says("\x1b[2JHELLO WORLD");
+    s.down((0, 0));
+    s.up((4, 0));
+    s.has_to_paste("other");
+    s.key(both, ch('C'));
+    assert_eq!(s.copied(), "HELLO");
+}
+
+#[test]
+fn the_middle_and_the_right_button_paste() {
+    let mut s = Seat::new("buttons");
+    s.has_to_paste("usual");
+    *s.clipboard.selected.borrow_mut() = "selected".into();
+    s.click(MouseButton::Right, (3, 3));
+    assert_eq!(s.heard(), b"usual");
+    s.click(MouseButton::Middle, (3, 3));
+    assert_eq!(s.heard(), b"selected");
+    s.app.settings.right_click = RightClick::Nothing;
+    s.click(MouseButton::Right, (3, 3));
+    assert_eq!(s.heard(), b"");
+    // To a BBS that has the mouse they are a press and a release.
+    s.says("\x1b[?1000h\x1b[?1006h");
+    s.click(MouseButton::Right, (3, 3));
+    assert_eq!(s.heard(), b"\x1b[<2;4;4M\x1b[<2;4;4m");
+}
+
+#[test]
+fn what_is_copied_is_what_was_marked() {
+    let mut s = Seat::new("marked");
+    s.says("\x1b[2J\x1b[HMARKED TEXT");
+    s.down((0, 0));
+    s.point((5, 0));
+    // The BBS draws over it, and is answered as ever.
+    s.says("\x1b[HOTHER STUFF\x1b[6n");
+    assert_eq!(s.heard(), b"\x1b[1;12R");
+    s.up((10, 0));
+    assert_eq!(s.copied(), "MARKED TEXT");
+    // Both the clipboard and what the middle button pastes.
+    if crate::clipboard::HAS_SELECTED {
+        assert_eq!(*s.clipboard.selected.borrow(), "MARKED TEXT");
+    }
+    assert_eq!((s.app.selection, s.app.drag.is_some()), (None, false));
+    // A click alone selects nothing.
+    s.has_to_paste("kept");
+    s.click(MouseButton::Left, (3, 0));
+    assert_eq!((s.copied().as_str(), s.app.selection), ("kept", None));
+}
+
+#[test]
+fn double_clicks_and_rectangles() {
+    let mut s = Seat::new("double");
+    s.says("\x1b[2J\x1b[Hone two.three four\r\nabc def.ghijk lmn");
+    s.click(MouseButton::Left, (6, 0));
+    s.click(MouseButton::Left, (6, 0));
+    assert_eq!(s.copied(), "two.three");
+    s.click(MouseButton::Left, (6, 0));
+    assert_eq!(s.copied(), "one two.three four");
+    s.hold(ModifiersState::ALT);
+    s.down((4, 0));
+    s.up((6, 1));
+    assert_eq!(s.copied(), "two\ndef");
+}
+
+#[test]
+fn shift_keeps_the_mouse_and_copies_text() {
+    let mut s = Seat::new("shift");
+    s.says("\x1b[2J\x1b[H\x1b[1;33mHELLO\x1b[0m");
+    // Without the BBS having the mouse, Shift copies with the colors.
+    s.hold(ModifiersState::SHIFT);
+    s.down((0, 0));
+    s.up((4, 0));
+    assert!(s.copied().contains("\x1b[0;1;33m"), "{:?}", s.copied());
+    // With it, Shift is how text is selected at all.
+    s.says("\x1b[?1000h");
+    s.down((0, 0));
+    s.up((4, 0));
+    assert_eq!(s.copied(), "HELLO");
+    s.hold(ModifiersState::SHIFT | ModifiersState::CONTROL);
+    s.down((0, 0));
+    s.up((4, 0));
+    assert!(s.copied().contains("HELLO") && s.copied().contains("\x1b["), "{:?}", s.copied());
+    assert_eq!(s.heard(), b"");
+}
+
+#[test]
+fn only_clicks_on_its_screen_are_the_bbss() {
+    let mut s = Seat::new("overlay");
+    s.says("\x1b[?1000h\x1b[?1006h");
+    s.click(MouseButton::Left, (0, 24));
+    assert_eq!(s.heard(), b"\x1b[<0;1;25M\x1b[<0;1;25m");
+    // The status bar, the border, and BadTerm's own screens.
+    s.click(MouseButton::Left, (0, 25));
+    s.app.on_mouse_move(3.0, 100.0);
+    s.app.on_mouse_button(MouseButton::Left, ElementState::Pressed);
+    s.app.on_mouse_button(MouseButton::Left, ElementState::Released);
+    for open in
+        [|a: &mut App| a.settings_open = true, |a: &mut App| a.help_open = true, |a: &mut App| a.confirm_exit = true]
+    {
+        open(&mut s.app);
+        s.click(MouseButton::Left, (0, 0));
+        (s.app.settings_open, s.app.help_open, s.app.confirm_exit) = (false, false, false);
+    }
+    s.app.tabs[0].download_prompt = Some(DownloadPrompt::new(0));
+    s.click(MouseButton::Left, (0, 0));
+    s.app.tabs[0].download_prompt = None;
+    assert_eq!(s.heard(), b"");
+    // One that went down there comes up wherever the mouse is.
+    s.down((5, 5));
+    s.up((5, 25));
+    assert_eq!(s.heard(), b"\x1b[<0;6;6M\x1b[<0;6;25m");
+}
+
+#[test]
+fn a_tabs_chip_is_not_the_bbss() {
+    let mut s = Seat::new("chips");
+    let (id, entry) = (s.app.tabs[0].id, s.app.tabs[0].session.entry.clone());
+    s.app.tabs.insert(0, Tab::new(Session::new(entry, 80, 25, session_config(&s.home)), id + 1, None));
+    s.app.active = 1;
+    s.says("\x1b[?1000h\x1b[?1006h");
+    // The first chip, at the start of the status bar.
+    s.click(MouseButton::Left, (1, 25));
+    assert_eq!((s.app.active, s.heard()), (0, b"".to_vec()));
+}
+
+fn session_config(home: &std::path::Path) -> SessionConfig {
+    SessionConfig {
+        scrollback: 10,
+        known_hosts: home.join("known"),
+        download_dir: home.join("downloads"),
+        ssh_agent: false,
+        ssh_key_dir: None,
+        modem: Default::default(),
+    }
+}
+
+#[test]
+fn a_slow_wheel_adds_up() {
+    let mut s = Seat::new("wheel");
+    s.says(&"line\r\n".repeat(60));
+    for _ in 0..8 {
+        s.app.on_wheel(MouseScrollDelta::LineDelta(0.0, 0.125));
+    }
+    assert_eq!(s.app.scroll(), 3);
+    // A touchpad, over cells 32 pixels high.
+    for _ in 0..10 {
+        s.app.on_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -8.0)));
+    }
+    assert_eq!(s.app.scroll(), 1);
+    // Turned round: what was left over the other way is forgotten.
+    s.app.on_wheel(MouseScrollDelta::LineDelta(0.0, 0.34));
+    assert_eq!(s.app.scroll(), 2);
+    s.app.tabs[0].scroll = 0;
+    // To the BBS a report for each notch.
+    s.says("\x1b[?1000h\x1b[?1006h");
+    s.point((0, 0));
+    for _ in 0..8 {
+        s.app.on_wheel(MouseScrollDelta::LineDelta(0.0, -0.25));
+    }
+    assert_eq!(s.heard(), b"\x1b[<65;1;1M\x1b[<65;1;1M");
+}
+
+#[test]
+fn addresses_open() {
+    let mut s = Seat::new("links");
+    let key = if cfg!(target_os = "macos") { ModifiersState::SUPER } else { ModifiersState::CONTROL };
+    s.says("\x1b[2J\x1b[Hsee https://badterm.com/ now, file:///etc/passwd");
+    s.hold(key);
+    s.click(MouseButton::Left, (10, 0));
+    s.click(MouseButton::Left, (40, 0));
+    assert_eq!(*s.opened.borrow(), ["https://badterm.com/"]);
+    // Dragged from there it is text being selected.
+    s.down((4, 0));
+    s.up((8, 0));
+    assert_eq!(s.copied(), "https");
+    // Also where the BBS has the mouse, which hears of other clicks.
+    s.says("\x1b[?1000h\x1b[?1006h");
+    s.click(MouseButton::Left, (10, 0));
+    let heard = s.heard();
+    assert_eq!((s.opened.borrow().len(), heard), (2, b"".to_vec()));
+    s.hold(NONE);
+    s.click(MouseButton::Left, (10, 0));
+    let heard = s.heard();
+    assert_eq!((s.opened.borrow().len(), heard), (2, b"\x1b[<0;11;1M\x1b[<0;11;1m".to_vec()));
+}
+
+#[test]
+fn the_directory_answers_the_mouse() {
+    let mut s = Seat::new("dialer");
+    s.app.close_tab(0);
+    s.app.directory = Directory::default();
+    s.app
+        .directory
+        .merge((0..40).map(|i| Entry::from_address(&format!("raw://127.0.0.1:{}", i + 1)).unwrap()).collect());
+    // The idle screen's first key opens it.
+    ui::metal::set_art(ui::metal::Art::Alive);
+    s.click(MouseButton::Left, (3, 15));
+    assert_eq!(s.app.front(), Front::Dialer);
+    let mut page = Screen::new(80, 25, 0);
+    s.app.dialer.draw(&mut page, &s.app.directory);
+    let row = (0..25).find(|&y| Screen::row_text(page.row(y)).contains("127.0.0.1:3 ")).expect("the third entry");
+    s.click(MouseButton::Left, (10, row));
+    assert!(s.app.tabs.is_empty());
+    s.click(MouseButton::Left, (10, row));
+    assert_eq!(s.app.tabs.len(), 1);
+    assert_eq!(s.app.tabs[0].session.entry.address(), s.app.directory.entries[2].address());
+    // The wheel scrolls it, and the right button closes it.
+    s.app.dialer_open = true;
+    s.app.on_wheel(MouseScrollDelta::LineDelta(0.0, -2.0));
+    s.app.dialer.draw(&mut page, &s.app.directory);
+    assert!((0..25).all(|y| !Screen::row_text(page.row(y)).contains("127.0.0.1:6 ")));
+    s.click(MouseButton::Right, (10, 12));
+    assert_eq!(s.app.front(), Front::Terminal);
+}
+
+#[test]
+fn the_close_button_asks_in_a_call() {
+    let mut s = Seat::new("close");
+    s.app.close_window();
+    assert_eq!((s.app.front(), s.app.quit), (Front::Exit, false));
+    s.key(NONE, ch('n'));
+    assert_eq!((s.app.front(), s.app.quit), (Front::Terminal, false));
+    s.app.close_window();
+    s.key(NONE, ch('y'));
+    assert!(s.app.quit);
+}

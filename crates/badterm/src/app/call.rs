@@ -87,7 +87,7 @@ impl App {
         // Its music is heard now; a selection belonged to the one before.
         self.player.show(tab.id);
         self.selection = None;
-        self.dragging = false;
+        self.drag = None;
         self.mouse_held = None;
         self.mouse_reported = None;
         self.set_title(&title);
@@ -106,6 +106,7 @@ impl App {
         if self.tabs.is_empty() {
             self.active = 0;
             self.selection = None;
+            self.drag = None;
             return self.set_title("BadTerm");
         }
         let next = tabs::after_close(self.active, t, len);
@@ -211,9 +212,13 @@ impl App {
         let connected = matches!(ev, NetEvent::Connected(_));
         let closed = matches!(ev, NetEvent::Closed(_));
         let data = matches!(ev, NetEvent::Data(_));
-        // New text moves what a selection was over.
-        if data && on_screen && !self.dragging && self.tabs[t].scroll == 0 {
-            self.selection = None;
+        // New text moves what a selection was over (or will have, once the
+        // button is up).
+        if data && on_screen && self.tabs[t].scroll == 0 {
+            match &mut self.drag {
+                Some(d) => d.stale = true,
+                None => self.selection = None,
+            }
         }
         let tab = &mut self.tabs[t];
         tab.session.handle(ev);
@@ -517,9 +522,10 @@ impl App {
     /// Send keyboard macro `i` (Alt-1 is 0) to the call on screen, pausing
     /// where it says.
     pub(super) fn start_macro(&mut self, i: usize) {
-        let Some(session) = self.session().filter(|s| s.state == State::Connected) else {
-            return self.notify("Not connected");
-        };
+        if !self.can_send() {
+            return;
+        }
+        let Some(session) = self.session() else { return };
         // The entry's own, or the settings'.
         let own = session.entry.macros.get(i).filter(|m| !m.is_empty());
         let text = own.or(self.settings.macros.get(i)).cloned().unwrap_or_default();
@@ -546,6 +552,11 @@ impl App {
         }
         if tab.session.state != State::Connected {
             tab.macro_steps.clear();
+            return;
+        }
+        // Not into a file on its way, or one the BBS waits for.
+        if tab.session.transfer().is_some() || tab.session.upload_requested() {
+            tab.macro_at = Instant::now() + crate::macros::PAUSE;
             return;
         }
         while let Some(step) = tab.macro_steps.pop_front() {
@@ -578,15 +589,46 @@ impl App {
         self.notify_from(t, msg);
     }
 
-    pub(super) fn paste(&mut self) {
-        let Some(session) = self.tab_mut().map(|t| &mut t.session) else { return };
-        let text = match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+    /// Paste: into the text field that has the cursor, or to the BBS.
+    pub(super) fn paste(&mut self, which: Which) {
+        let field = self.takes();
+        if field == Takes::Nothing && !self.can_send() {
+            return;
+        }
+        let text = match self.clip.get(which) {
+            Ok(t) if t.is_empty() => return self.notify("There is no text to paste"),
             Ok(t) => t,
             Err(e) => return self.notify(format!("Paste failed: {e}")),
         };
-        let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        let bytes = session.term.paste(&text);
+        if field != Takes::Nothing {
+            return self.paste_into_field(&text, field);
+        }
+        let Some(session) = self.tab_mut().map(|t| &mut t.session) else { return };
+        let bytes = session.term.paste(&text.replace("\r\n", "\r").replace('\n', "\r"));
+        session.term.interrupt();
         session.send(&bytes);
+        self.selection = None;
+    }
+
+    /// Type text from the clipboard into a text field: its first line, as a
+    /// field has one.
+    fn paste_into_field(&mut self, text: &str, field: Takes) {
+        let line = text.trim_start_matches(['\r', '\n']).lines().next().unwrap_or("");
+        let line = if field == Takes::Secret { line } else { line.trim() };
+        let mut changed = false;
+        for c in line.chars().filter(|c| !c.is_control()) {
+            if self.front() == Front::Dialer {
+                // What changes is saved once, not at each character.
+                let action = self.dialer.handle_key(Key::Char(c), Mods::default(), &mut self.directory);
+                changed |= matches!(action, Action::Changed);
+            } else {
+                self.front_key(Key::Char(c), Mods::default());
+            }
+        }
+        if changed {
+            self.save_directory();
+        }
+        self.request_redraw();
     }
 
     /// Write the scrollback (or, for a PNG, the screen) to `path`; returns

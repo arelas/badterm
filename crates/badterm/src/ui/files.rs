@@ -71,6 +71,10 @@ pub struct FilePicker {
     /// The folder shown isn't made yet (choosing a folder, or saving): it
     /// will be, when used.
     missing: bool,
+    /// Where the list was last drawn: its first row, and how many show. And
+    /// the row with the name to save as.
+    shown: (usize, usize),
+    name_at: usize,
 }
 
 impl FilePicker {
@@ -117,6 +121,8 @@ impl FilePicker {
             on_name: purpose == Purpose::Save,
             replace: None,
             missing: false,
+            shown: (0, 0),
+            name_at: 0,
         }
     }
 
@@ -128,6 +134,37 @@ impl FilePicker {
     /// not out of the picker.
     pub fn is_typing(&self) -> bool {
         self.typing.is_some()
+    }
+
+    /// What a paste goes into.
+    pub fn takes(&self) -> Takes {
+        if self.typing.is_some() || self.on_name { Takes::Text } else { Takes::Nothing }
+    }
+
+    /// A click on row `y` of the screen it was drawn on.
+    pub fn click(&mut self, y: usize) -> Hit {
+        if self.typing.is_some() {
+            return Hit::Nothing;
+        }
+        if self.purpose == Purpose::Save && y == self.name_at {
+            self.on_name = true;
+            return Hit::Focus;
+        }
+        let (first, rows) = self.shown;
+        let Some(row) = y.checked_sub(first).filter(|r| *r < rows) else { return Hit::Nothing };
+        if self.top + row >= self.items.len() {
+            return Hit::Nothing;
+        }
+        self.selected = self.top + row;
+        self.on_name = false;
+        Hit::Row
+    }
+
+    /// The mouse wheel: up is positive.
+    pub fn scroll(&mut self, lines: isize) {
+        if self.typing.is_none() {
+            scroll_list(&mut self.top, &mut self.selected, self.items.len(), self.shown.1, lines);
+        }
     }
 
     /// Show `dir`, or say why it can't be read (and stay put).
@@ -378,7 +415,7 @@ impl FilePicker {
         let t = theme::current();
         let path = self.dir.to_string_lossy();
         let shown: String = if path.chars().count() > w {
-            format!("\u{2026}{}", path.chars().skip(path.chars().count() + 1 - w).collect::<String>())
+            format!("\u{00AB}{}", path.chars().skip(path.chars().count() + 1 - w).collect::<String>())
         } else {
             path.into_owned()
         };
@@ -396,6 +433,7 @@ impl FilePicker {
         // Saving: the list stops two rows short, for the name.
         let saving = self.purpose == Purpose::Save;
         let rows = h.saturating_sub(if saving { 3 } else { 1 });
+        (self.shown, self.name_at) = ((y + 1, rows), y + h - 2);
         if self.selected < self.top {
             self.top = self.selected;
         } else if self.selected >= self.top + rows {

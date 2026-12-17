@@ -39,7 +39,7 @@ pub enum SaveAction {
 /// The save window: where to save, browsed for, and the name, whose
 /// extension picks the format.
 pub struct SavePrompt {
-    picker: FilePicker,
+    pub picker: FilePicker,
 }
 
 impl SavePrompt {

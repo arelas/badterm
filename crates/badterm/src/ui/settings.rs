@@ -118,6 +118,31 @@ fn is_folder(item: usize) -> bool {
     (I_FOLDER..I_FOLDER + 5).contains(&item)
 }
 
+/// Where the settings' window is, and how big.
+const MENU_X: usize = 4;
+const MENU_Y: usize = 4;
+const MENU_W: usize = 72;
+const MENU_H: usize = 18;
+/// Where the list of the parts to color is, and the grid of colors.
+const PARTS_Y: usize = 2;
+const GRID_X: usize = 40;
+const GRID_Y: usize = 2;
+
+/// Where each tab's name is in the window, with a blank either side.
+fn tab_names() -> impl Iterator<Item = (usize, String)> {
+    let mut x = MENU_X + 4;
+    TABS.iter().map(move |(name, _)| {
+        let name = format!(" {name} ");
+        let at = x;
+        x += name.len() + 3;
+        (at, name)
+    })
+}
+
+fn tab_at(x: usize) -> Option<usize> {
+    tab_names().position(|(at, name)| (at..at + name.len()).contains(&x))
+}
+
 /// Rows of the color grid: the eight background colors (bright ones blink
 /// on a real VGA, so the interface leaves them out, as Telix did).
 const GRID_BGS: u8 = 8;
@@ -217,7 +242,7 @@ impl SettingsUi {
                     *waiting = false;
                     let to = match key {
                         Key::Enter => Some("Enter".to_string()),
-                        Key::Char(c) if c.is_ascii_alphabetic() => Some(c.to_ascii_uppercase().to_string()),
+                        Key::Char(c) => crate::hotkeys::chosen(c, mods.shift),
                         _ => None,
                     };
                     if let Some(to) = to {
@@ -233,7 +258,7 @@ impl SettingsUi {
                     Key::Left | Key::Right => *sel = (*sel + half) % (half * 2),
                     Key::Enter | Key::Char(' ') => *waiting = true,
                     Key::Delete | Key::Backspace => {
-                        crate::hotkeys::assign(&mut settings.hotkeys, usual, usual);
+                        crate::hotkeys::put_back(&mut settings.hotkeys, usual);
                         return Action::Changed;
                     }
                     _ => {}
@@ -325,6 +350,78 @@ impl SettingsUi {
                 theme::set_current(settings.colors);
                 Action::Changed
             }
+        }
+    }
+
+    /// What a paste goes into.
+    pub fn takes(&self) -> Takes {
+        match &self.mode {
+            Mode::Prompt(..) | Mode::Macros(..) => Takes::Text,
+            Mode::Pick(_, picker) => picker.takes(),
+            _ => Takes::Nothing,
+        }
+    }
+
+    /// A click at (x, y): a tab, an item, its arrows, or a part or color.
+    pub fn click(&mut self, x: usize, y: usize, settings: &mut Settings) -> Hit {
+        match &mut self.mode {
+            Mode::Menu => {
+                if y == MENU_Y + 2 {
+                    let Some(tab) = tab_at(x) else { return Hit::Nothing };
+                    self.select(tab, self.item_on[tab]);
+                    return Hit::Focus;
+                }
+                let items = TABS[self.tab].1;
+                let Some(pos) = y.checked_sub(MENU_Y + 5).filter(|p| *p < items.len()) else { return Hit::Nothing };
+                self.select(self.tab, pos);
+                let opens = ACTIONS.contains(&self.item) || is_folder(self.item);
+                match x.checked_sub(MENU_X + 23) {
+                    Some(0..=1) if !opens => Hit::Key(Key::Left),
+                    Some(24..=26) if !opens => Hit::Key(Key::Right),
+                    _ => Hit::Row,
+                }
+            }
+            Mode::Parts => match y.checked_sub(PARTS_Y + 1).filter(|p| *p < Theme::NAMES.len() && x < GRID_X - 2) {
+                Some(part) => {
+                    self.part = part;
+                    Hit::Row
+                }
+                None => Hit::Nothing,
+            },
+            Mode::Grid { .. } => {
+                let (Some(fg), Some(bg)) = (x.checked_sub(GRID_X + 2), y.checked_sub(GRID_Y + 1)) else {
+                    return Hit::Nothing;
+                };
+                if fg / 2 >= 16 || bg >= GRID_BGS as usize {
+                    return Hit::Nothing;
+                }
+                settings.colors.set(self.part, Attr::new(fg as u8 / 2, bg as u8));
+                theme::set_current(settings.colors);
+                Hit::Row
+            }
+            Mode::Pick(_, picker) => picker.click(y),
+            Mode::Macros(editor) => editor.click(y, &settings.macros),
+            Mode::Hotkeys(sel, waiting) => {
+                *waiting = false;
+                let half = crate::hotkeys::ALL.len().div_ceil(2);
+                let row = y.checked_sub(4).filter(|r| *r < half);
+                let Some(row) = row else { return Hit::Nothing };
+                let i = row + if x >= 42 { half } else { 0 };
+                if i >= crate::hotkeys::ALL.len() {
+                    return Hit::Nothing;
+                }
+                *sel = i;
+                Hit::Row
+            }
+            Mode::Message(_) => Hit::Key(Key::Escape),
+            Mode::Prompt(..) => Hit::Nothing,
+        }
+    }
+
+    /// The mouse wheel: up is positive.
+    pub fn scroll(&mut self, lines: isize) {
+        if let Mode::Pick(_, picker) = &mut self.mode {
+            picker.scroll(lines);
         }
     }
 
@@ -616,10 +713,12 @@ impl SettingsUi {
             let focused = i == sel;
             let key = if focused && waiting { "?".to_string() } else { crate::hotkeys::label(usual) };
             let a = if focused { t.input } else { t.keys };
-            text(s, cx, yy, 10, &format!(" {key:<9}"), a.fg(), a.bg());
-            label(s, cx + 11, yy, what, t.window_text.fg(), t.window_text.bg());
+            // (A Mac's "Shift-Cmd-C" needs the room.)
+            let w = 10.max(key.len() + 2);
+            text(s, cx, yy, w, &format!(" {key}"), a.fg(), a.bg());
+            label(s, cx + w + 1, yy, what, t.window_text.fg(), t.window_text.bg());
         }
-        let moved = crate::hotkeys::ALL.iter().filter(|(k, _)| crate::hotkeys::key(k) != *k).count();
+        let moved = crate::hotkeys::ALL.iter().filter(|(k, _)| crate::hotkeys::is_moved(k)).count();
         let note = match moved {
             0 => "Each is where it usually is.".to_string(),
             1 => "One is moved from its usual key; Del puts it back.".to_string(),
@@ -631,16 +730,12 @@ impl SettingsUi {
 
     fn draw_menu(&self, s: &mut Screen, settings: &Settings, own_crt: Option<&str>, update: Option<&str>) {
         let t = theme::current();
-        let (w, h) = (72, 18);
-        let (x, y) = ((COLS - w) / 2, 4);
+        let (x, y, w, h) = (MENU_X, MENU_Y, MENU_W, MENU_H);
         frame(s, x, y, w, h, "Settings", t.window.fg(), t.window.bg());
         // The tabs, along the top as in NetRunner.
-        let mut tx = x + 4;
-        for (i, (name, _)) in TABS.iter().enumerate() {
+        for (i, (tx, name)) in tab_names().enumerate() {
             let a = if i == self.tab { t.selected } else { t.window_text };
-            let label_text = format!(" {name} ");
-            text(s, tx, y + 2, label_text.len(), &label_text, a.fg(), a.bg());
-            tx += label_text.len() + 3;
+            text(s, tx, y + 2, name.len(), &name, a.fg(), a.bg());
         }
         for (pos, &item) in TABS[self.tab].1.iter().enumerate() {
             let yy = y + 5 + pos;
@@ -653,7 +748,7 @@ impl SettingsUi {
                 let shown = path.to_string_lossy().into_owned();
                 let room = w - 26;
                 let shown = if shown.chars().count() > room {
-                    format!("\u{2026}{}", shown.chars().skip(shown.chars().count() + 1 - room).collect::<String>())
+                    format!("\u{00AB}{}", shown.chars().skip(shown.chars().count() + 1 - room).collect::<String>())
                 } else {
                     shown
                 };
@@ -752,7 +847,7 @@ impl SettingsUi {
         let picking = matches!(self.mode, Mode::Grid { .. });
 
         // The parts, each named in its own colors.
-        let (lx, ly, lw) = (1, 2, 36);
+        let (lx, ly, lw) = (1, PARTS_Y, 36);
         frame(s, lx, ly, lw, Theme::NAMES.len() + 2, "Parts", t.window.fg(), t.window.bg());
         for (i, name) in Theme::NAMES.iter().enumerate() {
             let a = settings.colors.get(i);
@@ -764,7 +859,7 @@ impl SettingsUi {
         }
 
         // The grid: foreground across, background down.
-        let (gx, gy) = (40, 2);
+        let (gx, gy) = (GRID_X, GRID_Y);
         let title = if picking { "Pick colors" } else { "Colors" };
         frame(s, gx, gy, 16 * 2 + 4, GRID_BGS as usize + 2, title, t.window.fg(), t.window.bg());
         let chosen = settings.colors.get(self.part);

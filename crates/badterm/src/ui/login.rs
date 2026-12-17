@@ -72,6 +72,10 @@ impl LoginPrompt {
         LoginAction::None
     }
 
+    pub fn takes(&self) -> Takes {
+        if self.echo { Takes::Text } else { Takes::Secret }
+    }
+
     /// Draw the dialog; returns the text cursor position.
     pub fn draw(&self, s: &mut Screen) -> (usize, usize) {
         let info: Vec<String> =
@@ -99,6 +103,7 @@ impl LoginPrompt {
                 t.window_text.fg(),
                 t.window_text.bg(),
             );
+            spot(x + 3, row, W - 6, Key::Tab);
             row += 1;
         }
         key_line(s, x + 3, row, W - 6, "Enter log in   Esc cancel", t.keys, t.window_text);
