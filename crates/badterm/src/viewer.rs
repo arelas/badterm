@@ -33,8 +33,12 @@ pub struct RenderOptions {
     pub curvature: crate::crt::Curvature,
 }
 
-/// The tallest picture drawn from one file.
+/// The rows art is played into at the least (room for whatever moves the
+/// cursor down), and the tallest picture `--render` draws.
 const MAX_ROWS: usize = 2000;
+
+/// The most cells a file's art may take: 25,000 rows of 80 columns.
+const MAX_CELLS: usize = 2_000_000;
 
 /// The widest art the viewer lays out.
 const MAX_COLS: usize = 1000;
@@ -91,7 +95,7 @@ pub fn load_file(data: &[u8], name: &str, font: u8, screen_only: bool) -> Art {
         _ => 80,
     };
     let font = if font != 0 { font } else { sauce.as_ref().map_or(0, Sauce::cterm_font) };
-    let rows = if screen_only { 25 } else { MAX_ROWS };
+    let rows = if screen_only { 25 } else { art_rows(content, cols, sauce.as_ref().map_or(0, |s| s.lines.into())) };
     let mut term = Terminal::new(cols, rows, 0);
     let avatar = sauce.as_ref().is_some_and(|s| s.data_type == 1 && s.file_type == 5) || ext == "avt";
     if avatar {
@@ -109,10 +113,40 @@ pub fn load_file(data: &[u8], name: &str, font: u8, screen_only: bool) -> Art {
     term.screen.base_ice = ice;
     term.screen.base_font = font;
     term.screen.look.fonts[0] = font;
-    term.feed(content);
+    if screen_only {
+        term.feed(content);
+    } else {
+        feed_keeping_top(&mut term, content);
+    }
     let used = if screen_only { 25 } else { rows_used(&term) };
     let font_height = sauce.as_ref().and_then(Sauce::font_height);
     Art { term, rows: used, sauce, font_height }
+}
+
+/// How tall a terminal art is played into: room for every line the file
+/// can make (its line feeds, its long lines wrapping, SAUCE's count), so
+/// that none scrolls away, and MAX_ROWS at least; within MAX_CELLS.
+fn art_rows(content: &[u8], cols: usize, sauce_lines: usize) -> usize {
+    let cols = cols.max(1);
+    let lines = content.iter().filter(|&&b| b == b'\n').count() + content.len() / cols + 1;
+    lines.max(sauce_lines).max(MAX_ROWS).min((MAX_CELLS / cols).max(MAX_ROWS))
+}
+
+/// Play art in, stopping before its first lines could scroll away: art
+/// longer than the terminal loses its end, never its beginning (its title,
+/// the group's logo), as art viewers show a file from the top.
+fn feed_keeping_top(term: &mut Terminal, content: &[u8]) {
+    const PIECE: usize = 1024;
+    let mut rest = content;
+    while !rest.is_empty() {
+        let near = term.screen.cursor().1 + PIECE >= term.screen.rows();
+        let n = if near { 1 } else { PIECE.min(rest.len()) };
+        if near && term.screen.cursor().1 + 1 >= term.screen.rows() {
+            break;
+        }
+        term.feed(&rest[..n]);
+        rest = &rest[n..];
+    }
 }
 
 /// The rows art uses, down to its last that isn't blank (a screen at least).
@@ -262,6 +296,11 @@ pub fn render_file(input: &Path, output: &Path, opts: RenderOptions) -> Result<(
     let ice = term.screen.ice_colors;
     let cols = term.screen.cols();
 
+    // From the top, as tall as a picture is drawn.
+    if used > MAX_ROWS {
+        log::warn!("{} is {used} lines; the picture shows the first {MAX_ROWS}", input.display());
+    }
+    let used = used.min(MAX_ROWS);
     let lines: Vec<&[Cell]> = (0..used).map(|y| term.screen.row(y)).collect();
     let mut r = Renderer::new(base, cols, used);
     r.set_layout(base, cell_w, cols, used);
@@ -369,6 +408,20 @@ mod tests {
 
     /// The scene's other two formats: binary text and XBin, cells as
     /// they are (Ctrl-Z and all), XBin's runs, palette and font.
+    /// A file longer than 2000 lines is shown from its first line to its
+    /// last; and `--render` draws it from the top.
+    #[test]
+    fn long_art_keeps_its_top() {
+        let mut file: Vec<u8> = (1..=2500).flat_map(|i| format!("line {i}\r\n").into_bytes()).collect();
+        let art = load_file(&file, "tall.ans", 0, false);
+        let line = |art: &Art, y: usize| Screen::row_text(art.term.screen.row(y));
+        assert_eq!((art.rows, line(&art, 0), line(&art, 2499)), (2500, "line 1".into(), "line 2500".into()));
+        // Longer than it can hold: the end goes, not the beginning.
+        file = (1..=30_000).flat_map(|i| format!("{i}\n").into_bytes()).collect();
+        let art = load_file(&file, "huge.asc", 0, false);
+        assert_eq!((art.term.screen.rows(), line(&art, 0)), (25_000, "1".into()));
+    }
+
     #[test]
     fn bin_and_xbin() {
         // A 2x2 .BIN (SAUCE: 2 columns), whose cells hold Ctrl-Z and ESC.
