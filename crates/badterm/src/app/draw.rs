@@ -188,8 +188,18 @@ impl App {
         }
         ui::take_spots();
 
+        // Art in the viewer: the letter spacing, font and shape it was drawn
+        // with, when its SAUCE record says.
+        let dots = if self.settings.nine_dot { 9 } else { 8 };
+        let art_asks = self
+            .art
+            .as_ref()
+            .filter(|_| !(splash || self.help_open || self.settings_open || self.art_picker.is_some()))
+            .map(|v| (v.art.cell_width(dots), v.art.font_height, v.art.sauce.as_ref().and_then(|s| s.stretch)));
         // An entry can do without the status bar on its screen.
         let mut has_status = true;
+        // The system a call's screen is of, when one is showing.
+        let mut shown_encoding = None;
         let frame = match self.tabs.get(self.active) {
             _ if splash || self.help_open || self.settings_open || self.art_picker.is_some() => {
                 let mut rows: Vec<&[Cell]> = (0..settings_ui::ROWS).map(|y| self.page_screen.row(y)).collect();
@@ -210,6 +220,7 @@ impl App {
             }
             Some(tab) if overlay => {
                 let session = &tab.session;
+                shown_encoding = Some(session.term.encoding);
                 let mut rows: Vec<&[Cell]> = (0..self.overlay.rows()).map(|y| self.overlay.row(y)).collect();
                 has_status = !session.entry.hide_status;
                 if has_status {
@@ -229,6 +240,7 @@ impl App {
             }
             Some(tab) => {
                 let session = &tab.session;
+                shown_encoding = Some(session.term.encoding);
                 let sc = &session.term.screen;
                 // While text is being selected, what is selected from.
                 let mut rows: Vec<&[Cell]> = match &self.drag {
@@ -306,10 +318,12 @@ impl App {
         // screen is showing; one more row for the status bar.
         let text_rows = frame.rows.len() - usize::from(has_status);
         let cols = frame.rows.first().map_or(COLS, |r| r.len());
-        let cell_w = if self.settings.nine_dot { 9 } else { 8 };
+        let cell_w = art_asks.map_or(dots, |a| a.0);
         // A C64 or Atari screen is laid out in its 8x8 font.
         let base = if frame.look_rows > 0 && Font::eight_only(frame.look.fonts[0]) {
             Font::vga_8x8()
+        } else if let Some(h) = art_asks.and_then(|a| a.1) {
+            crate::viewer::font_of_height(h)
         } else {
             Self::font_for(text_rows)
         };
@@ -332,7 +346,15 @@ impl App {
         };
         // A forced shape for the text area (4:3: 640x400, or
         // 720x400, as on a CRT); the status bar comes along.
-        let pixel_aspect = match self.settings.aspect.ratio() {
+        let ratio = match art_asks.and_then(|a| a.2) {
+            Some(true) => Some(4.0 / 3.0),
+            Some(false) => None,
+            None if self.settings.aspect == crate::settings::Aspect::Machine => {
+                shown_encoding.and_then(|e| crate::settings::Aspect::machine_ratio(e, cols, text_rows))
+            }
+            None => self.settings.aspect.ratio(),
+        };
+        let pixel_aspect = match ratio {
             Some(ratio) => {
                 let text_h = (self.renderer.native_height() * text_rows / frame.rows.len()) as f64;
                 self.renderer.native_width() as f64 / text_h / ratio
@@ -531,7 +553,7 @@ fn call_status(tab: &Tab, notice: Option<String>, calls: usize) -> (String, bool
 }
 
 /// A RIP, IGS or SkyPix system's graphics, to draw under its screen.
-fn bbs_graphics(session: &Session) -> Option<crate::render::Graphics<'_>> {
+pub(super) fn bbs_graphics(session: &Session) -> Option<crate::render::Graphics<'_>> {
     if let Some(igs) = session.term.igs() {
         return Some(crate::render::Graphics {
             pixels: igs.pixels(),

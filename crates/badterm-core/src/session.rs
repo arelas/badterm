@@ -147,6 +147,9 @@ impl Session {
         term.screen.base_ice = entry.ice.unwrap_or(false);
         term.screen.ice_colors = term.screen.base_ice;
         term.screen.look.fonts[0] = entry.font;
+        // A Unix host, told it talks to an xterm, holds the wrap at the last column.
+        term.screen.base_wrap = crate::screen::Wrap::for_terminal_type(&entry.term_type);
+        term.screen.wrap = term.screen.base_wrap;
         // A C64 or Atari system: its colors and font.
         term.start_emulation();
         let telnet = entry.protocol.is_telnet().then(|| {

@@ -82,8 +82,10 @@ fonts and colors of a host terminal.
   make a folder with `F7`, or press `Tab` to type a path. In an entry's form,
   `F2` (or `Ctrl-O`) browses for the field
 - **An ANSI viewer** (`Alt-F`, `badterm file.ans`, or drop a file on the
-  window when not in a call): scroll through art in its own width, font and
-  colors, with its SAUCE title, artist, group, date and comments (`I`)
+  window when not in a call): scroll through art (`.ans`, `.bin`, `.xb`,
+  `.avt` and the rest) in its own width, letter spacing, font and colors,
+  read as art viewers read it, with its SAUCE title, artist, group, date
+  and comments (`I`)
 - **CP437 and UTF-8** sessions, switchable per entry or live with `Alt-E`
 - **RIPscrip** graphics, for RIPterm-era BBSes (set the entry's emulation
   to RIPscrip): the 640x350 EGA scenes of lines, shapes, fills, patterns
@@ -238,11 +240,11 @@ fonts and colors of a host terminal.
   glows, how strong the scanlines are and how curved the glass is are each
   set in Settings. It starts off, with crisp pixels; turned on, it is a
   color CRT with a light glow, medium scanlines and flat glass. BadTerm
-  starts with 8-dot characters and square pixels, fitted to the window in
-  its own shape
+  starts with 8-dot characters and each system in the shape its own screen
+  had (square pixels for a PC's 80x25), fitted to the window in that shape
 - **VGA-accurate display options**: 9-dot character cells, where the
   line-drawing characters join up as they did on a VGA (`Alt-W`), and the
-  4:3 shape of a CRT instead of square pixels (`Alt-A`). Entries can use
+  4:3 shape of a CRT or square pixels for every system (`Alt-A`). Entries can use
   40-column, 80x28 (in the VGA's 8x14 font), 80x30, 80x43, 80x50, 80x60
   and 132-column screen modes; the Amiga and code-page fonts come at
   every height.
@@ -442,7 +444,7 @@ as `Option-E` then `E` for `é`. A held key repeats.
 | `Alt-V`, `Shift-Ins`, `Ctrl-Shift-V` | Paste from the clipboard (on a Mac, `Cmd-V`) |
 | `Alt-Enter` | Toggle fullscreen (fills the screen, keeping the shape) |
 | `Alt-P` | Phosphor mode: off, color CRT, green screen, amber screen |
-| `Alt-A` | Aspect ratio: square pixels, 4:3 as on a CRT, 16:10, 16:9 |
+| `Alt-A` | Shape: as the machine showed it, square pixels, 4:3 as on a CRT, 16:10, 16:9 |
 | `Alt-W` | 9-dot or 8-dot character cells |
 | `Alt-M` | Sound and music (ANSI music and SyncTERM's sound): on, on including `ESC [ M`, off |
 | `Alt-O` | Settings, and the interface colors |

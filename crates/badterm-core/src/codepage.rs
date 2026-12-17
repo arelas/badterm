@@ -120,7 +120,8 @@ pub fn for_font(id: u8) -> Option<&'static CodePage> {
         17 | 18 => &CP850,
         19 | 28 => &CP865,
         21 => &ISO_8859_7,
-        24 | 30 => &ISO_8859_1,
+        // The Amiga's fonts are in ISO-8859-1 order too, as SyncTERM has them.
+        24 | 30 | 37..=42 => &ISO_8859_1,
         29 => &CP866U,
         7 => &HAIK8,
         15 => &ARMSCII_8,

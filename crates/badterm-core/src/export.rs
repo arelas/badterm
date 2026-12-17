@@ -42,6 +42,11 @@ pub struct AnsiOptions {
 
 /// ANSI with SGR attributes, one CRLF-terminated line per row. Trailing
 /// blanks on each line and trailing blank lines are left out.
+///
+/// In a file, a row that reaches the last column has no CR LF after it, as
+/// PabloDraw and icy_draw write them: every viewer and BBS terminal wraps
+/// there by itself, so a CR LF would leave an empty row after it (in
+/// ansilove, SyncTERM, 16colo.rs). The clipboard keeps one on every row.
 pub fn ansi(lines: &[&[Cell]], opts: AnsiOptions) -> Vec<u8> {
     let mut out = Vec::new();
     if opts.ice {
@@ -50,8 +55,14 @@ pub fn ansi(lines: &[&[Cell]], opts: AnsiOptions) -> Vec<u8> {
     out.extend_from_slice(b"\x1b[0m");
     let last = lines.iter().rposition(|row| row.iter().any(|c| !blank(c))).map_or(0, |i| i + 1);
     let default = Cell::default();
+    let mut wrapped = false;
     for row in &lines[..last] {
         let end = row.iter().rposition(|c| !blank(c)).map_or(0, |i| i + 1);
+        // An empty row after a full one: a space does the wrap whichever way
+        // the reader holds it (art viewers keep it until the next glyph).
+        if wrapped && end == 0 {
+            out.push(b' ');
+        }
         let mut pen = default;
         for c in &row[..end] {
             if !same_attrs(c, &pen) {
@@ -61,6 +72,10 @@ pub fn ansi(lines: &[&[Cell]], opts: AnsiOptions) -> Vec<u8> {
             if opts.unicode {
                 let mut buf = [0; 4];
                 out.extend_from_slice(glyph(c.ch, opts.codepage).encode_utf8(&mut buf).as_bytes());
+            } else if opts.codepage.is_some_and(CodePage::screen_codes) {
+                // A C64's or Atari's screen codes, as the CP437 they look like.
+                let g = glyph(c.ch, opts.codepage);
+                out.push(safe_byte(cp437::from_unicode(g).or_else(|| crate::unicode::nearest(g)).unwrap_or(b'?')));
             } else {
                 out.push(safe_byte(c.ch));
             }
@@ -68,8 +83,35 @@ pub fn ansi(lines: &[&[Cell]], opts: AnsiOptions) -> Vec<u8> {
         if !same_attrs(&pen, &default) {
             out.extend_from_slice(b"\x1b[0m");
         }
-        out.extend_from_slice(b"\r\n");
+        wrapped = !opts.unicode && end == row.len();
+        if !wrapped {
+            out.extend_from_slice(b"\r\n");
+        }
     }
+    out
+}
+
+/// A screen saved as an `.ans` file: [`ansi`], then a SAUCE record of its
+/// width, lines, iCE colors and the rest of `sauce`, so art viewers and
+/// editors show it as it was (`CSI ? 33 h` alone, none of them reads). An
+/// empty date is today's.
+pub fn ans_file(lines: &[&[Cell]], opts: AnsiOptions, sauce: &crate::sauce::Sauce) -> Vec<u8> {
+    let mut out = ansi(lines, opts);
+    let used = lines.iter().rposition(|row| row.iter().any(|c| !blank(c))).map_or(0, |i| i + 1);
+    let width = lines.first().map_or(0, |r| r.len());
+    let mut sauce = crate::sauce::Sauce {
+        width: u16::try_from(width).unwrap_or(u16::MAX),
+        lines: u16::try_from(used).unwrap_or(u16::MAX),
+        ice: opts.ice,
+        data_type: 1,
+        file_type: 1,
+        ..sauce.clone()
+    };
+    if sauce.date.is_empty() {
+        sauce.date = chrono::Local::now().format("%Y%m%d").to_string();
+    }
+    let size = out.len();
+    out.extend(sauce.to_bytes(size));
     out
 }
 
@@ -152,6 +194,7 @@ fn vga_to_ansi(i: u8) -> u8 {
 mod tests {
     use super::*;
     use crate::ansi::Terminal;
+    use crate::screen::Screen;
 
     fn rows(t: &Terminal) -> Vec<&[Cell]> {
         (0..t.screen.rows()).map(|y| t.screen.row(y)).collect()
@@ -182,6 +225,53 @@ mod tests {
                 assert_eq!(a.resolve(false), b.resolve(false), "colors at {x},{y}");
             }
         }
+    }
+
+    /// A full row has no CR LF after it in a file, so it reads back as one
+    /// row under every rule: wrapping at once (a call), held until the next
+    /// glyph (a Unix host), and as an art file.
+    #[test]
+    fn full_rows_are_not_double_spaced() {
+        // Full, empty, full, "x", empty, full; and a row for the last wrap.
+        let mut t = Terminal::new(10, 7, 0);
+        t.feed(b"0123456789\x1b[3;1H\x1b[1;31mABCDEFGHIJ\x1b[0mx\r\n\r\nabcdefghij");
+        let data = ansi(&rows(&t), AnsiOptions::default());
+        let want = b"\x1b[0m0123456789 \r\n\x1b[0;1;31mABCDEFGHIJ\x1b[0mx\r\n\r\nabcdefghij";
+        assert_eq!(String::from_utf8_lossy(&data), String::from_utf8_lossy(want));
+        for wrap in [crate::screen::Wrap::Immediate, crate::screen::Wrap::Vt, crate::screen::Wrap::Document] {
+            let mut back = Terminal::new(10, 7, 0);
+            back.screen.wrap = wrap;
+            back.feed(&data);
+            for y in 0..6 {
+                assert_eq!(Screen::row_text(back.screen.row(y)), Screen::row_text(t.screen.row(y)), "{wrap:?} row {y}");
+            }
+        }
+        // The clipboard keeps a line end on every row.
+        let copied = ansi(&rows(&t), AnsiOptions { unicode: true, ..AnsiOptions::default() });
+        assert_eq!(copied.iter().filter(|&&b| b == b'\n').count(), 6);
+    }
+
+    /// A saved screen carries SAUCE; a C64 screen is saved as CP437 text.
+    #[test]
+    fn a_saved_screen_says_what_it_is() {
+        let mut t = Terminal::new(40, 3, 0);
+        t.feed(b"\x1b[?33h\x1b[5;44mhi");
+        let meta = crate::sauce::Sauce { title: "Some BBS".into(), spacing: Some(9), ..Default::default() };
+        let opts = AnsiOptions { ice: true, ..AnsiOptions::default() };
+        let file = ans_file(&rows(&t), opts, &meta);
+        let (art, sauce) = crate::sauce::split(&file);
+        assert_eq!(art, ansi(&rows(&t), opts));
+        let s = sauce.expect("a record");
+        assert_eq!((s.title.as_str(), s.width, s.lines, s.ice, s.spacing), ("Some BBS", 40, 1, true, Some(9)));
+        assert_eq!(s.date.len(), 8);
+
+        let mut t = Terminal::new(40, 2, 0);
+        t.encoding = crate::ansi::Encoding::Petscii;
+        t.start_emulation();
+        t.feed(b"\x8eHELLO\xc1");
+        let opts = AnsiOptions { codepage: t.text_codepage(), ..AnsiOptions::default() };
+        let data = ansi(&rows(&t), opts);
+        assert!(data.windows(6).any(|w| w == b"HELLO\x06"), "{:?}", String::from_utf8_lossy(&data));
     }
 
     #[test]

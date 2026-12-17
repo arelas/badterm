@@ -196,6 +196,13 @@ impl Viewdata {
                             (self.x, self.y) = (x, y);
                         }
                     }
+                    // The BBC's own: VDU 31, x, y, from 0.
+                    31 => {
+                        let (x, y) = (args[0] as usize, args[1] as usize);
+                        if x < COLS && y < self.rows() {
+                            (self.x, self.y) = (x, y);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -219,6 +226,15 @@ impl Viewdata {
             0x0D => self.x = 0,
             0x17 => self.vdu = (23, 9, Vec::new()),
             0x1C => self.vdu = (28, 2, Vec::new()),
+            0x1F => self.vdu = (31, 2, Vec::new()),
+            // The VDU codes with operands that mean nothing in Mode 7 (the
+            // printer, colors, modes, palettes, graphics windows): the
+            // operands are theirs, not text.
+            0x01 | 0x11 | 0x16 => self.vdu = (b, 1, Vec::new()),
+            0x12 => self.vdu = (b, 2, Vec::new()),
+            0x1D => self.vdu = (b, 4, Vec::new()),
+            0x13 | 0x19 => self.vdu = (b, 5, Vec::new()),
+            0x18 => self.vdu = (b, 8, Vec::new()),
             0x1E => (self.x, self.y) = (0, 0),
             // A destructive backspace.
             0x7F => {
@@ -539,6 +555,9 @@ mod tests {
         // VDU 23,1,0;0;0;0; hides the cursor.
         v.feed(&mut s, &[23, 1, 0, 0, 0, 0, 0, 0, 0, 0], &mut Vec::new());
         assert!(!s.cursor_visible);
+        // The BBC's own VDU 31 (no 0x20 added), and operands that are not text.
+        v.feed(&mut s, b"\x0c\x1f\x05\x02X\x11\x41C\x13\x30\x31\x32\x33\x34D", &mut Vec::new());
+        assert_eq!(Screen::row_text(s.row(2)), "     XCD");
     }
 
     #[test]

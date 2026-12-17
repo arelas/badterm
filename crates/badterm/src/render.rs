@@ -426,11 +426,20 @@ impl Renderer {
                     std::mem::swap(&mut fg, &mut bg);
                 }
                 let hide = blinks && !blink_on;
-                let cursor_here = cursor_on && frame.cursor == Some((x, y));
+                // The C64's and Atari's cursor is the whole cell in reverse,
+                // and the Atari's does not blink (as SyncTERM draws them); the
+                // PC's is a VGA underline.
+                let machine_cursor = (32..=36).contains(&font.id);
+                let cursor_here = (cursor_on || font.id == 36) && frame.cursor == Some((x, y));
+                let cursor_from = if machine_cursor { 0 } else { fh - 2 };
                 // A VGA's ninth column repeats the eighth for the line-drawing
                 // glyphs, so their lines join up; otherwise it is background.
-                let extend = font.id == 0 && (0xC0..=0xDF).contains(&cell.ch)
-                    || font.id == badterm_core::viewdata::FONT && (0x80..=0xBF).contains(&cell.ch);
+                // The VGA does it by the code alone, in any font it is given,
+                // as SyncTERM does; the 8-bit machines' and the Amiga's fonts
+                // are not VGA fonts and have letters there.
+                let teletext = font.id == badterm_core::viewdata::FONT;
+                let extend = !teletext && !(32..=42).contains(&font.id) && (0xC0..=0xDF).contains(&cell.ch)
+                    || teletext && (0x80..=0xBF).contains(&cell.ch);
                 // Teletext double height: half the glyph, stretched.
                 let glyph_row = |gy: usize| match cell.flags & (flags::DOUBLE_TOP | flags::DOUBLE_BOTTOM) {
                     flags::DOUBLE_TOP => gy / 2,
@@ -448,8 +457,8 @@ impl Renderer {
                         bits = 0x1FF;
                     }
                     // VGA-style underline cursor on the bottom two scan lines.
-                    if cursor_here && gy >= fh - 2 {
-                        bits = 0x1FF;
+                    if cursor_here && gy >= cursor_from {
+                        bits = if machine_cursor { !bits & 0x1FF } else { 0x1FF };
                     }
                     let base = (y * fh + gy) * nw + x * cw;
                     for gx in 0..8 {
@@ -472,7 +481,7 @@ impl Renderer {
                     }
                     // Pixel graphics over the cell, scaled to it (a 9-dot
                     // cell repeats the eighth column); the cursor stays seen.
-                    if let Some(t) = tile.filter(|_| !(cursor_here && gy >= fh - 2)) {
+                    if let Some(t) = tile.filter(|_| !(cursor_here && gy >= cursor_from)) {
                         let row = &t.pixels[(gy * t.height / fh).min(t.height - 1) * t.width..][..t.width];
                         for gx in 0..cw {
                             let p = row[(gx * t.width / cw).min(t.width - 1)];
@@ -2105,6 +2114,44 @@ mod tests {
         // 9-dot cells: 720 wide.
         r.set_layout(Font::vga_8x16(), 9, 80, 25);
         assert_eq!(r.native_width(), 720);
+    }
+
+    /// The C64's cursor is the cell in reverse; the PC's an underline.
+    #[test]
+    fn a_c64_cursor_is_a_block() {
+        let lit = |font: u8| {
+            let mut look = badterm_core::screen::Look::default();
+            look.fonts[0] = font;
+            let row = [Cell::new(b' ', Color::Pc(7), Color::Pc(0))];
+            let rows: Vec<&[Cell]> = vec![&row];
+            // A C64 screen is laid out in its 8x8 font, as the app does.
+            let base = if Font::eight_only(font) { Font::vga_8x8() } else { Font::vga_8x16() };
+            let mut r = Renderer::new(base, 1, 1);
+            r.draw(&Frame { look: &look, look_rows: 1, ..Frame::plain(rows, Some((0, 0)), false) }, true, true);
+            r.pixels().iter().filter(|&&p| p & 0xFF_FFFF == 0xAA_AAAA).count()
+        };
+        assert_eq!(lit(32), 8 * 8, "every pixel is the cursor's");
+        assert_eq!(lit(0), 2 * 8, "two lines at the bottom");
+    }
+
+    /// With 9-dot cells, lines join up in the code-page fonts too, and not
+    /// in the Amiga's.
+    #[test]
+    fn the_ninth_column_in_every_vga_font() {
+        let joined = |font: u8| {
+            let mut look = badterm_core::screen::Look::default();
+            look.fonts[0] = font;
+            let row = [Cell::new(0xC4, Color::Pc(7), Color::Pc(0))];
+            let rows: Vec<&[Cell]> = vec![&row];
+            let mut r = Renderer::new(Font::vga_8x16(), 1, 1);
+            r.set_layout(Font::vga_8x16(), 9, 1, 1);
+            r.draw(&Frame { look: &look, look_rows: 1, ..Frame::plain(rows, None, false) }, true, false);
+            let (px, w) = (r.pixels(), r.native_width());
+            let bg = px[8];
+            (0..16).any(|y| px[y * w + 7] != bg && px[y * w + 8] == px[y * w + 7])
+        };
+        assert!(joined(0) && joined(25) && joined(18), "CP437, CP866 and CP850 join");
+        assert!(!joined(42), "Topaz has a letter there");
     }
 
     #[test]

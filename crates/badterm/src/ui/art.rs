@@ -11,7 +11,8 @@ use crate::input::Key;
 use crate::viewer::{self, Art};
 
 /// The kinds of file the viewer's picker shows.
-pub const EXTENSIONS: &[&str] = &[".ans", ".asc", ".ice", ".nfo", ".diz", ".txt", ".art", ".drk", ".avt"];
+pub const EXTENSIONS: &[&str] =
+    &[".ans", ".asc", ".ice", ".nfo", ".diz", ".txt", ".art", ".drk", ".avt", ".bin", ".xb"];
 
 /// Rows of art shown at once.
 pub const ROWS: usize = 25;
@@ -36,15 +37,17 @@ pub struct ArtView {
 impl ArtView {
     pub fn open(path: &Path, font: u8) -> Result<ArtView> {
         let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let art = viewer::load(&data, font, false);
-        let cols = art.term.screen.cols();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let art = viewer::load_file(&data, &name, font, false);
+        // Narrow art is shown at the left of a page that has room for its details.
+        let cols = art.term.screen.cols().max(40);
         let mut v = ArtView { art, path: path.to_path_buf(), top: 0, info: false, page: Screen::new(cols, ROWS, 0) };
         v.refresh();
         Ok(v)
     }
 
     pub fn cols(&self) -> usize {
-        self.art.term.screen.cols()
+        self.page.cols()
     }
 
     fn max_top(&self) -> usize {
@@ -138,6 +141,13 @@ impl ArtView {
                     lines.push(("Font".into(), s.font.clone()));
                 }
                 lines.push(("iCE colors".into(), if s.ice { "yes" } else { "no" }.into()));
+                if let Some(dots) = s.spacing {
+                    lines.push(("Spacing".into(), format!("{dots} dots a letter")));
+                }
+                if let Some(stretch) = s.stretch {
+                    let shape = if stretch { "stretched, as on a CRT" } else { "square pixels" };
+                    lines.push(("Shape".into(), shape.into()));
+                }
                 for (i, c) in s.comments.iter().take(6).enumerate() {
                     lines.push((if i == 0 { "Comments".into() } else { String::new() }, c.clone()));
                 }
