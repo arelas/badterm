@@ -257,17 +257,21 @@ fn a_report_says_where_the_sound_is() {
 fn the_status_bar_ends_at_whole_words() {
     let s = Seat::new("status");
     let tab = &s.app.tabs[0];
-    let (line, _) = draw::call_status(tab, None, 1, 40);
+    let (line, _) = draw::call_status(tab, None, None, 1, 40);
     assert!(line.chars().count() <= 40, "{line}");
     let hints = line.rsplit('\u{2502}').next().unwrap();
     assert!(hints.ends_with(" Dir") || hints.ends_with(" Hangup") || hints.ends_with(" Upload"), "{line}");
-    let (line, _) = draw::call_status(tab, None, 1, 80);
+    let (line, _) = draw::call_status(tab, None, None, 1, 80);
     assert!(line.ends_with(" Exit"), "{line}");
     let full = "9 calls are open, the most there can be";
-    let (line, _) = draw::call_status(tab, Some(full.into()), 9, 43);
+    let (line, _) = draw::call_status(tab, Some(full.into()), None, 9, 43);
     assert_eq!(line, format!(" {full}"));
-    let (line, _) = draw::call_status(tab, Some("Copied".into()), 1, 80);
-    assert!(line.contains('\u{2502}') && line.ends_with("\u{2502} Copied"), "{line}");
+    // A notice has the bar to itself; what the mouse points at is where the
+    // keys were.
+    let (line, _) = draw::call_status(tab, Some("Copied".into()), None, 1, 80);
+    assert_eq!(line, " Copied");
+    let (line, _) = draw::call_status(tab, None, Some("https://example.org/".into()), 1, 80);
+    assert!(line.contains('\u{2502}') && line.ends_with("\u{2502} https://example.org/"), "{line}");
 }
 
 #[test]
@@ -576,7 +580,7 @@ fn session_config(home: &std::path::Path) -> SessionConfig {
 fn a_narrow_status_bar_says_it_all() {
     let s = Seat::new("narrow");
     let tab = &s.app.tabs[0];
-    let line = |notice: Option<&str>, cols| super::draw::call_status(tab, notice.map(String::from), 1, cols).0;
+    let line = |notice: Option<&str>, cols| super::draw::call_status(tab, notice.map(String::from), None, 1, cols).0;
     let said = line(Some("Concealed text shown"), 40);
     assert!(said.ends_with("Concealed text shown") && said.chars().count() <= 40, "{said:?}");
     let help = line(None, 40);
@@ -830,4 +834,41 @@ fn a_window_at_the_edge_keeps_its_place() {
     assert!(!title_bar_on((1850, 40), 640, screen));
     assert!(!title_bar_on((100, 1070), 640, screen));
     assert!(title_bar_on((-1900, 40), 640, ((-1920, 0), (1920, 1080))));
+}
+
+/// Two notices at once (a new SSH host key, and the old encryption its
+/// board has) both show, each for long enough to read; one longer than the
+/// bar shows a bar at a time, so a fingerprint is seen whole.
+#[test]
+fn notices_take_turns_and_are_seen_whole() {
+    let mut s = Seat::new("notices");
+    let bar = |app: &mut App| {
+        app.draw_status();
+        Screen::row_text(app.status.row(0)).trim_end().to_string()
+    };
+    let fingerprint = "SHA256:XBnz3pHUtBYCbx0eK4aOiURMn1VXP7rv4tUGaDZTvpo";
+    s.app.notify(format!("Trusted new SSH host key for bbs.example.org: {fingerprint}"));
+    s.app.notify("Old encryption with bbs.example.org (diffie-hellman-group-exchange-sha1): it has nothing newer");
+    assert_eq!(bar(&mut s.app), " Trusted new SSH host key for bbs.example.org:");
+    // Not yet: the first is still being read.
+    s.app.next_notice(Instant::now() + Duration::from_millis(500));
+    assert_eq!(bar(&mut s.app), " Trusted new SSH host key for bbs.example.org:");
+    let mut later = Instant::now();
+    let mut seen = vec![bar(&mut s.app)];
+    for _ in 0..3 {
+        later += NOTICE_READ;
+        s.app.next_notice(later);
+        seen.push(bar(&mut s.app));
+    }
+    assert_eq!(
+        seen,
+        [
+            " Trusted new SSH host key for bbs.example.org:".to_string(),
+            format!(" {fingerprint}"),
+            " Old encryption with bbs.example.org (diffie-hellman-group-exchange-sha1): it".into(),
+            " has nothing newer".into(),
+        ]
+    );
+    assert!(ui::wrap("one two", 78) == ["one two"] && ui::wrap("", 10) == [""]);
+    assert_eq!(ui::wrap("abcdefghij klm", 4), ["abcd", "efgh", "ij", "klm"]);
 }

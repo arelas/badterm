@@ -22,6 +22,11 @@ use crate::transfer::{
 };
 pub use crate::transport::{AuthPrompt, ConnectOptions, NetEvent, PromptKind, Writer, spawn_connection};
 
+/// X/YMODEM's "no" (and a receiver's ask for checksums).
+const NAK: u8 = 0x15;
+/// How long a receiver's ask on the screen is taken to be a waiting
+/// receiver's: one that waits asks again sooner (lrzsz every 10 s).
+const ASK_FRESH: Duration = Duration::from_secs(30);
 /// How long the BBS must be quiet before the text at the cursor is taken
 /// for a prompt.
 const PROMPT_QUIET: Duration = Duration::from_millis(250);
@@ -110,6 +115,10 @@ pub struct Session {
     /// Bytes received since the BBS asked for an upload, held until the user
     /// picks files (they include the ZRINIT the sender needs to see).
     upload_wait: Option<Vec<u8>>,
+    /// The last byte the BBS sent that was shown, whether it stood alone
+    /// (not the end of a word), and when: a receiver's ask ('C', 'G' or
+    /// NAK), when an X/YMODEM upload is chosen after it.
+    last_shown: Option<(u8, bool, Instant)>,
     auth_prompt: Option<AuthPrompt>,
     login: AutoLogin,
     /// When data last arrived, until a login prompt check has looked at it.
@@ -175,6 +184,7 @@ impl Session {
             rip_shows: false,
             skypix_load: None,
             upload_wait: None,
+            last_shown: None,
             auth_prompt: None,
             login,
             quiet_since: None,
@@ -398,8 +408,7 @@ impl Session {
             let (room, unsent) = line(&self.writer);
             t.set_line(room, unsent);
             t.feed(&data, &mut out);
-            self.send(&out);
-            self.end_transfer(None);
+            self.send_for_transfer(&out);
             return;
         }
         if let Some(buf) = &mut self.upload_wait {
@@ -447,6 +456,12 @@ impl Session {
         }
         let keep = scan.len().min(transfer::ZRQINIT.len() - 1);
         self.scan_tail = scan[scan.len() - keep..].to_vec();
+        if let Some(&b) = data.last() {
+            let before = data.len().checked_sub(2).map(|i| data[i]).or(self.last_shown.map(|(b, ..)| b));
+            // A receiver's asks pile up ("CCC"); a word's last letter is not one.
+            let alone = before.is_none_or(|p| p == b || !p.is_ascii_alphanumeric());
+            self.last_shown = Some((b, alone, Instant::now()));
+        }
         self.show(&data);
     }
 
@@ -630,6 +645,14 @@ impl Session {
         self.auth_prompt.as_ref()
     }
 
+    /// Whether the answer to the waiting login question is the entry's own
+    /// password, worth offering to keep: not for an SSH login of its own,
+    /// whose entry's password is the BBS's.
+    pub fn prompt_is_the_entrys_password(&self) -> bool {
+        self.auth_prompt.as_ref().is_some_and(|p| p.kind == PromptKind::Password)
+            && self.entry.ssh_user.trim().is_empty()
+    }
+
     /// Answer the waiting login question; `None` cancels the login.
     pub fn answer_prompt(&mut self, answer: Option<String>) {
         if let Some(p) = self.auth_prompt.take() {
@@ -652,10 +675,14 @@ impl Session {
             return Ok(());
         }
         let up = Upload::new(paths)?;
+        // Replay what the BBS sent while waiting (its ZRINIT), if anything;
+        // if nothing on the BBS asked, start its receiver.
+        let (up, waiting) = match self.upload_wait.take() {
+            Some(waiting) => (up, waiting),
+            None => (up.start_receiver(), Vec::new()),
+        };
         self.transfer = Some(Transfer::Upload(up));
         self.began_transfer();
-        // Replay what the BBS sent while waiting (its ZRINIT), if anything.
-        let waiting = self.upload_wait.take().unwrap_or_default();
         self.process(waiting);
         Ok(())
     }
@@ -669,6 +696,15 @@ impl Session {
         self.upload_wait = None;
         self.transfer = Some(Transfer::XyUpload(up));
         self.began_transfer();
+        // A receiver started before the files were chosen has asked
+        // already, and asks again only after its timeout (10 s for lrzsz):
+        // the last thing the BBS sent, if it is that ask, starts the upload
+        // now, as SyncTERM's `lastch` does.
+        if let Some((ask @ (b'C' | b'G' | NAK), true, at)) = self.last_shown.take()
+            && at.elapsed() < ASK_FRESH
+        {
+            self.process(vec![ask]);
+        }
         Ok(())
     }
 
@@ -756,8 +792,7 @@ impl Session {
             let (room, unsent) = line(&self.writer);
             t.set_line(room, unsent);
             t.tick(Instant::now(), &mut out);
-            self.send(&out);
-            self.end_transfer(None);
+            self.send_for_transfer(&out);
         }
         self.check_login_prompt();
     }
@@ -769,9 +804,21 @@ impl Session {
             let (room, unsent) = line(&self.writer);
             t.set_line(room, unsent);
             t.resume(&mut out);
-            self.send(&out);
-            self.end_transfer(None);
+            self.send_for_transfer(&out);
         }
+    }
+
+    /// Send what the transfer put out. One that stopped at the line's room
+    /// hears when there is more ([`NetEvent::Sent`]); one that finished
+    /// ends.
+    fn send_for_transfer(&mut self, out: &[u8]) {
+        self.send(out);
+        if let (Some(t), Some(w)) = (&self.transfer, &self.writer)
+            && t.held()
+        {
+            w.wait_for_room();
+        }
+        self.end_transfer(None);
     }
 
     /// When [`Session::tick`] next has something to do for the terminal.

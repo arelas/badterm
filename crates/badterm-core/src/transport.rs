@@ -54,6 +54,13 @@ pub(crate) const HIGH_WATER: usize = 256 * 1024;
 pub(crate) const HIGH_WATER_MODEM: usize = 8 * 1024;
 /// Sent in pieces this big, so a cancel drops the rest soon.
 const WRITE_PIECE: usize = 16 * 1024;
+/// What the system may hold of what is sent on a call (Linux doubles it).
+/// An upload keeps the line full, and what the system holds is beyond a
+/// cancel's reach and counted as sent: left to grow by itself (to 4 MB on
+/// Linux), a cancel at 1 MB/s reached the BBS after four seconds and the
+/// progress ran megabytes ahead. Room enough for a far, fast line (2.5 MB/s
+/// at 100 ms); SyncTERM pins 1 MiB.
+const SEND_BUFFER: usize = 256 * 1024;
 /// Rounds of keyboard-interactive prompts answered before giving up.
 const MAX_KBD_INTERACTIVE_ROUNDS: usize = 5;
 /// Times the user is asked for a password (or passphrase) before giving up.
@@ -187,10 +194,11 @@ impl Queue {
     }
 
     /// `n` queued bytes went out, or were dropped. Tells a transfer that
-    /// waits for room once half of it is free.
+    /// waits for room once half of it is free. (Sequentially consistent, as
+    /// [`Writer::wait_for_room`] is: one of the two always sees the other.)
     pub(crate) fn done(&self, n: usize) {
-        let left = self.queued.fetch_sub(n, Ordering::AcqRel).saturating_sub(n);
-        if left <= self.high_water / 2 && self.wanted.swap(false, Ordering::AcqRel) {
+        let left = self.queued.fetch_sub(n, Ordering::SeqCst).saturating_sub(n);
+        if left <= self.high_water / 2 && self.wanted.swap(false, Ordering::SeqCst) {
             self.emitter.emit(NetEvent::Sent);
         }
     }
@@ -289,11 +297,22 @@ impl Writer {
     pub fn room(&self) -> usize {
         let room = self.queue.high_water.saturating_sub(self.queued());
         if room == 0 {
-            // (Should it all go out before this is seen, the session's
-            // next tick goes on instead.)
-            self.queue.wanted.store(true, Ordering::Release);
+            self.wait_for_room();
         }
         room
+    }
+
+    /// An upload has filled the room it was given: a [`NetEvent::Sent`]
+    /// comes once half of what waits has gone, or now if it already has.
+    /// (Asking only when the room was none, before filling it, left a fast
+    /// line to empty unasked, and the upload waited for its timeout.)
+    pub fn wait_for_room(&self) {
+        self.queue.wanted.store(true, Ordering::SeqCst);
+        if self.queue.queued.load(Ordering::SeqCst) <= self.queue.high_water / 2
+            && self.queue.wanted.swap(false, Ordering::SeqCst)
+        {
+            self.queue.emitter.emit(NetEvent::Sent);
+        }
     }
 
     /// Drop what is queued and not yet sent: a cancelled transfer's data,
@@ -336,11 +355,17 @@ where
             crate::tls::spawn_tls(entry.host.clone(), entry.port, tls_pins_path(&opts.known_hosts), sink)
         }
         Protocol::Ssh => {
+            // An SSH login of its own: the entry's user name and password
+            // are then the BBS's, for after, and SSH does not get them.
+            let (user, password) = match entry.ssh_user.trim() {
+                "" => (entry.username.clone(), entry.password.clone()),
+                own => (own.to_string(), String::new()),
+            };
             let params = SshParams {
                 host: entry.host.clone(),
                 port: entry.port,
-                user: entry.username.clone(),
-                password: entry.password.clone(),
+                user,
+                password,
                 key_file: (!entry.key_file.trim().is_empty()).then(|| expand_home(entry.key_file.trim())),
                 agent: opts.ssh_agent && entry.ssh_agent,
                 key_dir: opts.ssh_key_dir.clone().filter(|_| entry.ssh_agent),
@@ -398,7 +423,9 @@ pub fn wire_terminal_name(name: &str) -> String {
 /// and terminal type/speed, each ending in a NUL, after a NUL. As SyncTERM
 /// does, BBSes get the password as the client user name and the user name
 /// as the server user name, so they can log the caller straight in; an
-/// entry with `rlogin_swap` has them the other way round.
+/// entry with `rlogin_swap` has them the other way round. The speed is the
+/// entry's baud rate emulation where it has one, 115200 where not (as
+/// SyncTERM gives it, rlogin.c).
 pub fn rlogin_handshake(entry: &Entry) -> Vec<u8> {
     let term = wire_terminal_name(&terminal_type(entry));
     let (first, second) = if entry.rlogin_swap {
@@ -407,7 +434,8 @@ pub fn rlogin_handshake(entry: &Entry) -> Vec<u8> {
         (entry.password.as_str(), entry.username.as_str())
     };
     let mut out = vec![0];
-    for field in [first, second, &format!("{term}/115200")] {
+    let speed = if entry.baud > 0 { entry.baud } else { 115_200 };
+    for field in [first, second, &format!("{term}/{speed}")] {
         out.extend_from_slice(field.as_bytes());
         out.push(0);
     }
@@ -584,10 +612,13 @@ fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     out
 }
 
-/// Nagle off, and keep-alives: after a minute of quiet, then every 15
-/// seconds (as many times as the system tries, eight to ten).
+/// Nagle off, keep-alives (after a minute of quiet, then every 15 seconds,
+/// as many times as the system tries, eight to ten), and [`SEND_BUFFER`].
 fn tune(s: &TcpStream) {
     let _ = s.set_nodelay(true);
+    if let Err(e) = socket2::SockRef::from(s).set_send_buffer_size(SEND_BUFFER) {
+        log::debug!("send buffer: {e}");
+    }
     let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
     #[cfg(any(
         target_os = "linux",
@@ -777,11 +808,16 @@ pub fn verify_host_key(host: &str, port: u16, key: &PublicKey, known_hosts: &Pat
                 .map_err(|e| format!("saving host key to {}: {e}", known_hosts.display()))?;
             Ok(Some(format!("Trusted new SSH host key for {host}: {fingerprint}")))
         }
-        Err(russh::keys::Error::KeyChanged { line }) => Err(format!(
-            "The SSH host key for {host} has CHANGED (now {fingerprint}). Someone may be intercepting the \
-             connection. If the BBS really changed its key, delete line {line} of {}.",
-            known_hosts.display()
-        )),
+        // What to do about it is to accept the new key (the failure box's
+        // A, see `Session::accept_new_key`), not to edit a file whose path
+        // does not fit the box.
+        Err(russh::keys::Error::KeyChanged { line }) => {
+            log::warn!("{host}: its pinned key is line {line} of {}", known_hosts.display());
+            Err(format!(
+                "The SSH host key for {host} has CHANGED (now {fingerprint}). Someone may be intercepting the \
+                 connection. Accept the new key only if the BBS really changed it."
+            ))
+        }
         Err(e) => Err(format!("reading {}: {e}", known_hosts.display())),
     }
 }
@@ -958,6 +994,19 @@ impl From<AuthResult> for Attempt {
     }
 }
 
+/// What to do about a refused SSH login, from what the BBS still takes
+/// (`methods`) and whether any key was offered.
+fn refusal_hint(methods: &[MethodKind], keys_offered: bool) -> &'static str {
+    let passwords = methods.contains(&MethodKind::Password) || methods.contains(&MethodKind::KeyboardInteractive);
+    match (passwords, methods.contains(&MethodKind::PublicKey), keys_offered) {
+        (false, true, false) => {
+            "this BBS takes only SSH keys: give the entry a key file, or turn on its SSH agent keys"
+        }
+        (false, true, true) => "this BBS takes only SSH keys, and did not take the one offered: check the key file",
+        _ => "check the user name and password",
+    }
+}
+
 /// The SSH login sequence.
 struct Login<'a, H: client::Handler> {
     session: &'a mut client::Handle<H>,
@@ -975,10 +1024,14 @@ impl<H: client::Handler> Login<'_, H> {
             Attempt::Success => return Ok(()),
             Attempt::Failed(m) => m,
         };
+        let mut keys_offered = false;
         if methods.contains(&MethodKind::PublicKey) {
             match self.public_keys().await? {
                 Some(Attempt::Success) => return Ok(()),
-                Some(Attempt::Failed(m)) => methods = m,
+                Some(Attempt::Failed(m)) => {
+                    keys_offered = true;
+                    methods = m;
+                }
                 None => {}
             }
         }
@@ -1002,7 +1055,7 @@ impl<H: client::Handler> Login<'_, H> {
         }
         let offered: Vec<&str> = methods.iter().map(<&str>::from).collect();
         log::debug!("SSH login refused; server still offers {offered:?}");
-        bail!("SSH login as \"{user}\" was refused: check the user name and password")
+        bail!("SSH login as \"{user}\" was refused: {}", refusal_hint(&methods, keys_offered))
     }
 
     async fn ask(&self, kind: PromptKind, instructions: String, prompt: String, echo: bool) -> Option<String> {
@@ -1277,9 +1330,12 @@ mod tests {
         let s = connect_any(&[dead_addr, good_addr]).unwrap();
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
         assert_eq!(s.peer_addr().unwrap(), good_addr);
-        // Nagle off, keep-alives on.
+        // Nagle off, keep-alives on, the send buffer held (Linux reports
+        // twice what was asked).
         assert!(s.nodelay().unwrap());
         assert!(socket2::SockRef::from(&s).keepalive().unwrap());
+        let held = socket2::SockRef::from(&s).send_buffer_size().unwrap();
+        assert!((SEND_BUFFER..=2 * SEND_BUFFER).contains(&held), "{held}");
     }
 
     #[test]
@@ -1300,11 +1356,25 @@ mod tests {
         assert_eq!(wire_terminal_name("PETSCII"), "PETSCII");
     }
 
+    /// A refused login says what to do about it: a key, where the BBS
+    /// takes only keys, and none was offered.
+    #[test]
+    fn refused_logins_say_why() {
+        use MethodKind::*;
+        assert!(refusal_hint(&[PublicKey], false).contains("give the entry a key file"));
+        assert!(refusal_hint(&[PublicKey], true).contains("did not take the one offered"));
+        assert_eq!(refusal_hint(&[PublicKey, Password], true), "check the user name and password");
+        assert_eq!(refusal_hint(&[KeyboardInteractive], false), "check the user name and password");
+    }
+
     #[test]
     fn rlogin_records() {
         let e = Entry { username: "user".into(), password: "pw".into(), ..Entry::default() };
         assert_eq!(rlogin_handshake(&e), b"\0pw\0user\0ansi/115200\0");
         let e = Entry { rlogin_swap: true, encoding: crate::ansi::Encoding::Petscii, ..e };
         assert_eq!(rlogin_handshake(&e), b"\0user\0pw\0PETSCII/115200\0");
+        // A board called at a baud rate is told it.
+        let e = Entry { baud: 2400, ..e };
+        assert_eq!(rlogin_handshake(&e), b"\0user\0pw\0PETSCII/2400\0");
     }
 }

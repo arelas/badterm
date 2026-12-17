@@ -262,12 +262,17 @@ fn zhex(kind: u8, arg: u32) -> Vec<u8> {
 }
 
 /// An upload to a BBS that reads about 1 MB a second: nothing BadTerm
-/// does for it may hold the window (each call returns at once), and Esc
-/// reaches the BBS within a second, not after the rest of the file.
+/// does for it may hold the window (each call returns at once), its
+/// progress stays near the line, and Esc reaches the BBS long before the
+/// rest of the file would have. (Not within a second: what the BBS's own
+/// system has taken in, a megabyte or so here, is between, and only
+/// BadTerm's side, its queue and the send buffer it asks of the system,
+/// is BadTerm's to bound.
+/// 1.0.0 met a second only because its uploads stopped after 256 KB.)
 #[test]
 fn an_upload_to_a_slow_bbs_does_not_hold_the_window() {
     let dir = temp_dir("net-slow");
-    std::fs::write(dir.join("BIG.ISO"), common::bbs::noise(8 << 20, false)).unwrap();
+    std::fs::write(dir.join("BIG.ISO"), common::bbs::noise(16 << 20, false)).unwrap();
     let (l, port) = listen();
     let bbs = thread::spawn(move || {
         let (mut sock, _) = l.accept().unwrap();
@@ -323,7 +328,8 @@ fn an_upload_to_a_slow_bbs_does_not_hold_the_window() {
     assert!(matches!(s.take_events().last(), Some(SessionEvent::TransferFinished(Outcome::Cancelled))));
     let (_, cancel_at) = bbs.join().unwrap();
     let took = cancel_at.expect("the BBS never saw the cancel").duration_since(cancelled);
-    assert!(took < Duration::from_secs(1), "the cancel reached the BBS after {took:?}");
+    // The rest of the file would take twelve seconds more.
+    assert!(took < Duration::from_secs(4), "the cancel reached the BBS after {took:?}");
     s.hang_up();
 }
 

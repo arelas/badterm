@@ -76,7 +76,6 @@ impl App {
             let line = format!(" Not connected \u{2502} {help}");
             return ui::text(s, 0, 0, cols, &ui::fit_words(&line, cols), fg, bg);
         };
-        let notice = notice.or_else(|| self.hover.clone());
         // With more than one call, a chip for each comes first.
         let mut x = 0;
         if self.tabs.len() > 1 {
@@ -90,7 +89,7 @@ impl App {
             x += 1;
         }
         let room = cols.saturating_sub(x);
-        let (line, alt) = call_status(tab, notice, self.tabs.len(), room);
+        let (line, alt) = call_status(tab, notice, self.hover.clone(), self.tabs.len(), room);
         let a = if alt { theme.status_alt } else { theme.status };
         ui::text(s, x, 0, room, &line, a.fg(), a.bg());
     }
@@ -463,16 +462,22 @@ fn rows_to_copy(
 
 /// The status bar for a call, in `room` columns: the line, and whether it's
 /// in the scrollback's colors. `calls` is how many are open, for which keys
-/// it suggests. It ends at a whole word: as many whole key hints as fit, and
-/// a notice with no room beside the call's name and time has the line to
-/// itself.
-pub(super) fn call_status(tab: &Tab, notice: Option<String>, calls: usize, room: usize) -> (String, bool) {
-    let (line, alt) = call_line(tab, notice, calls, room);
+/// it suggests. A notice takes the whole bar of a connected call (a long one
+/// comes a bar at a time, and the time and keys come back after it); what
+/// the mouse points at takes the keys' place; the line ends at a whole word.
+pub(super) fn call_status(
+    tab: &Tab,
+    notice: Option<String>,
+    hover: Option<String>,
+    calls: usize,
+    room: usize,
+) -> (String, bool) {
+    let (line, alt) = call_line(tab, notice, hover, calls, room);
     (ui::fit_words(&line, room), alt)
 }
 
 /// [`call_status`]'s line, before it is fitted.
-fn call_line(tab: &Tab, notice: Option<String>, calls: usize, room: usize) -> (String, bool) {
+fn call_line(tab: &Tab, notice: Option<String>, hover: Option<String>, calls: usize, room: usize) -> (String, bool) {
     let session = &tab.session;
     let screen = &session.term.screen;
     if tab.scroll > 0 {
@@ -551,10 +556,11 @@ fn call_line(tab: &Tab, notice: Option<String>, calls: usize, room: usize) -> (S
                 flags
             );
             let rest = room.saturating_sub(left.chars().count());
-            match notice {
-                Some(n) if n.chars().count() > rest => format!(" {n}"),
-                Some(n) => format!("{left}{n}"),
-                None => {
+            match (notice, hover) {
+                (Some(n), _) => format!(" {n}"),
+                (None, Some(h)) if h.chars().count() > rest => format!(" {h}"),
+                (None, Some(h)) => format!("{left}{h}"),
+                (None, None) => {
                     let keys: &[(String, &str)] = if calls > 1 {
                         &[(key("T"), "Next tab"), (key("D"), "Dir"), (key("H"), "Hangup"), (key("Z"), "Help")]
                     } else {

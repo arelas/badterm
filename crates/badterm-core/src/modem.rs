@@ -125,10 +125,17 @@ const RESULTS: [(&str, Option<&str>); 8] = [
     ("ERROR", Some("the modem did not take the dial command (ERROR)")),
 ];
 
-/// The result code in what the modem has said so far, once a whole line of
-/// it has arrived.
+/// The result code in what the modem has said so far: the first whole line
+/// that starts with one, past the echo of the dial command and any
+/// progress lines (RINGING, CARRIER, PROTOCOL). What follows a CONNECT is
+/// the BBS's, even when it comes in the same read: a board's first line can
+/// say NO CARRIER as a joke, and the call is still up. SyncTERM decides on
+/// the first line after the echo too (modem.c, `modem_connect`).
 fn verdict(said: &str) -> Option<Verdict> {
-    said.split(['\r', '\n']).rev().skip(1).find_map(|line| {
+    let mut lines: Vec<&str> = said.split(['\r', '\n']).collect();
+    // The last piece is not a whole line yet.
+    lines.pop();
+    lines.into_iter().find_map(|line| {
         let line = line.trim();
         RESULTS.iter().find(|(code, _)| line.starts_with(code)).map(|(_, why)| match why {
             None => Verdict::Connect,
@@ -377,6 +384,18 @@ mod tests {
         assert_eq!(verdict("ATDT5551234\r\r\nCONNE"), None);
         assert_eq!(verdict("ATDT5551234\r\r\n"), None);
         assert!(matches!(verdict("\r\nNO DIALTONE\r\n"), Some(Verdict::Failed(_))));
+    }
+
+    /// The board's first bytes in the same read as CONNECT are the call's:
+    /// a line of them that starts with a result word does not undo it.
+    #[test]
+    fn the_first_result_decides() {
+        let said = "ATDT555TAG\r\r\nCONNECT 33600/ARQ/V34/LAPM/V42BIS\r\n\x1b[2J\r\nNO CARRIER\r\n...just kidding\r\n";
+        assert_eq!(verdict(said), Some(Verdict::Connect));
+        assert_eq!(verdict("ATDT1\r\r\nCONNECT 2400\r\nBUSY? Never.\r\n"), Some(Verdict::Connect));
+        // A modem's progress lines come before it.
+        let said = "ATDT1\r\r\nRINGING\r\nCARRIER 28800\r\nPROTOCOL: LAP-M\r\nCONNECT 115200\r\n";
+        assert_eq!(verdict(said), Some(Verdict::Connect));
     }
 
     #[test]

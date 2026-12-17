@@ -39,18 +39,29 @@ pub fn draw_progress(s: &mut Screen, protocol: &str, p: &Progress) {
     }
 
     let rate = p.rate();
-    let mut line = match p.file_size {
+    let amount = match p.file_size {
         Some(size) => format!("{} of {}", format_bytes(p.file_bytes), format_bytes(size)),
         None => format_bytes(p.file_bytes),
     };
+    let mut speed = String::new();
     if rate > 0.0 {
-        line.push_str(&format!("   {}/s", format_bytes(rate as u64)));
+        speed = format!("{}/s", format_bytes(rate as u64));
         if let Some(size) = p.file_size {
             let eta = (size.saturating_sub(p.file_bytes) as f64 / rate) as u64;
-            line.push_str(&format!("   ETA {}:{:02}", eta / 60, eta % 60));
+            speed.push_str(&format!("   ETA {}:{:02}", eta / 60, eta % 60));
         }
     }
-    text(s, x + 3, y + 5, inner, &line, t.window_text.fg(), t.window_text.bg());
+    // On one line where it fits; on a narrow (40-column) screen the speed
+    // and the time left get a line of their own.
+    let mut row = y + 5;
+    if speed.is_empty() || amount.chars().count() + 3 + speed.chars().count() <= inner {
+        let line = if speed.is_empty() { amount } else { format!("{amount}   {speed}") };
+        text(s, x + 3, row, inner, &line, t.window_text.fg(), t.window_text.bg());
+    } else {
+        text(s, x + 3, row, inner, &amount, t.window_text.fg(), t.window_text.bg());
+        row += 1;
+        text(s, x + 3, row, inner, &speed, t.window_text.fg(), t.window_text.bg());
+    }
 
     let mut files = format!("Files done: {}", p.files_done);
     if let Some(at) = p.resumed_at {
@@ -59,7 +70,7 @@ pub fn draw_progress(s: &mut Screen, protocol: &str, p: &Progress) {
     if p.files_queued > 0 {
         files.push_str(&format!("   queued: {}", p.files_queued));
     }
-    text(s, x + 3, y + 6, inner, &files, t.window_text.fg(), t.window_text.bg());
+    text(s, x + 3, row + 1, inner, &files, t.window_text.fg(), t.window_text.bg());
     let hint = "Esc Cancel";
     key_line(s, x + (w - hint.len()) / 2, y + 8, hint.len(), hint, t.keys, t.window_text);
 }
@@ -165,15 +176,31 @@ impl UploadPrompt {
             p if !p.batch() => "(one file; start the BBS's receive first)",
             _ => "(start the BBS's receive first)",
         };
-        label_to(s, x + 28, y + 1, end, note, t.note.fg(), t.note.bg());
-        let cursor = self.picker.draw(s, x + 2, y + 3, w - 4, h - 6);
         let marked = self.picker.marked();
-        let keys = if marked > 0 {
+        let mut keys = if marked > 0 {
             format!("Enter send {marked} marked  Space mark  Bksp up  Tab path  Esc cancel")
         } else {
             "Enter send  Space mark  \u{2190}\u{2192} protocol  Bksp up  Tab path  Esc cancel".to_string()
         };
-        key_line(s, x + 2, y + h - 2, w - 4, &keys, t.keys, t.window_text);
+        // On a narrow (40-column) screen the note goes under the protocol,
+        // and the keys on two lines.
+        let narrow = x + 28 + note.chars().count() > end;
+        let mut more_keys = None;
+        if narrow {
+            label_to(s, x + 2, y + 2, end, note, t.note.fg(), t.note.bg());
+            if keys.chars().count() > w - 4 {
+                let at = keys.find("  Bksp up").unwrap_or(keys.len());
+                more_keys = Some(keys.split_off(at).trim_start().to_string());
+            }
+        } else {
+            label_to(s, x + 28, y + 1, end, note, t.note.fg(), t.note.bg());
+        }
+        let lines = usize::from(more_keys.is_some());
+        let cursor = self.picker.draw(s, x + 2, y + 3, w - 4, h - 6 - lines);
+        key_line(s, x + 2, y + h - 2 - lines, w - 4, &keys, t.keys, t.window_text);
+        if let Some(more) = more_keys {
+            key_line(s, x + 2, y + h - 2, w - 4, &more, t.keys, t.window_text);
+        }
         cursor
     }
 }
@@ -260,18 +287,22 @@ impl DownloadPrompt {
         let end = x + w - 1;
         let t = theme::current();
         frame(s, x, y, w, h, "Download", t.window.fg(), t.window.bg());
-        let first = "Start the BBS's send first, then choose:";
+        // A narrow (40-column) screen has the same, in fewer words.
+        let narrow = w < DOWNLOAD_W;
+        let first =
+            if narrow { "Start the BBS's send, then choose:" } else { "Start the BBS's send first, then choose:" };
         label_to(s, x + 2, y + 1, end, first, t.window_text.fg(), t.window_text.bg());
         for (i, p) in DOWNLOAD_PROTOCOLS.iter().enumerate() {
             let a = if i == self.protocol { t.selected } else { t.field_value };
-            let what = match p {
-                Proto::Xy(XyProtocol::Ymodem) => "names and sizes, several files",
-                Proto::Xy(XyProtocol::YmodemG) => "YMODEM without waiting: fastest",
-                Proto::Xy(XyProtocol::Xmodem1k) => "1K blocks, one file",
-                Proto::Xy(XyProtocol::XmodemCrc) => "128-byte blocks, one file",
-                Proto::Xy(XyProtocol::Xmodem) => "the original, one file",
-                Proto::Kermit | Proto::Zmodem => "several files; also starts by itself",
+            let (what, short) = match p {
+                Proto::Xy(XyProtocol::Ymodem) => ("names and sizes, several files", "several files, names"),
+                Proto::Xy(XyProtocol::YmodemG) => ("YMODEM without waiting: fastest", "no waiting: fastest"),
+                Proto::Xy(XyProtocol::Xmodem1k) => ("1K blocks, one file", "1K blocks, one file"),
+                Proto::Xy(XyProtocol::XmodemCrc) => ("128-byte blocks, one file", "128 bytes, one file"),
+                Proto::Xy(XyProtocol::Xmodem) => ("the original, one file", "the original"),
+                Proto::Kermit | Proto::Zmodem => ("several files; also starts by itself", "starts by itself too"),
             };
+            let what = if narrow { short } else { what };
             text(s, x + 3, y + 3 + i, w - 6, &format!(" {:<11} {what}", p.name()), a.fg(), a.bg());
         }
         let mut cursor = None;
@@ -281,15 +312,12 @@ impl DownloadPrompt {
             label(s, x + 2, y + 10, "Save as:", t.field_name.fg(), t.field_name.bg());
             cursor = Some(self.name.draw(s, x + 11, y + 10, w - 13, false, t.input.fg(), t.input.bg()));
         }
-        key_line(
-            s,
-            x + 2,
-            y + 12,
-            w - 4,
-            "\u{2191}\u{2193} protocol   Enter start   Esc cancel",
-            t.keys,
-            t.window_text,
-        );
+        let keys = if narrow {
+            "\u{2191}\u{2193} protocol  Enter start  Esc cancel"
+        } else {
+            "\u{2191}\u{2193} protocol   Enter start   Esc cancel"
+        };
+        key_line(s, x + 2, y + 12, w - 4, keys, t.keys, t.window_text);
         cursor
     }
 }
@@ -311,6 +339,48 @@ pub fn format_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rows(s: &Screen) -> Vec<String> {
+        (0..s.rows()).map(|y| Screen::row_text(s.row(y)).trim_end().to_string()).collect()
+    }
+
+    /// The transfer windows on a 40-column screen (the C64's, the Atari's)
+    /// keep their figures and their keys, as at 80.
+    #[test]
+    fn forty_columns_lose_nothing() {
+        let p = Progress {
+            direction: Direction::Download,
+            file_name: "GAME.D64".into(),
+            file_bytes: 5 * 1024,
+            file_size: Some(60 * 1024),
+            files_done: 0,
+            files_queued: 0,
+            file_started: std::time::Instant::now() - std::time::Duration::from_secs(3),
+            resumed_at: None,
+        };
+        for cols in [40, 80] {
+            let mut s = Screen::new(cols, 25, 0);
+            draw_progress(&mut s, "YMODEM", &p);
+            let all = rows(&s).join("\n");
+            assert!(all.contains("5.0 KiB of 60.0 KiB") && all.contains("ETA 0:3"), "{cols}:\n{all}");
+            assert!(all.contains("Files done: 0") && all.contains("Esc Cancel"), "{cols}:\n{all}");
+
+            let mut s = Screen::new(cols, 25, 0);
+            DownloadPrompt::new(0).draw(&mut s);
+            let all = rows(&s).join("\n");
+            assert!(all.contains("then choose:") && all.contains("Esc cancel"), "{cols}:\n{all}");
+            assert!(!all.contains('\u{bb}'), "cut short at {cols}:\n{all}");
+
+            let dir = std::env::temp_dir().join(format!("badterm-ui-forty-{cols}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut s = Screen::new(cols, 25, 0);
+            UploadPrompt::new(false, dir.clone(), 1).draw(&mut s);
+            let all = rows(&s).join("\n");
+            assert!(all.contains("(start the BBS's receive first)"), "{cols}:\n{all}");
+            assert!(all.contains("protocol") && all.contains("Bksp up  Tab path  Esc cancel"), "{cols}:\n{all}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn bytes() {

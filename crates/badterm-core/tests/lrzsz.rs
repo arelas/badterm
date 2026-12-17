@@ -128,6 +128,109 @@ fn upload_batch_to_rz() {
     assert_eq!(std::fs::read(inbox.join("notes.txt")).unwrap(), b_data);
 }
 
+/// A ZMODEM upload started before anything on the BBS is receiving (Alt-U
+/// at its prompt) starts the BBS's rz, as `sz` does: "rz" and Enter go
+/// ahead of the ZRQINIT. The BBS here runs rz when it reads that.
+#[test]
+fn a_zmodem_upload_starts_the_bbss_rz() {
+    let Some(rz) = lrzsz("rz") else { return };
+    let inbox = temp_dir("lrz-startrz-inbox");
+    let local = temp_dir("lrz-startrz-local");
+    let (a, a_data) = test_file(&local, "started.txt", 5_000);
+    // Three bytes, exactly: whatever follows is rz's.
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(r#"c=$(dd bs=1 count=3 2>/dev/null); [ "$c" = "$(printf 'rz\r')" ] && exec "$0""#)
+        .arg(rz)
+        .current_dir(&inbox);
+
+    let (listener, port) = listen();
+    let server = bbs(listener, cmd, b"Command: ", b"\r\nThanks!");
+    let (mut session, rx, _) = connect(port, "lrz-startrz");
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| row(s, 0) == "Command:");
+    session.start_upload(vec![a.clone()]).unwrap();
+    pump_until(&mut session, &rx, &mut events, |_, ev| finished(ev).is_some());
+
+    assert_eq!(finished(&events), Some(&Outcome::Completed(vec![a])));
+    assert_eq!(server.join().unwrap(), Some(0), "rz did not start, or failed");
+    assert_eq!(std::fs::read(inbox.join("started.txt")).unwrap(), a_data);
+}
+
+/// Drive a session from its events alone, as the window does between its
+/// ticks: `tick` every so often (or never), and the line's
+/// [`NetEvent::Sent`] passed on only if `sent`. Until `done`, or 30 s.
+fn drive(
+    session: &mut Session,
+    rx: &mpsc::Receiver<NetEvent>,
+    events: &mut Vec<SessionEvent>,
+    tick: Option<Duration>,
+    sent: bool,
+    mut done: impl FnMut(&[SessionEvent]) -> bool,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut next_tick = Instant::now();
+    while Instant::now() < deadline {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(5))
+            && (sent || !matches!(ev, NetEvent::Sent))
+        {
+            session.handle(ev);
+        }
+        if let Some(every) = tick
+            && Instant::now() >= next_tick
+        {
+            session.tick();
+            next_tick = Instant::now() + every;
+        }
+        events.extend(session.take_events());
+        if done(events) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A ZMODEM upload far bigger than what the line holds at a time (256 KB
+/// on a network call) to `rz`: `sent` and `tick` as in [`drive`].
+fn big_upload_to_rz(name: &str, tick: Option<Duration>, sent: bool) {
+    let Some(rz) = lrzsz("rz") else { return };
+    let inbox = temp_dir(&format!("{name}-inbox"));
+    let local = temp_dir(&format!("{name}-local"));
+    let (big, big_data) = test_file(&local, "big.bin", 3_000_000);
+    let mut cmd = Command::new(rz);
+    cmd.current_dir(&inbox);
+
+    let (listener, port) = listen();
+    let server = bbs(listener, cmd, b"", b"\r\nThanks!");
+    let (mut session, rx, _) = connect(port, name);
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |_, ev| ev.contains(&SessionEvent::UploadRequested));
+    session.start_upload(vec![big.clone()]).unwrap();
+    let started = Instant::now();
+    let ended = drive(&mut session, &rx, &mut events, tick, sent, |ev| finished(ev).is_some());
+    let shown = session.transfer().map(|t| t.progress().file_bytes);
+    assert!(ended, "the upload stopped at {shown:?} of 3,000,000 bytes after {:?}", started.elapsed());
+    assert_eq!(finished(&events), Some(&Outcome::Completed(vec![big])));
+    assert_eq!(server.join().unwrap(), Some(0), "rz failed");
+    assert_eq!(std::fs::read(inbox.join("big.bin")).unwrap(), big_data);
+    let _ = std::fs::remove_dir_all(&local);
+    let _ = std::fs::remove_dir_all(&inbox);
+}
+
+/// The line tells the upload when it has room again: a big upload streams
+/// to the end on the line's events alone, without waiting for a tick.
+#[test]
+fn a_big_upload_streams_on_the_lines_events() {
+    big_upload_to_rz("lrz-big-ev", None, true);
+}
+
+/// And should the line drain before the upload asks, the window's next
+/// tick (every 267 ms) goes on with it.
+#[test]
+fn a_big_upload_goes_on_at_the_next_tick() {
+    big_upload_to_rz("lrz-big-tick", Some(Duration::from_millis(267)), false);
+}
+
 #[test]
 fn cancelling_a_download_stops_sz() {
     let Some(sz) = lrzsz("sz") else { return };
@@ -309,6 +412,66 @@ fn upload_ymodem_batch_to_rb() {
     assert_eq!(server.join().unwrap(), Some(0), "rb failed");
     assert_eq!(std::fs::read(inbox.join("upload.zip")).unwrap(), a_data);
     assert_eq!(std::fs::read(inbox.join("note.txt")).unwrap(), b_data);
+}
+
+/// The BBS's receiver is started first, as the upload picker says, and
+/// asks ('C') while the files are being chosen: the upload starts on that
+/// ask, not on the next one ten seconds later.
+#[test]
+fn a_ymodem_upload_starts_on_the_ask_already_sent() {
+    let Some(rb) = lrzsz("rb") else { return };
+    let inbox = temp_dir("lrz-rb-asked-inbox");
+    let local = temp_dir("lrz-rb-asked-local");
+    let (a, a_data) = test_file(&local, "asked.zip", 20_000);
+    let mut cmd = Command::new(rb);
+    cmd.current_dir(&inbox);
+
+    let (listener, port) = listen();
+    let server = bbs(listener, cmd, b"Command: rb\r\n", b"\r\nThanks!");
+    let (mut session, rx, _) = connect(port, "lrz-rb-asked");
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| row(s, 1) == "C");
+    // The user takes a moment to choose.
+    thread::sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    session.start_xy_upload(XyProtocol::Ymodem, vec![a.clone()]).unwrap();
+    pump_until(&mut session, &rx, &mut events, |_, ev| finished(ev).is_some());
+    let took = started.elapsed();
+
+    assert_eq!(finished(&events), Some(&Outcome::Completed(vec![a])));
+    assert!(took < Duration::from_secs(5), "the upload waited for the receiver's next ask: {took:?}");
+    assert_eq!(server.join().unwrap(), Some(0), "rb failed");
+    assert_eq!(std::fs::read(inbox.join("asked.zip")).unwrap(), a_data);
+}
+
+/// The same for XMODEM's checksum receiver, whose ask is a NAK.
+#[test]
+fn an_xmodem_upload_starts_on_the_nak_already_sent() {
+    let Some(rx_bin) = lrzsz("rx") else { return };
+    let inbox = temp_dir("lrz-rx-asked-inbox");
+    let local = temp_dir("lrz-rx-asked-local");
+    let (a, a_data) = test_file(&local, "asked.txt", 3_000);
+    let mut cmd = Command::new(rx_bin);
+    cmd.arg(inbox.join("asked.txt"));
+
+    let (listener, port) = listen();
+    let server = bbs(listener, cmd, b"Command: rx\r\n", b"");
+    let (mut session, rx, _) = connect(port, "lrz-rx-asked");
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| row(s, 0) == "Command: rx");
+    // rx asks at once; a NAK shows nothing.
+    let asked = Instant::now() + Duration::from_secs(1);
+    pump_until(&mut session, &rx, &mut events, |_, _| Instant::now() > asked);
+    let started = Instant::now();
+    session.start_xy_upload(XyProtocol::Xmodem, vec![a.clone()]).unwrap();
+    pump_until(&mut session, &rx, &mut events, |_, ev| finished(ev).is_some());
+    let took = started.elapsed();
+
+    assert_eq!(finished(&events), Some(&Outcome::Completed(vec![a])));
+    assert!(took < Duration::from_secs(5), "the upload waited for the receiver's next ask: {took:?}");
+    assert_eq!(server.join().unwrap(), Some(0), "rx failed");
+    let got = std::fs::read(inbox.join("asked.txt")).unwrap();
+    assert_eq!(&got[..a_data.len()], &a_data[..]);
 }
 
 #[test]

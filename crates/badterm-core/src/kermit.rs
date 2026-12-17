@@ -43,6 +43,10 @@ const START_TRIES: u32 = 15;
 /// The most packets offered in flight at once (Kermit allows 31).
 pub const WINDOW: usize = 16;
 
+/// The Kermit system id of this side, in the Send-Init: "U1" for Unix (and
+/// macOS), "UN" for Windows, as C-Kermit and Kermit 95 give theirs.
+const SYSTEM_ID: &[u8; 2] = if cfg!(windows) { b"UN" } else { b"U1" };
+
 /// Capability bits.
 const CAP_LONG: u8 = 2;
 const CAP_WINDOWS: u8 = 4;
@@ -147,6 +151,21 @@ impl Params {
             tochar(self.window as u8),
             tochar((maxlx / 95) as u8),
             tochar((maxlx % 95) as u8),
+            // No checkpoints (as C-Kermit says it), and nothing said of
+            // this side's modes (WHATAMI).
+            b'0',
+            b'_',
+            b'_',
+            b'_',
+            tochar(0),
+            // The system: C-Kermit keeps file names as they are, rather
+            // than in DOS's capitals, for a system that has them so. That
+            // is how C-Kermit and Kermit 95 tell each other.
+            tochar(SYSTEM_ID.len() as u8),
+            SYSTEM_ID[0],
+            SYSTEM_ID[1],
+            // WHATAMI2: nothing said either.
+            tochar(0),
         ]
     }
 
@@ -788,9 +807,11 @@ impl Kermit {
                 let wire = self.link.decode(&p.data);
                 let name = transfer::sanitize_file_name(&wire);
                 match self.open(&name) {
-                    Ok(path) => {
-                        let used = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
-                        let data = self.link.encode(used.as_bytes(), self.link.room()).0;
+                    Ok(stored_as) => {
+                        // The name it is kept under once whole (not the
+                        // `.part` it is written to meanwhile), for the
+                        // sender to report.
+                        let data = self.link.encode(stored_as.as_bytes(), self.link.room()).0;
                         self.ack(p.seq, &data, out);
                         self.state = State::Data;
                     }
@@ -850,10 +871,11 @@ impl Kermit {
         }
     }
 
-    fn open(&mut self, name: &str) -> std::io::Result<PathBuf> {
+    /// Start saving `name`; returns the name it will be kept under.
+    fn open(&mut self, name: &str) -> std::io::Result<String> {
         let Role::Receive { dir, file, modified, .. } = &mut self.role else { unreachable!("receiving") };
         let f = PartFile::create(dir, name)?;
-        let path = f.path().to_path_buf();
+        let stored_as = f.stored_as();
         *file = Some(f);
         *modified = None;
         let p = &mut self.c.progress;
@@ -861,7 +883,7 @@ impl Kermit {
         p.file_size = None;
         p.file_bytes = 0;
         p.file_started = Instant::now();
-        Ok(path)
+        Ok(stored_as)
     }
 
     fn sender_got(&mut self, p: Packet, out: &mut Vec<u8>) {
@@ -1240,6 +1262,31 @@ mod tests {
             }
         }
         panic!("transfer did not finish");
+    }
+
+    /// The ACK to a file's F packet names it as it will be kept once whole,
+    /// not as the `.part` it is written to meanwhile (C-Kermit reports it).
+    #[test]
+    fn the_file_is_acknowledged_under_its_own_name() {
+        let (src, dst) = (temp_dir("ack-src"), temp_dir("ack-dst"));
+        fs::write(src.join("small.txt"), b"hello").unwrap();
+        let mut tx = Kermit::send(vec![src.join("small.txt")]).unwrap();
+        let mut rx = Kermit::receive(dst.clone());
+        let (mut to_rx, mut to_tx) = (Vec::new(), Vec::new());
+        tx.start(&mut to_rx);
+        // S, then F: the receiver's answer to each.
+        for _ in 0..2 {
+            rx.c.input(&std::mem::take(&mut to_rx));
+            to_tx.clear();
+            rx.pump(&mut to_tx);
+            tx.c.input(&to_tx);
+            tx.pump(&mut to_rx);
+        }
+        let ack = String::from_utf8_lossy(&to_tx).into_owned();
+        assert!(ack.contains("Ysmall.txt"), "{ack:?}");
+        assert!(!ack.contains(".part"), "{ack:?}");
+        // And this side's system goes in its Send-Init, after the rest.
+        assert!(Params::ours().encode().ends_with(&[b'"', SYSTEM_ID[0], SYSTEM_ID[1], b' ']));
     }
 
     #[test]

@@ -278,6 +278,116 @@ fn zmodem_upload_requested_by_bbs() {
     assert_eq!(row(&session, 0), "Begin your upload");
 }
 
+/// A YMODEM-G upload bigger than the line holds at a time goes on as the
+/// line drains, on its events alone (no tick): YMODEM-G streams, and its
+/// receiver says nothing until the end of the file.
+#[test]
+fn a_ymodem_g_upload_streams_on_the_lines_events() {
+    use badterm_core::transfer::{XyProtocol, XyReceive};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let bbs_dir = temp_dir("yg-bbs");
+    let local = temp_dir("yg-local");
+    let (file, contents) = test_file(&local, "big.zip", 1_200_000);
+
+    let dir = bbs_dir.clone();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        bbs_transfer(&mut sock, Transfer::XyDownload(XyReceive::new(XyProtocol::YmodemG, dir, None)))
+    });
+
+    let (mut session, rx) = dial(telnet_entry(port), config("yg"));
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| s.state == State::Connected);
+    session.start_xy_upload(XyProtocol::YmodemG, vec![file.clone()]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && !events.iter().any(|e| matches!(e, SessionEvent::TransferFinished(_))) {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(5)) {
+            session.handle(ev);
+        }
+        events.extend(session.take_events());
+    }
+    let shown = session.transfer().map(|t| t.progress().file_bytes);
+    assert!(
+        events.contains(&SessionEvent::TransferFinished(Outcome::Completed(vec![file]))),
+        "at {shown:?}: {events:?}"
+    );
+    assert_eq!(server.join().unwrap(), Outcome::Completed(vec![bbs_dir.join("big.zip")]));
+    assert_eq!(std::fs::read(bbs_dir.join("big.zip")).unwrap(), contents);
+}
+
+/// A ZMODEM upload started with nothing receiving, at a prompt that echoes
+/// what is typed: "rz" and Enter go first (to start the BBS's receiver),
+/// the echo of the ZRQINIT is not taken for an answer for ever, and the
+/// upload gives up after Synchronet's ten tries.
+#[test]
+fn a_zmodem_upload_at_an_echoing_prompt_gives_up() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let local = temp_dir("zecho-local");
+    let (file, _) = test_file(&local, "small.txt", 1_000);
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.write_all(b"Command: ").unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+        let end = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < end {
+            match sock.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    got.extend_from_slice(&buf[..n]);
+                    let _ = sock.write_all(&buf[..n]);
+                }
+                Err(_) => {}
+            }
+        }
+        got
+    });
+
+    let (mut session, rx) = dial(Entry { protocol: Protocol::Raw, ..telnet_entry(port) }, config("zecho"));
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| row(s, 0) == "Command:");
+    session.start_upload(vec![file]).unwrap();
+    pump_until(&mut session, &rx, &mut events, |_, ev| {
+        ev.iter().any(|e| matches!(e, SessionEvent::TransferFinished(_)))
+    });
+    let outcome = events.iter().find_map(|e| match e {
+        SessionEvent::TransferFinished(o) => Some(o.clone()),
+        _ => None,
+    });
+    assert!(matches!(&outcome, Some(Outcome::Failed(why)) if why.contains("no ZMODEM receiver")), "{outcome:?}");
+    session.hang_up();
+    let got = server.join().unwrap();
+    assert!(got.starts_with(b"rz\r**\x18B00"), "{:?}", String::from_utf8_lossy(&got[..got.len().min(40)]));
+    let asks = got.windows(5).filter(|w| w == b"**\x18B0").count();
+    assert_eq!(asks, 10, "ZRQINITs sent");
+}
+
+/// The last thing on the screen starts an X/YMODEM upload only if it is a
+/// receiver's ask: the last letter of a word is not, and nothing is sent
+/// until the receiver asks.
+#[test]
+fn a_word_ending_in_c_is_not_a_receivers_ask() {
+    use badterm_core::transfer::XyProtocol;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let local = temp_dir("xyword-local");
+    let (file, _) = test_file(&local, "small.txt", 1_000);
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.write_all(b"Menu: ABC").unwrap();
+        bbs::collect(&mut sock, Duration::from_millis(1500))
+    });
+    let (mut session, rx) = dial(Entry { protocol: Protocol::Raw, ..telnet_entry(port) }, config("xyword"));
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| row(s, 0) == "Menu: ABC");
+    session.start_xy_upload(XyProtocol::Ymodem, vec![file]).unwrap();
+    let end = Instant::now() + Duration::from_millis(1000);
+    pump_until(&mut session, &rx, &mut events, |_, _| Instant::now() > end);
+    assert_eq!(server.join().unwrap(), b"", "sent before the receiver asked");
+}
+
 mod ssh {
     use std::sync::Arc;
 
@@ -299,6 +409,8 @@ mod ssh {
         client_key: Option<PublicKey>,
         /// Ask for a verification code (answer "1234") instead of a password.
         code: bool,
+        /// Every user name and password tried, as "user:password".
+        tried: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl server::Server for Bbs {
@@ -312,6 +424,7 @@ mod ssh {
         type Error = russh::Error;
 
         async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+            self.tried.lock().unwrap().push(format!("{user}:{password}"));
             if user == "sysop" && password == "secret" && !self.code {
                 return Ok(Auth::Accept);
             }
@@ -470,6 +583,9 @@ mod ssh {
         let (mut session, rx) = dial(ssh_entry(impostor, "secret"), cfg.clone());
         let err = closed_error(&mut session, &rx);
         assert!(err.contains("has CHANGED"), "{err}");
+        // The way out is the box's own (accept), not a file to edit.
+        assert!(err.contains("Accept the new key only if"), "{err}");
+        assert!(!err.contains(&known_hosts.display().to_string()), "{err}");
         assert_eq!(session.failure(), Some("Key changed"));
         // Refused, the pinned key stays; accepted, the next call trusts the
         // new one (and says so), and the one after is silent.
@@ -518,8 +634,27 @@ mod ssh {
         let (mut session, rx) = dial(ssh_entry(port, ""), config("ssh-ask"));
         let (kind, why, ..) = next_prompt(&mut session, &rx);
         assert_eq!((kind, why.as_str()), (PromptKind::Password, ""));
+        assert!(session.prompt_is_the_entrys_password());
         session.answer_prompt(Some("secret".into()));
         welcomed(&mut session, &rx);
+    }
+
+    /// An entry with an SSH login of its own logs in to SSH with it; its
+    /// user name and password are the BBS's, for after, and never go to SSH.
+    #[test]
+    fn the_ssh_login_is_its_own() {
+        let bbs = Bbs::default();
+        let tried = bbs.tried.clone();
+        let port = start_bbs(31, bbs);
+        let entry = Entry { ssh_user: "sysop".into(), username: "alice".into(), ..ssh_entry(port, "hunter2") };
+        let (mut session, rx) = dial(entry, config("ssh-own"));
+        let (_, _, prompt, echo) = next_prompt(&mut session, &rx);
+        assert_eq!((prompt.as_str(), echo), ("Password for sysop:", false));
+        // Typed for SSH, it is not the entry's password (the BBS's).
+        assert!(!session.prompt_is_the_entrys_password());
+        session.answer_prompt(Some("secret".into()));
+        welcomed(&mut session, &rx);
+        assert_eq!(*tried.lock().unwrap(), ["sysop:secret"]);
     }
 
     #[test]

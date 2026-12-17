@@ -64,6 +64,9 @@ const SCROLLBACK_LINES: usize = 10_000;
 /// at half this rate.
 const TICK: Duration = Duration::from_millis(133);
 const NOTICE_TIME: Duration = Duration::from_secs(4);
+/// How long a notice stays before one waiting after it takes its place:
+/// long enough to read.
+const NOTICE_READ: Duration = Duration::from_millis(2500);
 /// How often to ask for a newer version, in a BadTerm left running.
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Between redials of a busy or unreachable BBS.
@@ -335,6 +338,10 @@ pub struct App {
     tick: u64,
     next_tick: Instant,
     notice: Option<(String, Instant)>,
+    /// When the notice on the status bar came up, and those waiting their
+    /// turn (see [`App::notify`]).
+    notice_since: Instant,
+    notices: std::collections::VecDeque<String>,
     startup: Option<Entry>,
     /// When the bell last rang, and until when the screen flashes for it.
     last_bell: Option<Instant>,
@@ -449,6 +456,8 @@ impl App {
             tick: 0,
             next_tick: Instant::now() + TICK,
             notice: None,
+            notice_since: Instant::now(),
+            notices: Default::default(),
             startup,
             last_bell: None,
             last_flash: None,
@@ -562,8 +571,28 @@ impl App {
         }
     }
 
+    /// Say something on the status bar. Each notice gets its turn, long
+    /// enough to be read (two at once, as a new host key and its old
+    /// encryption, both show), and one longer than the bar shows a bar at a
+    /// time (a key's fingerprint whole).
     fn notify(&mut self, msg: impl Into<String>) {
-        self.notice = Some((msg.into(), Instant::now() + NOTICE_TIME));
+        let width = self.view_cols().saturating_sub(2).max(20);
+        self.notices.extend(ui::wrap(&msg.into(), width));
+        self.next_notice(Instant::now());
+    }
+
+    /// The next notice waiting takes the bar, once the one there has been
+    /// up long enough to read.
+    fn next_notice(&mut self, now: Instant) {
+        let shown = self.notice.as_ref().is_some_and(|(_, until)| now < *until);
+        if shown && now < self.notice_since + NOTICE_READ {
+            return;
+        }
+        if let Some(next) = self.notices.pop_front() {
+            self.notice = Some((next, now + NOTICE_TIME));
+            self.notice_since = now;
+            self.request_redraw();
+        }
     }
 
     /// The call on screen, if there is one.
@@ -889,6 +918,7 @@ impl ApplicationHandler<UserEvent> for App {
         if now >= self.next_tick {
             self.tick += 1;
             self.next_tick = now + TICK;
+            self.next_notice(now);
             self.check_for_updates();
             // What other BadTerms save shows while the directory is open.
             if self.dialer_open {

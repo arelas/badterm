@@ -31,6 +31,9 @@ pub const CANCEL: &[u8] = b"\x18\x18\x18\x18\x18\x18\x18\x18\x18\x18\x08\x08\x08
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 /// Give up after this many consecutive timeouts.
 pub(crate) const MAX_TIMEOUTS: u32 = 6;
+/// ZRQINITs a sender sends before giving up on a receiver: Synchronet's
+/// `max_errors` (9) and the first (sbbs3/zmodem.c `zmodem_send_file`).
+const MAX_ZRQINITS: u32 = 10;
 pub(crate) const MAX_FILE_SIZE: u64 = u32::MAX as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +109,9 @@ pub(crate) struct Common {
     pub(crate) room: usize,
     /// Bytes put out that the line has not sent yet.
     pub(crate) unsent: u64,
+    /// A sender stopped at the room, with more to put out: it goes on when
+    /// the line has sent some (see [`Transfer::held`]).
+    pub(crate) held: bool,
     /// The line took more of what is sent since the last tick.
     flowed: bool,
     /// CANs in a row so far, across reads.
@@ -123,6 +129,7 @@ impl Common {
             cancelled: false,
             room: DEFAULT_ROOM,
             unsent: 0,
+            held: false,
             flowed: false,
             cans: 0,
         }
@@ -421,6 +428,12 @@ pub struct Upload {
     advance: bool,
     finishing: bool,
     buf: Vec<u8>,
+    /// Nothing on the BBS asked for the files yet: each ZRQINIT goes after
+    /// "rz" and Enter, which starts the receiver of a BBS that runs one
+    /// (see [`Upload::start_receiver`]).
+    start_rz: bool,
+    /// ZRQINITs sent: one for each time the receiver was asked to start.
+    zrqinits: u32,
     c: Common,
 }
 
@@ -444,10 +457,20 @@ impl Upload {
             advance: false,
             finishing: false,
             buf: Vec::new(),
+            start_rz: false,
+            zrqinits: 0,
             c: Common::new(Direction::Upload),
         };
         up.start_next();
         Ok(up)
+    }
+
+    /// For an upload the BBS has not asked for: each ZRQINIT goes after
+    /// "rz" and Enter, as `sz` and SyncTERM send it (sbbs3/zmodem.c
+    /// `zmodem_get_zrinit`), so a BBS that starts its receiver on "rz" does.
+    pub fn start_receiver(mut self) -> Upload {
+        self.start_rz = true;
+        self
     }
 
     /// Add a file to the batch. Fails once the last file has been sent.
@@ -511,9 +534,25 @@ impl Upload {
     }
 
     fn pump(&mut self, out: &mut Vec<u8>) {
+        self.c.held = false;
         loop {
             match self.tx.poll() {
                 Action::WriteWire(b) => {
+                    // The sender asks the receiver to start again on each
+                    // answer that is not its ZRINIT (an echo of the ask
+                    // itself, at a prompt), and on each timeout: no more
+                    // than a few times.
+                    let zrqinit = b.starts_with(ZRQINIT);
+                    if zrqinit && self.zrqinits >= MAX_ZRQINITS {
+                        self.fail("no ZMODEM receiver answered: start the BBS's upload first".into());
+                        continue;
+                    }
+                    if zrqinit {
+                        self.zrqinits += 1;
+                        if self.start_rz {
+                            out.extend_from_slice(b"rz\r");
+                        }
+                    }
                     out.extend_from_slice(b);
                     let n = b.len();
                     self.tx.wire_written(n);
@@ -522,6 +561,7 @@ impl Upload {
                     // No more than the line has room for: the rest goes as
                     // it drains, so a cancel is not stuck behind the file.
                     if out.len() >= self.c.room {
+                        self.c.held = true;
                         break;
                     }
                     let offset = u64::from(offset.get());
@@ -665,6 +705,18 @@ impl Transfer {
         self.pump(out);
     }
 
+    /// Whether the sender stopped at the line's room with more to send:
+    /// the caller asks the line to say when it has room again
+    /// ([`crate::transport::Writer::wait_for_room`]), then calls
+    /// [`Transfer::resume`].
+    pub fn held(&self) -> bool {
+        match self {
+            Transfer::Upload(u) => u.c.held,
+            Transfer::XyUpload(u) => u.c.held,
+            _ => false,
+        }
+    }
+
     /// Feed bytes received from the remote; bytes to send are appended to `out`.
     pub fn feed(&mut self, data: &[u8], out: &mut Vec<u8>) {
         // The BBS's cancel, for ZMODEM (X/YMODEM and Kermit hear it
@@ -707,6 +759,11 @@ impl Transfer {
             _ => {}
         }
         if !self.parts().timed_out(now) {
+            // An upload goes on as far as the line has room: should the
+            // line have emptied before anyone asked it to say so.
+            if let Transfer::Upload(_) = self {
+                self.pump(out);
+            }
             return;
         }
         let gave_up = self.parts().outcome.is_some();
@@ -840,6 +897,14 @@ impl PartFile {
     /// Where it is being written.
     pub(crate) fn path(&self) -> &Path {
         &self.part
+    }
+
+    /// The name it will be kept under once whole, as things stand now.
+    pub(crate) fn stored_as(&self) -> String {
+        unique_path(&self.dir, &self.name)
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| self.name.clone())
     }
 
     /// The whole file: under its own name, dated `modified` (seconds since

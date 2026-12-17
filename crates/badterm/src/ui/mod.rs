@@ -328,6 +328,9 @@ pub fn wrap(s: &str, width: usize) -> Vec<String> {
         if !cur.is_empty() && cur.chars().count() + 1 + word.len() > width {
             lines.push(std::mem::take(&mut cur));
         }
+        // A word longer than a line (a key's fingerprint, a path) goes on
+        // over the next lines, broken after a `/` or `\` where it can be,
+        // rather than being cut.
         while word.len() > width {
             let at = ((width / 2).max(1)..=width).rev().find(|&i| matches!(word[i - 1], '/' | '\\')).unwrap_or(width);
             lines.push(word.drain(..at).collect());
@@ -523,6 +526,23 @@ mod tests {
         (top, on) = (0, 0);
         scroll_list(&mut top, &mut on, 0, 10, -3);
         assert_eq!((top, on), (0, 0));
+    }
+
+    /// A word longer than a box's line (a TLS certificate's fingerprint)
+    /// goes on over the next line, whole, rather than being cut.
+    #[test]
+    fn a_long_word_in_a_box_is_not_cut() {
+        let fingerprint = format!("sha256:{}", "ce98f7a66b0f0c3d".repeat(4));
+        let msg =
+            format!("The TLS certificate of 127.0.0.1 has CHANGED (now {fingerprint}). Someone may be listening.");
+        let mut s = Screen::new(80, 25, 0);
+        confirm_box(&mut s, "Key changed", &msg, &[("A", "Accept the new key"), ("Esc", "Close")]);
+        let text: String = (0..25).map(|y| Screen::row_text(s.row(y))).collect::<Vec<_>>().join("\n");
+        assert!(!text.contains('\u{bb}'), "{text}");
+        let lines = wrap(&msg, 56);
+        assert!(lines.iter().all(|l| l.chars().count() <= 56), "{lines:?}");
+        assert_eq!(lines.concat().replace(' ', ""), msg.replace(' ', ""));
+        assert!(lines.iter().any(|l| text.contains(l.as_str())), "{text}");
     }
 
     /// Every window BadTerm puts over a BBS is on the screen and whole, on
