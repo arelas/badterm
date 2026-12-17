@@ -23,44 +23,90 @@ pub struct MouseMods {
     pub ctrl: bool,
 }
 
-/// The reporting the BBS has asked for.
+/// What the BBS wants to hear of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tracking {
+    #[default]
+    Off,
+    /// 9: presses, as X10 had them.
+    X10,
+    /// 1000: presses and releases.
+    Normal,
+    /// 1002: and movement with a button held.
+    Drag,
+    /// 1003: and all movement.
+    Any,
+}
+
+/// How it is written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Form {
+    #[default]
+    Old,
+    /// 1006: in digits.
+    Sgr,
+    /// 1016: in digits, the place in pixels.
+    Pixels,
+}
+
+/// The reporting the BBS has asked for. It is in one tracking mode and one
+/// form at a time, as in xterm and SyncTERM: asking for another replaces the
+/// one before.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MouseModes {
-    pub x10: bool,
-    pub normal: bool,
-    pub drag: bool,
-    pub any: bool,
-    pub sgr: bool,
-    pub pixels: bool,
+    tracking: Tracking,
+    form: Form,
 }
 
 impl MouseModes {
     /// Whether the BBS wants the mouse at all.
     pub fn tracking(&self) -> bool {
-        self.x10 || self.normal || self.drag || self.any
+        self.tracking != Tracking::Off
     }
 
-    /// Set or reset a DEC private mode, if it's one of these.
+    /// Whether it wants places in pixels.
+    pub fn pixels(&self) -> bool {
+        self.form == Form::Pixels
+    }
+
+    /// Set or reset a DEC private mode, if it's one of these. Resetting one
+    /// that is not on changes nothing.
     pub fn set(&mut self, mode: u32, on: bool) -> bool {
+        fn put<T: Default + PartialEq>(now: &mut T, which: T, on: bool) {
+            if on {
+                *now = which;
+            } else if *now == which {
+                *now = T::default();
+            }
+        }
         match mode {
-            9 => self.x10 = on,
-            1000 => self.normal = on,
-            1002 => self.drag = on,
-            1003 => self.any = on,
-            1006 => self.sgr = on,
-            1016 => self.pixels = on,
+            9 => put(&mut self.tracking, Tracking::X10, on),
+            1000 => put(&mut self.tracking, Tracking::Normal, on),
+            1002 => put(&mut self.tracking, Tracking::Drag, on),
+            1003 => put(&mut self.tracking, Tracking::Any, on),
+            1006 => put(&mut self.form, Form::Sgr, on),
+            1016 => put(&mut self.form, Form::Pixels, on),
             _ => return false,
         }
         true
     }
 
+    /// Whether a mode is set; None for one that isn't the mouse's.
+    pub fn state(&self, mode: u32) -> Option<bool> {
+        Some(match mode {
+            9 => self.tracking == Tracking::X10,
+            1000 => self.tracking == Tracking::Normal,
+            1002 => self.tracking == Tracking::Drag,
+            1003 => self.tracking == Tracking::Any,
+            1006 => self.form == Form::Sgr,
+            1016 => self.form == Form::Pixels,
+            _ => return None,
+        })
+    }
+
     /// The modes that are set, for CTerm's mode report.
     pub fn set_modes(&self) -> Vec<u32> {
-        [(9, self.x10), (1000, self.normal), (1002, self.drag), (1003, self.any), (1006, self.sgr), (1016, self.pixels)]
-            .iter()
-            .filter(|m| m.1)
-            .map(|m| m.0)
-            .collect()
+        [9, 1000, 1002, 1003, 1006, 1016].into_iter().filter(|&m| self.state(m) == Some(true)).collect()
     }
 
     /// The report for an event at a cell (0-based) and pixel (0-based,
@@ -72,31 +118,23 @@ impl MouseModes {
         pixel: (usize, usize),
         mods: MouseMods,
     ) -> Option<Vec<u8>> {
-        if !self.tracking() {
-            return None;
-        }
-        let (code, release) = match event {
-            MouseEvent::Press(b) => (b.min(2) as u32, false),
-            MouseEvent::Release(_) if self.x10 && !self.normal && !self.drag && !self.any => return None,
-            MouseEvent::Release(b) => (if self.sgr || self.pixels { b.min(2) as u32 } else { 3 }, true),
-            MouseEvent::Move(held) => {
-                if !(self.any || self.drag && held.is_some()) {
-                    return None;
-                }
-                (32 + held.map_or(3, |b| b.min(2) as u32), false)
-            }
-            MouseEvent::Wheel(up) if !self.x10 || self.normal || self.drag || self.any => {
-                (if up { 64 } else { 65 }, false)
-            }
-            MouseEvent::Wheel(_) => return None,
+        let (x10, digits) = (self.tracking == Tracking::X10, self.form != Form::Old);
+        let (code, release) = match (event, self.tracking) {
+            (_, Tracking::Off) => return None,
+            (MouseEvent::Press(b), _) => (b.min(2) as u32, false),
+            (MouseEvent::Release(_) | MouseEvent::Wheel(_), Tracking::X10) => return None,
+            (MouseEvent::Release(b), _) => (if digits { b.min(2) as u32 } else { 3 }, true),
+            (MouseEvent::Move(Some(b)), Tracking::Drag | Tracking::Any) => (32 + b.min(2) as u32, false),
+            (MouseEvent::Move(None), Tracking::Any) => (35, false),
+            (MouseEvent::Move(_), _) => return None,
+            (MouseEvent::Wheel(up), _) => (if up { 64 } else { 65 }, false),
         };
         // X10's reports carry no keys.
-        let only_x10 = self.x10 && !self.normal && !self.drag && !self.any;
         let keys =
-            if only_x10 { 0 } else { ((mods.shift as u32) * 4) | ((mods.alt as u32) * 8) | ((mods.ctrl as u32) * 16) };
+            if x10 { 0 } else { ((mods.shift as u32) * 4) | ((mods.alt as u32) * 8) | ((mods.ctrl as u32) * 16) };
         let b = code | keys;
-        if self.sgr || self.pixels {
-            let (x, y) = if self.pixels { pixel } else { cell };
+        if digits {
+            let (x, y) = if self.pixels() { pixel } else { cell };
             let end = if release { 'm' } else { 'M' };
             return Some(format!("\x1b[<{b};{};{}{end}", x + 1, y + 1).into_bytes());
         }
@@ -148,5 +186,23 @@ mod tests {
         assert_eq!(pixels.report(MouseEvent::Press(0), at, px, none).unwrap(), b"\x1b[<0;38;22M");
         // The old form can't send columns past 222.
         assert_eq!(normal.report(MouseEvent::Press(0), (230, 0), px, none), None);
+    }
+
+    /// One asked for replaces the one before it.
+    #[test]
+    fn one_mode_and_one_form_at_a_time() {
+        let none = MouseMods::default();
+        let mut m = modes(&[1003, 1000]);
+        assert_eq!(m.report(MouseEvent::Move(None), (4, 2), (37, 21), none), None);
+        assert!(m.report(MouseEvent::Press(0), (4, 2), (37, 21), none).is_some());
+        // A reset is of the one it names.
+        m.set(1003, false);
+        assert!(m.tracking());
+        m.set(1000, false);
+        assert!(!m.tracking());
+        let cells = modes(&[1000, 1016, 1006]);
+        assert_eq!(cells.report(MouseEvent::Press(0), (4, 2), (37, 21), none).unwrap(), b"\x1b[<0;5;3M");
+        assert_eq!(cells.set_modes(), [1000, 1006]);
+        assert_eq!((cells.state(1016), cells.state(1004)), (Some(false), None));
     }
 }

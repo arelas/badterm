@@ -16,17 +16,18 @@ use badterm_core::transfer::{Direction, Outcome};
 use badterm_core::{Encoding, TermEvent};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState};
 use winit::window::{Fullscreen, UserAttentionType, Window, WindowId};
 
 use crate::bezel::{self, Bezel};
-use crate::input::{self, Key, Mods};
+use crate::clipboard::{Clip, Which};
+use crate::input::{self, AltCode, Key, Mods, OS, Os, Press};
 use crate::render::{Display, Font, Frame, Renderer, Scaling};
 use crate::secrets::{self, Keychain, Store};
 use crate::selection::Selection;
-use crate::settings::{BellMode, Folders, Music, ScaleMode, Settings, SettingsFile};
+use crate::settings::{BellMode, Folders, Music, RightClick, ScaleMode, Settings, SettingsFile};
 use crate::sound::Player;
 use crate::ui::art::{self as art_ui, ArtAction, ArtView};
 use crate::ui::dialer::{self as dialer_ui, Action, DialerUi};
@@ -36,7 +37,7 @@ use crate::ui::save::{SaveAction, SaveFormat, SavePrompt};
 use crate::ui::settings::{self as settings_ui, SettingsUi};
 use crate::ui::theme::{self, ThemeFile};
 use crate::ui::transfer::{self as transfer_ui, DownloadAction, DownloadPrompt, Proto, UploadAction, UploadPrompt};
-use crate::ui::{self, HOTKEY, expand_home};
+use crate::ui::{self, HOTKEY, Hit, Spot, Takes, expand_home};
 use crate::updater;
 
 mod call;
@@ -48,7 +49,10 @@ mod prefs;
 mod script;
 mod shape;
 mod tabs;
+#[cfg(test)]
+mod tests;
 
+use keys::Front;
 use tabs::Tab;
 
 const COLS: usize = 80;
@@ -70,6 +74,9 @@ const PACE_FRAME: Duration = Duration::from_millis(16);
 const BELL_GAP: Duration = Duration::from_millis(250);
 /// How long the screen flashes for a visual bell.
 const FLASH: Duration = Duration::from_millis(120);
+/// And at most how often: twice a second, under the three a second at which
+/// flashing sets off seizures (WCAG 2.3.1), however many bells a BBS sends.
+const FLASH_GAP: Duration = Duration::from_millis(500);
 
 pub enum UserEvent {
     /// A network event for the session with this id.
@@ -87,6 +94,28 @@ pub enum UserEvent {
     /// The script of the call with this id has something to do.
     Script(u64),
 }
+
+/// Where other threads leave word for the app: the event loop, or a test.
+#[derive(Clone)]
+pub enum Proxy {
+    Loop(EventLoopProxy<UserEvent>),
+    #[cfg(test)]
+    Test(std::sync::mpsc::Sender<UserEvent>),
+}
+
+impl Proxy {
+    /// Fails only when the event loop has exited.
+    fn send_event(&self, event: UserEvent) -> Result<(), ()> {
+        match self {
+            Proxy::Loop(p) => p.send_event(event).map_err(|_| ()),
+            #[cfg(test)]
+            Proxy::Test(p) => p.send(event).map_err(|_| ()),
+        }
+    }
+}
+
+/// Opens a web address: with the system's browser, or in a test a note.
+type OpenUrl = Box<dyn Fn(&str) -> Result<(), String>>;
 
 /// A busy call waiting to be dialed again.
 struct Redial {
@@ -122,6 +151,8 @@ pub struct Paths {
     pub update: PathBuf,
     /// Font files for directory entries.
     pub fonts: PathBuf,
+    /// The log ([`crate::logfile`]).
+    pub logs: PathBuf,
 }
 
 impl Paths {
@@ -137,6 +168,9 @@ impl Paths {
             (None, Some(p)) => (p.config_dir().to_path_buf(), p.data_dir().to_path_buf(), p.cache_dir().to_path_buf()),
             (None, None) => (PathBuf::from("."), PathBuf::from("."), PathBuf::from(".")),
         };
+        // (Linux has a folder for such things; the others keep them with the data.)
+        let state =
+            proj.as_ref().and_then(|p| p.state_dir()).map_or_else(|| data.clone(), std::path::Path::to_path_buf);
         let files = directories::UserDirs::new()
             .map(|u| u.download_dir().unwrap_or(u.home_dir()).to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
@@ -154,6 +188,7 @@ impl Paths {
             downloads: files.join("BadTerm"),
             files,
             ssh_keys: directories::BaseDirs::new().map(|b| b.home_dir().join(".ssh")),
+            logs: state.join("logs"),
         }
     }
 }
@@ -165,7 +200,12 @@ struct Gfx {
 }
 
 pub struct App {
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: Proxy,
+    /// The clipboard (before the window, whose connection it may be on: they
+    /// go in this order).
+    clip: Clip,
+    /// Opens a web address (in a test, notes it).
+    open_url: OpenUrl,
     gfx: Option<Gfx>,
     renderer: Renderer,
     paths: Paths,
@@ -223,12 +263,17 @@ pub struct App {
     /// The protocols last chosen for an upload and a download, for the next.
     upload_protocol: usize,
     download_protocol: usize,
-    /// Terminal text selected with the mouse.
+    /// Terminal text selected with the mouse, and the drag selecting it.
     selection: Option<Selection>,
-    /// The left button is down, extending `selection`.
-    dragging: bool,
+    drag: Option<mouse::Drag>,
+    clicks: mouse::Clicks,
+    wheel: mouse::Wheel,
     /// Mouse position in window pixels.
     mouse: (f64, f64),
+    /// What can be clicked on the screen in front, as it was last drawn.
+    spots: Vec<Spot>,
+    /// Where the link under the mouse goes, for the status bar.
+    hover: Option<String>,
     /// For the BBS's mouse reports: the button held, and where the mouse
     /// was last reported (cell and pixel), so moves within it aren't sent.
     mouse_held: Option<u8>,
@@ -265,17 +310,27 @@ pub struct App {
     /// The dialer was opened with Alt-N: what is dialed goes in a new tab.
     new_tab_dial: bool,
     mods: ModifiersState,
+    /// A character being typed by its number (Alt and the keypad).
+    alt_code: AltCode,
+    held_before: keys::HeldBefore,
+    /// BadTerm is to close, as soon as what is going on is done.
+    quit: bool,
+    /// Why there is no window, if there could be none.
+    failed: Option<anyhow::Error>,
+    /// Whether the window takes keys through the input method, as last set.
+    ime: Option<bool>,
     tick: u64,
     next_tick: Instant,
     notice: Option<(String, Instant)>,
     startup: Option<Entry>,
     /// When the bell last rang, and until when the screen flashes for it.
     last_bell: Option<Instant>,
+    last_flash: Option<Instant>,
     flash_until: Option<Instant>,
 }
 
 impl App {
-    pub fn new(proxy: EventLoopProxy<UserEvent>, paths: Paths, startup: Option<Entry>, view: Option<PathBuf>) -> App {
+    pub fn new(proxy: Proxy, paths: Paths, startup: Option<Entry>, view: Option<PathBuf>) -> App {
         let (mut directory_file, mut directory) = DirectoryFile::open(&paths.directory);
         directory.sort();
         let mut load_error = directory_file.problem();
@@ -306,6 +361,8 @@ impl App {
         let running = updater::running(&paths.update);
         App {
             proxy,
+            clip: Clip::default(),
+            open_url: Box::new(crate::links::open),
             gfx: None,
             renderer: Renderer::new(Font::vga_8x16(), COLS, GRID_ROWS),
             paths,
@@ -341,8 +398,12 @@ impl App {
             upload_protocol: 0,
             download_protocol: 0,
             selection: None,
-            dragging: false,
+            drag: None,
+            clicks: Default::default(),
+            wheel: Default::default(),
             mouse: (0.0, 0.0),
+            spots: Vec::new(),
+            hover: None,
             mouse_held: None,
             mouse_reported: None,
             view_rect: (0, 0, 1, 1),
@@ -363,20 +424,28 @@ impl App {
             last_id: 0,
             new_tab_dial: false,
             mods: ModifiersState::empty(),
+            alt_code: AltCode::default(),
+            held_before: Default::default(),
+            quit: false,
+            failed: None,
+            ime: None,
             tick: 0,
             next_tick: Instant::now() + TICK,
             notice: settings_problem.map(|m| (m, Instant::now() + NOTICE_TIME * 3)),
             startup,
             last_bell: None,
+            last_flash: None,
             flash_until: None,
         }
     }
 
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let (nw, nh) = (self.renderer.native_width() as u32, self.renderer.native_height() as u32);
+        let monitor = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next());
+        let monitor = monitor.map(|m| ((m.size().width, m.size().height), m.scale_factor()));
         let attrs = Window::default_attributes()
             .with_title("BadTerm")
-            .with_inner_size(PhysicalSize::new(nw * 2, nh * 2))
+            .with_inner_size(first_size((nw, nh), monitor))
             .with_maximized(self.settings.window.maximized)
             .with_min_inner_size(PhysicalSize::new(nw, nh))
             .with_window_icon(window_icon());
@@ -386,7 +455,17 @@ impl App {
         let attrs = {
             use winit::platform::{wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11};
             let attrs = WindowAttributesExtWayland::with_name(attrs, "badterm", "badterm");
-            WindowAttributesExtX11::with_name(attrs, "badterm", "badterm")
+            let attrs = WindowAttributesExtX11::with_name(attrs, "badterm", "badterm");
+            // Opened from a link or a menu, the window comes to the front: the
+            // desktop said so in the environment, which is not passed on.
+            use winit::platform::startup_notify::{self, EventLoopExtStartupNotify, WindowAttributesExtStartupNotify};
+            match event_loop.read_token_from_env() {
+                Some(token) => {
+                    startup_notify::reset_activation_token_env();
+                    attrs.with_activation_token(token)
+                }
+                None => attrs,
+            }
         };
         // The size it was last left at (which it can't be smaller than
         // its minimum).
@@ -401,7 +480,7 @@ impl App {
             (Some(x), Some(y))
                 if event_loop.available_monitors().any(|m| {
                     let (p, s) = (m.position(), m.size());
-                    x >= p.x && y >= p.y && x < p.x + s.width as i32 - 40 && y < p.y + s.height as i32 - 40
+                    title_bar_on((x, y), nw, ((p.x, p.y), (s.width, s.height)))
                 }) =>
             {
                 attrs.with_position(winit::dpi::PhysicalPosition::new(x, y))
@@ -409,6 +488,10 @@ impl App {
             _ => attrs,
         };
         let window = Rc::new(event_loop.create_window(attrs)?);
+        self.clip = Clip::of_window(&window);
+        log::info!("window: {}", window_system(&window));
+        #[cfg(target_os = "macos")]
+        crate::macos_app::quit_asks_first();
         self.shape.min = (nw, nh);
         let context = softbuffer::Context::new(window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
         let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -529,6 +612,39 @@ impl App {
         }
     }
 
+    /// On a Mac, keys are typed through the system's input method, which
+    /// combines accents. Not while a BBS hears of keys going down and up:
+    /// they go to it as they are. (Elsewhere the method is off: on X11 it
+    /// takes the dead keys, which are there without it.)
+    fn keep_ime(&mut self) {
+        let raw = self.session().is_some_and(|s| s.term.keys.on() || s.term.keys.kitty() != 0);
+        let want = OS == Os::Mac && !raw;
+        if let Some(g) = self.gfx.as_ref().filter(|_| self.ime != Some(want)) {
+            g.window.set_ime_allowed(want);
+            self.ime = Some(want);
+        }
+    }
+
+    /// Why BadTerm could not open its window, if it could not.
+    pub fn failure(&mut self) -> Option<anyhow::Error> {
+        self.failed.take()
+    }
+
+    /// What to send with a bug, for the settings' "Copy a report".
+    fn report(&self) -> String {
+        let window = self.gfx.as_ref().map_or("no window", |g| window_system(&g.window));
+        crate::logfile::report(&self.paths.logs, &format!("{window}, sound: {}", self.player.status()))
+    }
+
+    /// The window's close button: in a call it asks first, as Alt-X does.
+    fn close_window(&mut self) {
+        match self.in_call() && !self.confirm_exit {
+            true => self.confirm_exit = true,
+            false => self.quit = true,
+        }
+        self.request_redraw();
+    }
+
     /// Ask for the user's attention if the window is in the background.
     fn attention(&self) {
         if let Some(g) = self.gfx.as_ref().filter(|g| !g.window.has_focus()) {
@@ -565,6 +681,9 @@ impl ApplicationHandler<UserEvent> for App {
     /// Save the window's size for next time, and start the new version if
     /// the user asked for that.
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        // While the window's connection is there to hand what was copied to
+        // a clipboard manager.
+        self.clip = Clip::default();
         self.note_window_size();
         // Only what changed here: the window, most likely.
         if let Err(e) = self.settings_file.save(&self.settings) {
@@ -581,6 +700,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if let Err(e) = self.create_window(event_loop) {
             log::error!("creating window: {e:#}");
+            self.failed = Some(e.context("the window could not be opened"));
             return event_loop.exit();
         }
         self.load_bezel();
@@ -638,15 +758,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
-            // Closing the window in a call asks first, as Alt-X does.
-            WindowEvent::CloseRequested => {
-                if self.in_call() && !self.confirm_exit {
-                    self.confirm_exit = true;
-                    self.request_redraw();
-                } else {
-                    event_loop.exit();
-                }
-            }
+            WindowEvent::CloseRequested => self.close_window(),
             WindowEvent::Moved(_) => {
                 self.note_window_size();
                 self.note_monitor();
@@ -674,10 +786,14 @@ impl ApplicationHandler<UserEvent> for App {
                 self.present_all |= !covered;
                 self.pace.covered(covered);
             }
-            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
-            WindowEvent::KeyboardInput { event, .. } => match event.state {
-                ElementState::Pressed => self.on_key(event_loop, &event),
-                ElementState::Released => self.key_up(&event),
+            WindowEvent::ModifiersChanged(m) => self.modifiers_changed(m.state()),
+            // What the input method made of several keys (on a Mac, Option-E
+            // and E is an e with an accent).
+            WindowEvent::Ime(Ime::Commit(text)) => self.type_text(&text),
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => match Press::from(&event) {
+                key if !self.held_before.is_meant(&key, is_synthetic) => {}
+                key if key.down => self.on_key(&key),
+                key => self.key_up(&key),
             },
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
@@ -687,13 +803,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => self.on_mouse_move(position.x, position.y),
             WindowEvent::MouseInput { state, button, .. } => self.on_mouse_button(button, state),
-            WindowEvent::MouseWheel { delta, .. } => {
-                let lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => (y * 3.0) as isize,
-                    MouseScrollDelta::PixelDelta(p) => (p.y / 16.0) as isize,
-                };
-                self.on_wheel(lines);
-            }
+            WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),
             // Art dropped while not in a call opens the viewer.
             WindowEvent::DroppedFile(path)
                 if self.session().is_none_or(|s| s.state != State::Connected) && !self.dialer_open && is_art(&path) =>
@@ -721,9 +831,13 @@ impl ApplicationHandler<UserEvent> for App {
             }
             _ => {}
         }
+        if self.quit {
+            event_loop.exit();
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.keep_ime();
         let now = Instant::now();
         if now >= self.next_tick {
             self.tick += 1;
@@ -873,6 +987,45 @@ fn macro_index(code: KeyCode) -> Option<usize> {
     DIGITS.iter().position(|&d| d == code)
 }
 
+/// The first window, when no size is remembered: the largest whole multiple
+/// of the picture (at least one) within 85% of the monitor, which leaves room
+/// for a title bar and a taskbar. In the monitor's points, so that a Mac's or
+/// a 4K screen's is as big to the eye as anyone else's; without a monitor to
+/// go by, twice the picture.
+fn first_size((w, h): (u32, u32), monitor: Option<((u32, u32), f64)>) -> winit::dpi::Size {
+    let Some(((mw, mh), scale)) = monitor else { return PhysicalSize::new(w * 2, h * 2).into() };
+    let times = |room: u32, n: u32| (f64::from(room) * 0.85 / f64::from(n.max(1))).floor().max(1.0);
+    let k = times(mw, w).min(times(mh, h));
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    winit::dpi::LogicalSize::new(k * f64::from(w) / scale, k * f64::from(h) / scale).into()
+}
+
+/// Whether a window whose corner is at `at` (and which is at least `width`
+/// wide) has enough of its title bar on this monitor to be taken by it: 100
+/// pixels of it. Windows counts an invisible border in the place, so a window
+/// flush with the left edge is at x = -7 or so.
+fn title_bar_on((x, y): (i32, i32), width: u32, ((mx, my), (mw, mh)): ((i32, i32), (u32, u32))) -> bool {
+    let (right, bottom) = (mx.saturating_add_unsigned(mw), my.saturating_add_unsigned(mh));
+    let across = x.saturating_add_unsigned(width).min(right) - x.max(mx);
+    across >= 100 && y >= my - 10 && y <= bottom - 30
+}
+
+/// What the window is drawn by.
+fn window_system(window: &Window) -> &'static str {
+    use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+    match window.display_handle().map(|h| h.as_raw()) {
+        Ok(RawDisplayHandle::Wayland(_)) => "Wayland",
+        Ok(RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_)) => "X11",
+        Ok(RawDisplayHandle::Windows(_)) => "Windows",
+        Ok(RawDisplayHandle::AppKit(_)) => "macOS",
+        _ => "another window system",
+    }
+}
+
+/// The keys the idle screen names without the art, and the row they are on.
+const IDLE_KEYS: [(&str, &str); 4] = [("D", "Dialing directory"), ("O", "Settings"), ("Z", "Help"), ("X", "Exit")];
+const IDLE_KEYS_ROW: usize = 5;
+
 /// The screen shown with no session and the dialer closed: the logo, and the
 /// keys to go on with. Without the art, the same in a few lines.
 pub(crate) fn idle_screen() -> Screen {
@@ -896,21 +1049,28 @@ pub(crate) fn idle_screen() -> Screen {
         ("Free software under the GNU GPL, version 3 or later; no warranty.".to_string(), t.help),
         (badterm_core::update::DOWNLOAD_PAGE.to_string(), t.help),
         (String::new(), t.help),
-        (
-            format!(
-                "{} Dialing directory   {} Settings   {} Help   {} Exit",
-                crate::hotkeys::label("D"),
-                crate::hotkeys::label("O"),
-                crate::hotkeys::label("Z"),
-                crate::hotkeys::label("X")
-            ),
-            t.help_key,
-        ),
+        (IDLE_KEYS.map(|(key, what)| format!("{} {what}", crate::hotkeys::label(key))).join("   "), t.help_key),
     ];
+    debug_assert_eq!(lines.len(), IDLE_KEYS_ROW + 1);
     for (i, (text, a)) in lines.iter().enumerate() {
         ui::label(&mut s, 0, i, text, a.fg(), a.bg());
     }
     s
+}
+
+/// The hotkey a click on the idle screen is for, by its usual letter.
+fn idle_key(x: usize, y: usize) -> Option<&'static str> {
+    if ui::metal::art() != ui::metal::Art::Plain {
+        return ui::splash::key_at(x, y);
+    }
+    // The line of keys, as `idle_screen` writes it.
+    let mut at = 0;
+    IDLE_KEYS.into_iter().find_map(|(key, what)| {
+        let end = at + crate::hotkeys::label(key).chars().count() + 1 + what.chars().count();
+        let hit = y == IDLE_KEYS_ROW && (at..end).contains(&x);
+        at = end + 3;
+        hit.then_some(key)
+    })
 }
 
 /// The command line's import: `own` is the user's word that the list is
@@ -956,8 +1116,9 @@ pub fn export_directory(paths: &Paths, file: &std::path::Path, passwords: bool) 
     Ok(entries.len())
 }
 
+/// The command line's import and export, and where things are kept.
 #[cfg(test)]
-mod tests {
+mod cli_tests {
     use super::*;
     use crate::secrets::tests::Memory;
 
@@ -976,6 +1137,7 @@ mod tests {
             scripts: dir.join("scripts"),
             update: dir.join("update"),
             fonts: dir.join("fonts"),
+            logs: dir.join("logs"),
         }
     }
 

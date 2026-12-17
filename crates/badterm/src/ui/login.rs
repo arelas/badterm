@@ -72,6 +72,10 @@ impl LoginPrompt {
         LoginAction::None
     }
 
+    pub fn takes(&self) -> Takes {
+        if self.echo { Takes::Text } else { Takes::Secret }
+    }
+
     /// Draw the dialog; returns the text cursor position.
     pub fn draw(&self, s: &mut Screen) -> (usize, usize) {
         let w = W.min(s.cols());
@@ -94,6 +98,7 @@ impl LoginPrompt {
             let kept = if self.keychain { "in the keychain" } else { "in the directory file" };
             let line = format!("[{mark}] Remember password {kept}   Tab");
             label_to(s, x + 3, row, end, &line, t.window_text.fg(), t.window_text.bg());
+            spot(x + 3, row, w - 6, Key::Tab);
             row += 1;
         }
         key_line(s, x + 3, row, w - 6, "Enter log in   Esc cancel", t.keys, t.window_text);

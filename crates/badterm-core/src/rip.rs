@@ -481,7 +481,7 @@ impl Rip {
             }
             "ETW" => {
                 let (x0, y0, x1, y1) = self.text_window;
-                s.fill_rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, Cell { ch: b' ', ..s.pen });
+                s.fill_rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, Cell { ch: b' ', link: 0, ..s.pen });
                 s.move_to(x0, y0);
             }
             "MKILL" => self.regions.clear(),
@@ -613,7 +613,7 @@ impl Rip {
             (0, b'*') => self.reset(s),
             (0, b'e') => {
                 let (x0, y0, x1, y1) = self.text_window;
-                s.fill_rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, Cell { ch: b' ', ..s.pen });
+                s.fill_rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, Cell { ch: b' ', link: 0, ..s.pen });
                 s.move_to(x0, y0);
             }
             (0, b'E') => {

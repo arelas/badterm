@@ -67,6 +67,7 @@ impl App {
                 true => format!("New tab \u{2502} {}", self.dialer.status_help()),
                 false => self.dialer.status_help().to_string(),
             });
+            ui::spots_in(1, ROWS, &help);
             return ui::text(s, 0, 0, cols, &format!(" {help}"), fg, bg);
         }
         let Some(tab) = self.tabs.get(self.active) else {
@@ -74,6 +75,7 @@ impl App {
                 notice.unwrap_or_else(|| format!("{} Dialing directory  {} Help  {} Exit", hk("D"), hk("Z"), hk("X")));
             return ui::text(s, 0, 0, cols, &format!(" Not connected \u{2502} {help}"), fg, bg);
         };
+        let notice = notice.or_else(|| self.hover.clone());
         let (line, alt) = call_status(tab, notice, self.tabs.len());
         // With more than one call, a chip for each comes first.
         let mut x = 0;
@@ -93,10 +95,16 @@ impl App {
 
     pub(super) fn redraw(&mut self) {
         ui::metal::set_time(self.started.elapsed().as_secs_f64());
+        // What can be clicked is noted as it is drawn; what is drawn behind
+        // something else is not for clicking.
+        ui::take_spots();
         self.draw_status();
         self.dialer.news = self.update.as_ref().map(|(v, at)| updater::line(v, at, self.install.is_some()));
         let dialer_cursor =
             if self.dialer_open { self.dialer.draw(&mut self.dialer_screen, &self.directory) } else { None };
+        let front = self.front();
+        let mut spots = if front == Front::Dialer { ui::take_spots() } else { Vec::new() };
+        ui::take_spots();
         let mut page_cursor = None;
         let splash = self.splash_until.is_some();
         if splash {
@@ -119,6 +127,10 @@ impl App {
                 art_ui::draw_picker(&mut self.page_screen, picker)
             };
         }
+        if matches!(front, Front::Help | Front::Settings | Front::Picker) {
+            spots = ui::take_spots();
+        }
+        ui::take_spots();
         let crt = self.crt_mode();
         let Some(gfx) = self.gfx.as_mut() else { return };
         let size = gfx.window.inner_size();
@@ -163,6 +175,11 @@ impl App {
             _ => false,
         };
 
+        if matches!(front, Front::Login | Front::Save | Front::Upload | Front::Download | Front::Transfer) {
+            spots = ui::take_spots();
+        }
+        ui::take_spots();
+
         // An entry can do without the status bar on its screen.
         let mut has_status = true;
         let frame = match self.tabs.get(self.active) {
@@ -205,7 +222,11 @@ impl App {
             Some(tab) => {
                 let session = &tab.session;
                 let sc = &session.term.screen;
-                let mut rows = terminal_rows(session, tab.scroll);
+                // While text is being selected, what is selected from.
+                let mut rows: Vec<&[Cell]> = match &self.drag {
+                    Some(d) => d.rows.iter().map(Vec::as_slice).collect(),
+                    None => terminal_rows(session, tab.scroll),
+                };
                 has_status = !session.entry.hide_status;
                 if has_status {
                     rows.push(self.status.row(0));
@@ -261,6 +282,7 @@ impl App {
                 many => format!("This hangs up all {} calls.", many.len()),
             };
             ui::confirm_box(&mut sc, "Exit BadTerm?", &msg, &[("Y", "Exit"), ("N", "Stay")]);
+            spots = ui::take_spots();
             confirm_screen = sc;
             let mut rows: Vec<&[Cell]> = (0..n).map(|y| confirm_screen.row(y)).collect();
             rows.extend(frame.rows.get(n).copied());
@@ -269,6 +291,7 @@ impl App {
             frame
         };
         // BadTerm's own screens in the theme's colors.
+        self.spots = spots;
         let ui_look = ui::theme::ui_look();
         let frame = Frame { ui_look: &ui_look, ..frame };
         // The terminal's own height (and font) unless the dialer or the idle
@@ -283,7 +306,9 @@ impl App {
             Self::font_for(text_rows)
         };
         self.renderer.set_layout(base, cell_w, cols, frame.rows.len());
-        self.renderer.draw(&frame, (self.tick / 2).is_multiple_of(2), self.tick.is_multiple_of(2));
+        // Steady: what blinks stays on.
+        let steady = !self.settings.blinking;
+        self.renderer.draw(&frame, steady || (self.tick / 2).is_multiple_of(2), steady || self.tick.is_multiple_of(2));
         if self.flash_until.is_some() {
             self.renderer.flash(text_rows);
         }

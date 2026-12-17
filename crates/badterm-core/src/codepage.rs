@@ -43,7 +43,7 @@ impl CodePage {
     }
 
     pub fn encode_str(&self, s: &str) -> Vec<u8> {
-        s.chars().map(|c| self.encode(c).unwrap_or(b'?')).collect()
+        crate::cp437::encode_with(s, |c| self.encode(c), Some(b'?'))
     }
 }
 

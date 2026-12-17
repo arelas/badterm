@@ -486,11 +486,14 @@ impl Renderer {
         }
     }
 
-    /// Invert the top `rows` text rows, for a visual bell.
+    /// A visual bell over the top `rows` text rows: each color a third of
+    /// the way to its opposite. Seen, but gentler on the eyes than the whole
+    /// screen turned over.
     pub fn flash(&mut self, rows: usize) {
         let n = (rows * self.font.height * self.native_width()).min(self.native.len());
         for p in &mut self.native[..n] {
-            *p ^= 0x00FF_FFFF;
+            let toward = |shift: u32| ((((*p >> shift) & 0xFF) + 255) / 3) << shift;
+            *p = toward(16) | toward(8) | toward(0);
         }
     }
 
@@ -883,6 +886,20 @@ mod tests {
     use badterm_core::{Directory, Entry, Terminal};
 
     use crate::ui::dialer::DialerUi;
+
+    /// A visual bell moves each color a third of the way to its opposite:
+    /// black to a dark grey, white to a light one.
+    #[test]
+    fn the_flash_is_a_soft_one() {
+        let mut r = Renderer::new(Font::vga_8x16(), 80, 26);
+        r.set_layout(Font::vga_8x16(), 8, 80, 26);
+        let w = r.native_width();
+        r.native[w * 16] = 0x00FF_FF00;
+        r.flash(25);
+        assert_eq!((r.native[0], r.native[w * 16]), (0x0055_5555, 0x00AA_AA55));
+        // Not the status bar.
+        assert_eq!(r.native[w * 16 * 25], 0);
+    }
 
     fn write_ppm(r: &mut Renderer, path: &std::path::Path) {
         let (w, h) = (r.native_width() * 2, r.native_height() * 2);
@@ -1751,7 +1768,8 @@ mod tests {
 
         // A mouse selection over the terminal, and the same screen as a PNG.
         let rows: Vec<&[Cell]> = (0..25).map(|y| t.screen.row(y)).collect();
-        let selection = Some(crate::selection::Selection { anchor: (20, 0), head: (9, 4) });
+        let selection =
+            Some(crate::selection::Selection { anchor: (20, 0), head: (9, 4), shape: crate::selection::Shape::Run });
         r.draw(&Frame { selection, ..Frame::plain(rows, None, true) }, true, true);
         write_ppm(&mut r, &dir.join("selection.ppm"));
         let png = crate::png::encode(r.pixels(), r.native_width(), r.native_height());

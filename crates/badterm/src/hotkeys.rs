@@ -1,11 +1,17 @@
 //! BadTerm's hotkeys: Alt (Cmd on macOS) with a letter, or Enter. Each
 //! action is known by the key it has out of the box; the settings can move
 //! it to another (see [`set`]), and what the screens say follows.
+//!
+//! On a Mac the keys that mean the same in every program there (Cmd-C copies,
+//! Cmd-H hides, Cmd-M minimizes, Cmd-Q quits, Cmd-W closes) mean that here,
+//! and the actions that have those letters elsewhere take Shift with them.
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 
-use winit::keyboard::KeyCode;
+use winit::keyboard::{Key as WKey, KeyCode};
+
+use crate::input::{OS, Os, Press};
 
 /// The actions, by their usual key, and what they do.
 pub const ALL: [(&str, &str); 25] = [
@@ -36,21 +42,33 @@ pub const ALL: [(&str, &str); 25] = [
     ("Z", "Help"),
 ];
 
-/// The keys an action can be given.
-pub const KEYS: [&str; 27] = [
-    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W",
-    "X", "Y", "Z", "Enter",
-];
+/// A Mac's own keys: the letters, and what they do there. (H and Q are the
+/// menu's, and never get here.)
+const OF_A_MAC: [&str; 5] = ["C", "H", "M", "Q", "W"];
+
+/// Whether an action can be given this key: a letter or Enter; on a Mac with
+/// Shift too, and not one of its own.
+fn can_have(key: &str, os: Os) -> bool {
+    let (shift, letter) = key.strip_prefix("Shift-").map_or((false, key), |k| (true, k));
+    let known = letter == "Enter" || code(letter).is_some();
+    known && if os == Os::Mac { shift || !OF_A_MAC.contains(&letter) } else { !shift }
+}
+
+/// The key an action has if nobody moved it.
+fn at_first(usual: &str, os: Os) -> String {
+    let shift = os == Os::Mac && OF_A_MAC.contains(&usual);
+    if shift { format!("Shift-{usual}") } else { usual.to_string() }
+}
 
 /// The moved ones: usual key -> key now.
 static MOVED: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new());
 
 /// Take the settings' changes (usual key -> key), ignoring any that name
-/// no action or no key.
+/// no action or no key it can have.
 pub fn set(moved: &BTreeMap<String, String>) {
     let valid = moved
         .iter()
-        .filter(|(from, to)| ALL.iter().any(|(k, _)| k == from) && KEYS.contains(&to.as_str()))
+        .filter(|(from, to)| ALL.iter().any(|(k, _)| k == from) && can_have(to, OS))
         .map(|(a, b)| (a.clone(), b.clone()))
         .collect();
     if let Ok(mut m) = MOVED.write() {
@@ -60,17 +78,35 @@ pub fn set(moved: &BTreeMap<String, String>) {
 
 /// The key the action usually on `usual` is on now.
 pub fn key(usual: &str) -> String {
-    MOVED.read().ok().and_then(|m| m.get(usual).cloned()).unwrap_or_else(|| usual.to_string())
+    MOVED.read().ok().and_then(|m| m.get(usual).cloned()).unwrap_or_else(|| at_first(usual, OS))
 }
 
-/// How to press it: "Alt-D", or "Cmd-D" on macOS.
+/// How to press it: "Alt-D", or on macOS "Cmd-D" and "Shift-Cmd-C".
 pub fn label(usual: &str) -> String {
-    format!("{}-{}", crate::ui::HOTKEY, key(usual))
+    label_of(&key(usual))
+}
+
+fn label_of(key: &str) -> String {
+    match key.strip_prefix("Shift-") {
+        Some(k) => format!("Shift-{}-{k}", crate::ui::HOTKEY),
+        None => format!("{}-{key}", crate::ui::HOTKEY),
+    }
 }
 
 /// The action a pressed key is for, by its usual key.
 pub fn action(pressed: &str) -> Option<&'static str> {
     ALL.iter().map(|(k, _)| *k).find(|k| key(k) == pressed)
+}
+
+/// The key pressed for an action in the settings: a letter, or Enter; on a
+/// Mac with Shift, if that was held, or if it has to be.
+pub fn chosen(c: char, shift: bool) -> Option<String> {
+    let letter = c.to_ascii_uppercase().to_string();
+    code(&letter)?;
+    [(shift && OS == Os::Mac).then(|| format!("Shift-{letter}")), Some(letter.clone()), Some(format!("Shift-{letter}"))]
+        .into_iter()
+        .flatten()
+        .find(|k| can_have(k, OS))
 }
 
 /// Give `usual`'s action the key `to`, in `moved` (the settings); an
@@ -85,11 +121,36 @@ pub fn assign(moved: &mut BTreeMap<String, String>, usual: &str, to: &str) {
     set(moved);
 }
 
+/// Give `usual`'s action back the key it had at first.
+pub fn put_back(moved: &mut BTreeMap<String, String>, usual: &str) {
+    assign(moved, usual, &at_first(usual, OS));
+}
+
+/// Whether an action is where it was at first.
+pub fn is_moved(usual: &str) -> bool {
+    key(usual) != at_first(usual, OS)
+}
+
 fn put(moved: &mut BTreeMap<String, String>, usual: &str, to: &str) {
-    if usual == to {
+    if at_first(usual, OS) == to {
         moved.remove(usual);
     } else {
         moved.insert(usual.to_string(), to.to_string());
+    }
+}
+
+/// The key pressed, for a hotkey: the letter it has on the user's own
+/// keyboard, as the screens name it (a German Z, a French A); where the
+/// letters are not Latin ones, the one in its place on a US keyboard.
+pub fn pressed(press: &Press) -> Option<KeyCode> {
+    let WKey::Character(s) = &press.plain else { return press.code() };
+    let letter = code(&s.to_uppercase());
+    match press.code() {
+        // A keypad or a digit row is where it is; so is a letter's key that
+        // types none of ours.
+        Some(at) if letter.is_none() && (name(at).is_none() || !s.is_ascii()) => Some(at),
+        // (A sign where a US keyboard has a letter is no letter.)
+        _ => letter,
     }
 }
 
@@ -159,19 +220,48 @@ pub fn code(name: &str) -> Option<KeyCode> {
     })
 }
 
-/// A pressed key as the action's usual one, for the code that handles
-/// them: unchanged if it is not a letter or Enter (the macros' digits), and
-/// None for a letter no action has now.
-pub fn translate(pressed: KeyCode) -> Option<KeyCode> {
-    match name(pressed) {
-        Some(n) => action(n).and_then(code),
-        None => Some(pressed),
+/// What a pressed hotkey does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hotkey {
+    /// An action, as the key it usually has; or a key that is no letter (the
+    /// macros' digits).
+    Key(KeyCode),
+    /// A Mac's own: copy, minimize, close the window.
+    Copy,
+    Minimize,
+    Close,
+}
+
+/// A pressed key as a hotkey; None for a letter no action has now.
+pub fn translate(pressed: KeyCode, shift: bool) -> Option<Hotkey> {
+    translate_on(pressed, shift, OS)
+}
+
+fn translate_on(pressed: KeyCode, shift: bool, os: Os) -> Option<Hotkey> {
+    let Some(letter) = name(pressed) else {
+        // Cmd-, is every Mac program's settings.
+        let settings = os == Os::Mac && pressed == KeyCode::Comma;
+        return Some(Hotkey::Key(if settings { KeyCode::KeyO } else { pressed }));
+    };
+    let of = |k: &str| action(k).and_then(code).map(Hotkey::Key);
+    if os != Os::Mac {
+        return of(letter);
+    }
+    match (shift, letter) {
+        (false, "C") => Some(Hotkey::Copy),
+        (false, "M") => Some(Hotkey::Minimize),
+        (false, "W") => Some(Hotkey::Close),
+        (false, "H" | "Q") => None,
+        // Shift by itself changes nothing (it turns the next tab round).
+        (true, _) => of(&format!("Shift-{letter}")).or_else(|| of(letter)),
+        (false, _) => of(letter),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::tests::{letter, press};
 
     #[test]
     fn descriptions_fit_the_editor() {
@@ -185,20 +275,64 @@ mod tests {
     #[test]
     fn moving_keys_swaps_and_translates() {
         let mut moved = BTreeMap::new();
+        let does = |code| translate(code, false);
         // Directory to Y: a free key.
         assign(&mut moved, "D", "Y");
         assert_eq!(key("D"), "Y");
-        assert_eq!(translate(KeyCode::KeyY), Some(KeyCode::KeyD));
-        assert_eq!(translate(KeyCode::KeyD), None);
-        assert_eq!(translate(KeyCode::Digit1), Some(KeyCode::Digit1));
+        assert_eq!(does(KeyCode::KeyY), Some(Hotkey::Key(KeyCode::KeyD)));
+        assert_eq!(does(KeyCode::KeyD), None);
+        assert_eq!(does(KeyCode::Digit1), Some(Hotkey::Key(KeyCode::Digit1)));
         // Help to Y: the directory takes Help's Z.
         assign(&mut moved, "Z", "Y");
         assert_eq!((key("Z"), key("D")), ("Y".to_string(), "Z".to_string()));
+        assert!(is_moved("Z") && !is_moved("O"));
         // Back where they were: nothing is stored.
-        assign(&mut moved, "Z", "Z");
-        assign(&mut moved, "D", "D");
+        put_back(&mut moved, "Z");
+        put_back(&mut moved, "D");
         assert!(moved.is_empty(), "{moved:?}");
-        assert_eq!(translate(KeyCode::KeyD), Some(KeyCode::KeyD));
+        assert_eq!(does(KeyCode::KeyD), Some(Hotkey::Key(KeyCode::KeyD)));
         set(&BTreeMap::new());
+    }
+
+    /// The letter on the user's own keyboard, not the place it has on a US one.
+    #[test]
+    fn a_hotkey_is_its_letter() {
+        let plain = |s: &str, code| press(WKey::Character(s.into()), s, code, None);
+        // German: Z and Y change places. French: A is where Q is.
+        assert_eq!(pressed(&plain("y", KeyCode::KeyZ)), Some(KeyCode::KeyY));
+        assert_eq!(pressed(&plain("z", KeyCode::KeyY)), Some(KeyCode::KeyZ));
+        assert_eq!(pressed(&plain("a", KeyCode::KeyQ)), Some(KeyCode::KeyA));
+        // French: M is where the semicolon is; what is on US M types a comma.
+        assert_eq!(pressed(&plain("m", KeyCode::Semicolon)), Some(KeyCode::KeyM));
+        assert_eq!(pressed(&plain(",", KeyCode::KeyM)), None);
+        // Russian: the place is all there is to go by.
+        assert_eq!(pressed(&letter('\u{44f}', KeyCode::KeyZ)), Some(KeyCode::KeyZ));
+        // The digits type other signs on a French keyboard; macros stay put.
+        assert_eq!(pressed(&plain("&", KeyCode::Digit1)), Some(KeyCode::Digit1));
+        let enter = crate::input::tests::named(winit::keyboard::NamedKey::Enter, KeyCode::Enter);
+        assert_eq!(pressed(&enter), Some(KeyCode::Enter));
+    }
+
+    /// What a Mac's own letters mean there is what they mean here; nothing
+    /// of BadTerm's is on them, and everything still has a key.
+    #[test]
+    fn a_macs_keys_are_its_own() {
+        for (usual, what) in ALL {
+            let key = at_first(usual, Os::Mac);
+            assert!(!OF_A_MAC.contains(&key.as_str()), "{what} is on Cmd-{key}");
+            assert!(can_have(&key, Os::Mac) && can_have(usual, Os::Unix), "{key}");
+            assert_eq!(at_first(usual, Os::Windows), usual);
+        }
+        let on = |code, shift| translate_on(code, shift, Os::Mac);
+        assert_eq!(on(KeyCode::KeyC, false), Some(Hotkey::Copy));
+        assert_eq!(on(KeyCode::KeyM, false), Some(Hotkey::Minimize));
+        assert_eq!(on(KeyCode::KeyW, false), Some(Hotkey::Close));
+        assert_eq!((on(KeyCode::KeyH, false), on(KeyCode::KeyQ, false)), (None, None));
+        assert_eq!(on(KeyCode::Comma, false), Some(Hotkey::Key(KeyCode::KeyO)));
+        assert_eq!(on(KeyCode::KeyV, false), Some(Hotkey::Key(KeyCode::KeyV)));
+        assert_eq!(translate_on(KeyCode::KeyC, false, Os::Unix), Some(Hotkey::Key(KeyCode::KeyC)));
+        assert_eq!(translate_on(KeyCode::Comma, false, Os::Unix), Some(Hotkey::Key(KeyCode::Comma)));
+        assert!(!can_have("H", Os::Mac) && can_have("Shift-H", Os::Mac) && !can_have("Shift-H", Os::Unix));
+        assert!(label_of("Shift-C").starts_with("Shift-") && label_of("Shift-C").ends_with("-C"));
     }
 }

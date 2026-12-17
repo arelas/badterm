@@ -319,6 +319,7 @@ badterm bbs.example.org         connect directly (also host:port,
                                  telnet://host:port, telnets://host:port,
                                  rlogin://user@host, raw://host:port,
                                  ssh://user@host:port)
+badterm bbs.example.org 2323    the same, the port as a second word
 badterm --import syncterm.lst   add entries from a SyncTERM, NetRunner (.phn),
                                  icy_term (phonebook.toml), Qodem (fonebook.txt),
                                  MagiTerm or EtherTerm directory, a CSV list
@@ -329,7 +330,10 @@ badterm --export bbses.toml     write the directory (format from extension;
                                  for a copy of your own
 badterm --paths                 show where data is stored (settings,
                                  directory, captures, downloads, themes,
-                                 bezels, known hosts, the BBS file cache)
+                                 bezels, known hosts, the BBS file cache,
+                                 the log)
+badterm --x11                   on Linux, an X11 window even on a Wayland
+                                 desktop (files can then be dropped on it)
 badterm --render art.ans out.png
                                  draw an ANSI file to a PNG (add --screen for
                                  just the last 80x25 screen, --crt color|green|
@@ -340,6 +344,12 @@ badterm --render art.ans out.png
 On Windows, BadTerm is a GUI program, so `cmd` doesn't wait for it and its
 command-line output can appear after the next prompt. Use
 `start /wait badterm --help` in `cmd`, or run it from PowerShell.
+
+BadTerm keeps a log, `badterm.log` (`badterm --paths` shows where), of what
+went wrong: never what you typed, nor a password. If it ever stops, it says
+so and where the log is. Settings, General, "Copy a report" puts the version,
+the system and the log's last lines on the clipboard, to paste into a report
+at <https://git.badcluster.dev/arelas/badterm/issues>.
 
 ### Dialing directory keys
 
@@ -387,6 +397,28 @@ hanging them all up.
 
 Every client command is on `Alt` (on macOS, `Cmd`, since Option types
 characters there). Every `Ctrl` key, `Ctrl-D` included, always goes to the BBS.
+A hotkey is the letter on your own keyboard: `Alt-Z` is the key marked Z on a
+German one too. `Ctrl-Alt` is no hotkey, as on Windows it is `AltGr`, which
+types characters. Hold `Alt` and type a number on the keypad for a character
+by its number, as on a PC: `Alt-176` is the light shade (with a `0` first, a
+Unicode number).
+
+**On a Mac** the keys every Mac program has mean what they mean there, and
+BadTerm's commands on those letters take `Shift`:
+
+| Key | On a Mac |
+| --- | --- |
+| `Cmd-C` | Copy the selected text (capture to a file is `Shift-Cmd-C`) |
+| `Cmd-H` | Hide BadTerm (hang up is `Shift-Cmd-H`) |
+| `Cmd-M` | Minimize the window (sound and music is `Shift-Cmd-M`) |
+| `Cmd-W` | Close the window, which asks first in a call (8- or 9-dot characters is `Shift-Cmd-W`) |
+| `Cmd-Q` | Quit; in a call it asks first, as closing the window does |
+| `Cmd-,` | Settings, as `Cmd-O` |
+| `Ctrl-Cmd-F` | Full screen, as `Cmd-Enter` |
+
+`Option` types what it types in every other program: `@`, `[`, `]`, `{`,
+`}`, `|` and `~` on most keyboards that are not American, and accents, such
+as `Option-E` then `E` for `é`. A held key repeats.
 
 | Key | Action |
 | --- | --- |
@@ -407,7 +439,7 @@ characters there). Every `Ctrl` key, `Ctrl-D` included, always goes to the BBS.
 | drag with the mouse | Copy the selected text (`Shift` on release: as ANSI) |
 | `Alt-U` | Upload files: ZMODEM, YMODEM, XMODEM or Kermit (or drop files on the window) |
 | `Alt-G` | Download with YMODEM, XMODEM or Kermit (ZMODEM and Kermit downloads start by themselves) |
-| `Alt-V`, `Shift-Ins` | Paste from the clipboard |
+| `Alt-V`, `Shift-Ins`, `Ctrl-Shift-V` | Paste from the clipboard (on a Mac, `Cmd-V`) |
 | `Alt-Enter` | Toggle fullscreen (fills the screen, keeping the shape) |
 | `Alt-P` | Phosphor mode: off, color CRT, green screen, amber screen |
 | `Alt-A` | Aspect ratio: square pixels, 4:3 as on a CRT, 16:10, 16:9 |
@@ -417,6 +449,21 @@ characters there). Every `Ctrl` key, `Ctrl-D` included, always goes to the BBS.
 | `Alt-F` | View ANSI art: a file picker, then the art with its SAUCE details |
 | `Alt-Z` | Help: every key on one page |
 | `Alt-X` | Exit (asks first; `Y` or `Alt-X` again to confirm) |
+
+The mouse selects as in other terminals: a drag copies what it went over, a
+double click a word (a web address whole), a third the line, and with `Alt`
+or `Ctrl` held as it goes down, a rectangle. What is on the screen stays still
+until the button is up. Where the BBS has asked for the mouse, hold `Shift` to
+select (and `Shift-Ctrl` on release for ANSI). The right button pastes (Settings,
+Keys, can make it do nothing), the middle one pastes the selection on Linux and
+the clipboard elsewhere, and `Ctrl-Shift-C` copies again on Windows and Linux.
+A paste goes into the text field that has the cursor, and never into a file on
+its way. A link the BBS made (OSC 8) shows where it goes in the status bar and
+opens with a click; `Ctrl`-click (`Cmd`-click) opens an address written on the
+screen, only the web's (`http`, `https`, `ftp`, `ftps`).
+
+On a Wayland desktop (GNOME's and KDE's usual) files cannot be dropped on the
+window: use `Alt-U`, or start BadTerm with `--x11`.
 
 `Alt-P`, `Alt-A`, `Alt-W` and `Alt-M` work anywhere, including in the dialing
 directory, and are remembered in `settings.toml`, as are the window's size,
@@ -429,7 +476,7 @@ that BBS's mode rather than the global one. Its "iCE colors" setting is Auto (th
 turns them on with `CSI ?33h`, as before), On or Off; with On or Off, `Alt-I`
 changes that BBS's setting too.
 
-`Alt-O` (or `O` in the dialing directory) opens the settings, on five
+`Alt-O` (or `O` in the dialing directory) opens the settings, on six
 tabs (`Tab` and `Shift-Tab`, or `PgUp`/`PgDn`, move between them).
 **Folders** sets where downloads, captures and saved screens go and where
 the upload and ANSI-art pickers start (`Enter` to choose a folder, `Del` for
@@ -442,7 +489,8 @@ and fit in full screen; always whole numbers; or stretch to fill),
 character cells, sound and music, the volume (and where the sound goes,
 or why it goes nowhere), the bell (on Windows and macOS the system's own
 alert by default; a beep, a flash of the screen, both or neither; an entry
-can have its own), redialing, the modem (see "Dialing
+can have its own; the flash is a soft one, at most twice a second), blinking
+(on, or steady: no blinking text, and a cursor that stays), redialing, the modem (see "Dialing
 with a modem" below), and the colors of BadTerm's own screens. Pick one of the color schemes (BadTerm, the
 default, in the colors of its logo: cyan, light blue and gold on black;
 Midnight, Classic blue, Gray windows, Green phosphor, Amber, Monochrome,
@@ -455,7 +503,8 @@ windows, input fields, key hints, ...) its own foreground and background
 from a grid of the 16 x 8 combinations, as in QModem and Telix. Changes
 show and are saved straight away; in the grid, `Esc` undoes the last part.
 
-"Keyboard macros" sets what `Alt-1` to `Alt-0` send, written as in Telix
+**Keys** has the keyboard macros, the hotkeys and what the right mouse
+button does. "Keyboard macros" sets what `Alt-1` to `Alt-0` send, written as in Telix
 and QModem: `^M` is Enter, `^[` Esc and `^A` to `^Z` the other control
 keys, `~` waits half a second, and `{user}` and `{password}` are the
 directory entry's. `{user}^M~{password}^M`, for example, logs in. A

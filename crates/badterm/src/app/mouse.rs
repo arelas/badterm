@@ -1,35 +1,108 @@
-//! The mouse: selecting and copying text, and the wheel.
+//! The mouse: the BBS's, when it asked for it; BadTerm's own screens; and
+//! otherwise selecting and copying text, pasting, links and the wheel.
 
 use super::*;
+use crate::selection::{At, Grain, Shape, stretch, url_at};
 
-impl App {
-    /// The terminal cell under the mouse, if the terminal is what is shown.
-    pub(super) fn mouse_cell(&self) -> Option<(usize, usize)> {
-        let tab = self.tab()?;
-        let s = &tab.session;
-        let overlay =
-            tab.login.is_some() || tab.save_prompt.is_some() || tab.upload_prompt.is_some() || s.transfer().is_some();
-        if self.dialer_open || overlay {
-            return None;
+/// Two clicks this close together, on one cell, are a double click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// What one notch of a wheel scrolls.
+const NOTCH: f64 = 3.0;
+
+/// Counts clicks on one place: 1, 2, 3 and round again.
+#[derive(Default)]
+pub(super) struct Clicks {
+    last: Option<(Instant, MouseButton, At, u8)>,
+}
+
+impl Clicks {
+    fn count(&mut self, now: Instant, button: MouseButton, at: At) -> u8 {
+        let n = match self.last {
+            Some((then, b, place, n)) if b == button && place == at && now - then < DOUBLE_CLICK => n % 3 + 1,
+            _ => 1,
+        };
+        self.last = Some((now, button, at, n));
+        n
+    }
+}
+
+/// How far the wheel turned, in lines: a touchpad, or a wheel without
+/// notches, turns by less than one at a time, and those add up.
+#[derive(Default)]
+pub(super) struct Wheel(f64);
+
+impl Wheel {
+    pub(super) fn turn(&mut self, lines: f64) {
+        // What was left over was of the other direction.
+        if self.0 * lines < 0.0 {
+            self.0 = 0.0;
         }
-        let (ox, oy, w, h) = self.view_rect;
-        let (mx, my) = (self.mouse.0.max(0.0) as usize, self.mouse.1.max(0.0) as usize);
-        let (cols, rows) = (self.renderer.cols(), self.renderer.rows());
-        let x = (mx.saturating_sub(ox) * cols / w.max(1)).min(cols - 1);
-        let y = (my.saturating_sub(oy) * rows / h.max(1)).min(s.term.screen.rows() - 1);
-        Some((x, y))
+        self.0 += lines;
     }
 
-    /// Where the mouse is, for a mouse report, if the BBS wants them and
-    /// may have them now (its screen showing live, Shift not held, which
-    /// keeps the mouse for selecting): the cell, and the pixel on the
-    /// terminal's own pixel grid.
-    fn mouse_report_at(&self) -> Option<((usize, usize), (usize, usize))> {
-        if self.scroll() != 0 || self.mods.shift_key() {
+    /// The whole steps of `size` lines there are now.
+    fn take(&mut self, size: f64) -> isize {
+        let n = (self.0 / size).trunc();
+        self.0 -= n * size;
+        n as isize
+    }
+}
+
+/// Text being selected. What was on screen as it began stays on screen until
+/// the button is up, whatever the BBS draws meanwhile: what is copied is what
+/// was marked. (Only the picture waits. The call goes on underneath.)
+pub(super) struct Drag {
+    pub(super) rows: Vec<Vec<Cell>>,
+    /// What it began on: the first and last cells.
+    start: (At, At),
+    grain: Grain,
+    shape: Shape,
+    /// The BBS has the mouse, and Shift was held to keep it from it.
+    kept: bool,
+    moved: bool,
+    /// A web address to open, if the button comes up where it went down.
+    link: Option<String>,
+    /// The BBS drew meanwhile.
+    pub(super) stale: bool,
+}
+
+impl App {
+    /// The cell of the window under the mouse, the status bar's row among
+    /// them: none on a border or the bezel, or with `clamp` the nearest.
+    fn grid_cell(&self, clamp: bool) -> Option<At> {
+        let (ox, oy, w, h) = self.view_rect;
+        let (mx, my) = self.mouse;
+        let (x, y) = (mx - ox as f64, my - oy as f64);
+        if !clamp && (x < 0.0 || y < 0.0 || x >= w as f64 || y >= h as f64) {
             return None;
         }
-        let cell = self.mouse_cell()?;
-        let s = self.session().filter(|s| s.state == State::Connected && s.term.mouse.tracking())?;
+        let place = |v: f64, size: usize, n: usize| (v.max(0.0) as usize * n / size.max(1)).min(n.saturating_sub(1));
+        Some((place(x, w, self.renderer.cols()), place(y, h, self.renderer.rows())))
+    }
+
+    /// The cell of the BBS's screen under the mouse, if that is what is in
+    /// front (with `clamp`, the nearest one).
+    fn mouse_cell(&self, clamp: bool) -> Option<At> {
+        if self.front() != Front::Terminal {
+            return None;
+        }
+        let rows = self.session()?.term.screen.rows();
+        let (x, y) = self.grid_cell(clamp)?;
+        (clamp || y < rows).then(|| (x, y.min(rows - 1)))
+    }
+
+    /// Whether the BBS wants the mouse, and may have it now: its screen is in
+    /// front and live, and Shift is not held, which keeps the mouse for
+    /// selecting.
+    fn bbs_has_mouse(&self) -> bool {
+        self.typing() && !self.mods.shift_key() && self.session().is_some_and(|s| s.term.mouse.tracking())
+    }
+
+    /// Where the mouse is, for a report to the BBS: the cell, and the pixel on
+    /// the terminal's own pixel grid.
+    fn mouse_place(&self, clamp: bool) -> Option<(At, At)> {
+        let cell = self.mouse_cell(clamp)?;
+        let s = self.session()?;
         let (ox, oy, w, h) = self.view_rect;
         let (mx, my) = (self.mouse.0.max(0.0) as usize, self.mouse.1.max(0.0) as usize);
         let nx = mx.saturating_sub(ox) * self.renderer.native_width() / w.max(1);
@@ -42,96 +115,220 @@ impl App {
         Some((cell, (px, py)))
     }
 
-    /// Send the BBS a mouse report, if it wants this one.
-    fn mouse_report(&mut self, event: badterm_core::mouse::MouseEvent) -> bool {
-        let Some((cell, pixel)) = self.mouse_report_at() else { return false };
+    /// Tell the BBS what the mouse did, if it wants to hear of this.
+    fn mouse_report(&mut self, event: badterm_core::mouse::MouseEvent, (cell, pixel): (At, At)) {
         let mods =
             badterm_core::mouse::MouseMods { shift: false, alt: self.mods.alt_key(), ctrl: self.mods.control_key() };
-        let Some(session) = self.tab_mut().map(|t| &mut t.session) else { return false };
+        let Some(session) = self.tab_mut().map(|t| &mut t.session) else { return };
         if let Some(bytes) = session.term.mouse.report(event, cell, pixel, mods) {
             session.send(&bytes);
             self.mouse_reported = Some((cell, pixel));
         }
-        true
     }
 
     pub(super) fn on_mouse_button(&mut self, button: MouseButton, state: ElementState) {
         use badterm_core::mouse::MouseEvent;
         let code = match button {
-            MouseButton::Left => Some(0),
-            MouseButton::Middle => Some(1),
-            MouseButton::Right => Some(2),
-            _ => None,
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+            _ => return,
         };
-        // A BBS that asked for the mouse gets it (the emulations with
-        // mouse menus of their own, RIP, IGS and SkyPix, aside).
-        if let Some(b) = code
-            && !self.dragging
-        {
-            let event = match state {
-                ElementState::Pressed => MouseEvent::Press(b),
-                ElementState::Released => MouseEvent::Release(b),
-            };
-            if self.mouse_report(event) {
-                self.mouse_held = (state == ElementState::Pressed).then_some(b);
-                return;
+        if state == ElementState::Released {
+            // A button the BBS saw go down comes up for it too, wherever the
+            // mouse is by now.
+            if self.mouse_held == Some(code) {
+                self.mouse_held = None;
+                if let Some(at) = self.mouse_place(true) {
+                    self.mouse_report(MouseEvent::Release(code), at);
+                }
+            } else if button == MouseButton::Left {
+                self.end_drag();
             }
-        }
-        if button != MouseButton::Left {
             return;
         }
+        // Any click closes the splash screen, as any key does.
+        if self.splash_until.take().is_some() || self.drag.is_some() {
+            return self.request_redraw();
+        }
         // A tab's chip in the status bar shows its call.
-        if state == ElementState::Pressed
+        if button == MouseButton::Left
             && let Some(t) = self.chip_under_mouse()
         {
             self.show_tab(t);
             return self.request_redraw();
         }
-        match state {
-            // A RIPscrip button or mouse region sends its command.
-            ElementState::Pressed if self.scroll() == 0 && (self.rip_click() || self.igs_click()) => {}
-            ElementState::Pressed => {
-                self.selection = self.mouse_cell().map(Selection::at);
-                self.dragging = self.selection.is_some();
-            }
-            ElementState::Released if self.dragging => {
-                self.dragging = false;
-                if let Some(sel) = self.selection.filter(|s| !s.is_empty()) {
-                    // Shift copies with colors, as ANSI.
-                    self.copy_selection(sel, self.mods.shift_key());
+        if self.front() != Front::Terminal {
+            return self.click_screen(button);
+        }
+        let Some(cell) = self.mouse_cell(false) else { return };
+        // Ctrl (Cmd on a Mac) and a click open a web address, also where the
+        // BBS has the mouse; a click alone a link the BBS made, as in CTerm.
+        let ctrl = if OS == Os::Mac { self.mods.super_key() } else { self.mods.control_key() };
+        let link = match (button, ctrl) {
+            (MouseButton::Left, true) => self.url_under(cell),
+            (MouseButton::Left, false) if !self.bbs_has_mouse() => self.made_link_under(cell),
+            _ => None,
+        };
+        if self.bbs_has_mouse() {
+            match link {
+                Some(url) => self.open_link(&url),
+                None => {
+                    if let Some(at) = self.mouse_place(false) {
+                        self.mouse_report(MouseEvent::Press(code), at);
+                        self.mouse_held = Some(code);
+                    }
                 }
             }
-            ElementState::Released => {}
+            return;
+        }
+        match button {
+            MouseButton::Middle => self.paste(Which::Selected),
+            MouseButton::Right if self.settings.right_click == RightClick::Paste => self.paste(Which::Clipboard),
+            MouseButton::Right => {}
+            // A RIPscrip button or mouse region sends its command.
+            _ if self.scroll() == 0 && link.is_none() && (self.rip_click() || self.igs_click()) => {}
+            _ => self.begin_drag(cell, link),
         }
         self.request_redraw();
+    }
+
+    /// The mouse went down on the text, to select some.
+    fn begin_drag(&mut self, cell: At, link: Option<String>) {
+        let Some(tab) = self.tab() else { return };
+        let kept = tab.scroll == 0 && tab.session.state == State::Connected && tab.session.term.mouse.tracking();
+        let rows: Vec<Vec<Cell>> = terminal_rows(&tab.session, tab.scroll).into_iter().map(<[Cell]>::to_vec).collect();
+        let grain = Grain::of_clicks(self.clicks.count(Instant::now(), MouseButton::Left, cell));
+        // Alt takes a rectangle, as in SyncTERM; so does Ctrl, as many
+        // desktops move a window by Alt and the mouse.
+        let shape = match self.mods.alt_key() || self.mods.control_key() {
+            true => Shape::Rect,
+            false => Shape::Run,
+        };
+        let start = grain.around(&rows.iter().map(Vec::as_slice).collect::<Vec<_>>(), cell);
+        self.selection = (grain != Grain::Character).then(|| stretch(start, start, Shape::Run));
+        self.drag = Some(Drag { rows, start, grain, shape, kept, moved: false, link, stale: false });
+    }
+
+    /// The button came up: copy what is selected, or open the address it went
+    /// down on.
+    fn end_drag(&mut self) {
+        let Some(d) = self.drag.take() else { return };
+        self.request_redraw();
+        if let Some(url) = d.link.filter(|_| !d.moved) {
+            return self.open_link(&url);
+        }
+        if let Some(sel) = self.selection {
+            let (shift, ctrl) = (self.mods.shift_key(), self.mods.control_key());
+            // Shift copies with colors, as ANSI; where it is what keeps the
+            // mouse from the BBS, with Ctrl.
+            self.copy(sel, &d.rows, if d.kept { shift && ctrl } else { shift });
+        }
+        // It was over what is gone now.
+        if d.stale {
+            self.selection = None;
+        }
+    }
+
+    /// The web address under the mouse, if there is one: a link the BBS
+    /// made, or an address in the text.
+    fn url_under(&self, cell: At) -> Option<String> {
+        if let Some(url) = self.made_link_under(cell) {
+            return Some(url);
+        }
+        let tab = self.tab()?;
+        url_at(&terminal_rows(&tab.session, tab.scroll), cell).map(|(url, ..)| url)
+    }
+
+    /// The address of a link the BBS made (OSC 8) at a cell, if it is one.
+    fn made_link_under(&self, (x, y): At) -> Option<String> {
+        let tab = self.tab()?;
+        let id = terminal_rows(&tab.session, tab.scroll).get(y)?.get(x)?.link;
+        tab.session.term.screen.link(id).filter(|u| crate::selection::can_open(u)).map(str::to_string)
+    }
+
+    fn open_link(&mut self, url: &str) {
+        let msg = match (self.open_url)(url) {
+            Ok(()) => format!("Opening {url}"),
+            // It can be pasted somewhere, at least.
+            Err(e) => match self.clip.set(url, true) {
+                Ok(()) => format!("Copied the address ({e})"),
+                Err(_) => format!("Could not open {url}: {e}"),
+            },
+        };
+        self.notify(msg);
+        self.request_redraw();
+    }
+
+    /// A click on one of BadTerm's own screens.
+    fn click_screen(&mut self, button: MouseButton) {
+        let front = self.front();
+        if button == MouseButton::Middle {
+            return self.paste(Which::Selected);
+        }
+        // The right button goes back, as in SyncTERM; but it never stops a
+        // file on its way, as Esc there does.
+        if button == MouseButton::Right {
+            if front != Front::Transfer {
+                self.front_key(Key::Escape, Mods::default());
+            }
+            return;
+        }
+        let Some((x, y)) = self.grid_cell(false) else { return };
+        let twice = self.clicks.count(Instant::now(), button, (x, y)) == 2;
+        if let Some(spot) = self.spots.iter().find(|s| s.has((x, y))) {
+            return self.front_key(spot.key, Mods::default());
+        }
+        let (cols, rows) = self.session().map_or((COLS, ROWS), |s| (s.term.screen.cols(), s.term.screen.rows()));
+        let hit = match front {
+            Front::Help => Hit::Key(Key::Escape),
+            Front::Settings => {
+                let colors = self.settings.colors;
+                let hit = self.settings_ui.click(x, y, &mut self.settings);
+                if self.settings.colors != colors {
+                    self.apply_settings();
+                }
+                hit
+            }
+            Front::Dialer => self.dialer.click(x, y, &self.directory),
+            Front::Picker => self.art_picker.as_mut().map_or(Hit::Nothing, |p| p.click(y)),
+            Front::Idle => {
+                if let Some(key) = idle_key(x, y) {
+                    self.hotkey_usually(key);
+                }
+                Hit::Nothing
+            }
+            _ => match self.tab_mut() {
+                Some(Tab { save_prompt: Some(p), .. }) if front == Front::Save => p.picker.click(y),
+                Some(Tab { upload_prompt: Some(p), .. }) if front == Front::Upload => p.picker.click(y),
+                Some(Tab { download_prompt: Some(p), .. }) if front == Front::Download => p.click(y, cols, rows),
+                _ => Hit::Nothing,
+            },
+        };
+        match hit {
+            Hit::Key(key) => self.front_key(key, Mods::default()),
+            Hit::Row if twice => self.front_key(Key::Enter, Mods::default()),
+            Hit::Row | Hit::Focus | Hit::Nothing => self.request_redraw(),
+        }
     }
 
     /// The tab whose chip in the status bar is under the mouse, if the
     /// chips are showing (more than one call, the terminal on screen).
     fn chip_under_mouse(&self) -> Option<usize> {
-        let covered = self.dialer_open
-            || self.settings_open
-            || self.help_open
-            || self.confirm_exit
-            || self.art.is_some()
-            || self.art_picker.is_some();
+        let front = self.front();
+        let covered =
+            matches!(front, Front::Exit | Front::Help | Front::Settings | Front::Picker | Front::Art | Front::Dialer);
         if self.tabs.len() < 2 || covered || self.tab()?.session.entry.hide_status {
             return None;
         }
-        let (ox, oy, w, h) = self.view_rect;
-        let (mx, my) = (self.mouse.0.max(0.0) as usize, self.mouse.1.max(0.0) as usize);
-        if mx < ox || my < oy || mx >= ox + w || my >= oy + h {
-            return None;
-        }
-        let (cols, rows) = (self.renderer.cols(), self.renderer.rows());
-        let (x, y) = ((mx - ox) * cols / w.max(1), (my - oy) * rows / h.max(1));
+        let (x, y) = self.grid_cell(false)?;
         let t = x / tabs::CHIP_W;
-        (y + 1 == rows && t < self.tabs.len()).then_some(t)
+        (y + 1 == self.renderer.rows() && t < self.tabs.len()).then_some(t)
     }
 
     /// Click a RIP mouse region under the mouse, if there is one.
     fn rip_click(&mut self) -> bool {
-        if self.mouse_cell().is_none() {
+        if self.mouse_cell(false).is_none() {
             return false;
         }
         let t = self.active;
@@ -159,7 +356,7 @@ impl App {
 
     /// Click an IGS mouse zone, when the BBS is waiting for one.
     fn igs_click(&mut self) -> bool {
-        if self.mouse_cell().is_none() {
+        if self.mouse_cell(false).is_none() {
             return false;
         }
         let (ox, oy, w, h) = self.view_rect;
@@ -189,32 +386,52 @@ impl App {
 
     pub(super) fn on_mouse_move(&mut self, x: f64, y: f64) {
         self.mouse = (x, y);
-        // Movement, for a BBS that wants it, when it's into another cell
-        // (or pixel, if it asked for pixels).
-        if !self.dragging
-            && let Some((cell, pixel)) = self.mouse_report_at()
-        {
-            let pixels = self.session().is_some_and(|s| s.term.mouse.pixels);
-            let moved = self.mouse_reported.is_none_or(|(c, p)| if pixels { p != pixel } else { c != cell });
-            if moved {
-                self.mouse_report(badterm_core::mouse::MouseEvent::Move(self.mouse_held));
+        if let Some(d) = &self.drag {
+            let Some(cell) = self.mouse_cell(true) else { return };
+            let rows: Vec<&[Cell]> = d.rows.iter().map(Vec::as_slice).collect();
+            let sel = stretch(d.start, d.grain.around(&rows, cell), d.shape);
+            // (Within the cell it began on, it is a click yet.)
+            if !d.moved && (cell.0, cell.1) == d.start.0 && d.grain == Grain::Character {
+                return;
+            }
+            if self.selection != Some(sel) {
+                self.selection = Some(sel);
+                if let Some(d) = &mut self.drag {
+                    d.moved = true;
+                }
+                self.request_redraw();
             }
             return;
         }
-        if self.dragging
-            && let Some(cell) = self.mouse_cell()
-            && let Some(sel) = self.selection.as_mut()
-            && sel.head != cell
-        {
-            sel.head = cell;
+        // Where a link the BBS made goes, in the status bar while the mouse
+        // is on it.
+        let link = self.mouse_cell(false).and_then(|c| self.made_link_under(c));
+        let hover = link.map(|url| {
+            let key = if OS == Os::Mac { "Cmd-click" } else { "Ctrl-click" };
+            format!("{url} \u{2502} {} opens it", if self.bbs_has_mouse() { key } else { "A click" })
+        });
+        if hover != self.hover {
+            self.hover = hover;
             self.request_redraw();
+        }
+        // Movement, for a BBS that wants it, when it's into another cell
+        // (or pixel, if it asked for pixels); with a button held, over the
+        // edge too.
+        let held = self.mouse_held;
+        if (self.bbs_has_mouse() || held.is_some())
+            && let Some((cell, pixel)) = self.mouse_place(held.is_some())
+        {
+            let pixels = self.session().is_some_and(|s| s.term.mouse.pixels());
+            if self.mouse_reported.is_none_or(|(c, p)| if pixels { p != pixel } else { c != cell }) {
+                self.mouse_report(badterm_core::mouse::MouseEvent::Move(held), (cell, pixel));
+            }
         }
     }
 
-    pub(super) fn copy_selection(&mut self, sel: Selection, as_ansi: bool) {
-        let Some(tab) = self.tab() else { return };
-        let session = &tab.session;
-        let rows = terminal_rows(session, tab.scroll);
+    /// Copy what is selected of `rows`, as text or with its colors as ANSI.
+    fn copy(&mut self, sel: Selection, rows: &[Vec<Cell>], as_ansi: bool) {
+        let Some(session) = self.session() else { return };
+        let rows: Vec<&[Cell]> = rows.iter().map(Vec::as_slice).collect();
         let lines = sel.lines(&rows);
         let text = if as_ansi {
             let opts =
@@ -223,7 +440,10 @@ impl App {
         } else {
             export::text_in(&lines, session.term.text_codepage()).trim_end_matches('\n').to_string()
         };
-        let msg = match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let msg = match self.clip.set(&text, true) {
             Ok(()) if as_ansi => "Copied as ANSI".to_string(),
             Ok(()) => "Copied".to_string(),
             Err(e) => format!("Copy failed: {e}"),
@@ -231,22 +451,61 @@ impl App {
         self.notify(msg);
     }
 
-    pub(super) fn on_wheel(&mut self, lines: isize) {
-        if let Some(v) = self.art.as_mut().filter(|_| self.art_picker.is_none()) {
-            v.scroll(lines);
-            return self.request_redraw();
-        }
-        // The wheel, for a BBS that wants the mouse: a report a turn.
-        if lines != 0 && !self.dialer_open && self.mouse_report(badterm_core::mouse::MouseEvent::Wheel(lines > 0)) {
+    /// The copy key: what is selected, which letting go of the mouse copied
+    /// already.
+    pub(super) fn copy_again(&mut self) {
+        let Some((sel, tab)) = self.selection.zip(self.tab()) else {
+            return self.notify("Nothing is selected: drag over the text to copy");
+        };
+        let rows: Vec<Vec<Cell>> = terminal_rows(&tab.session, tab.scroll).into_iter().map(<[Cell]>::to_vec).collect();
+        self.copy(sel, &rows, false);
+    }
+
+    /// The wheel turned, by lines (up is positive) or by pixels.
+    pub(super) fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        let cell = self.view_rect.3 as f64 / self.renderer.rows().max(1) as f64;
+        self.wheel.turn(match delta {
+            MouseScrollDelta::LineDelta(_, y) => y as f64 * NOTCH,
+            MouseScrollDelta::PixelDelta(p) => p.y / cell.max(1.0),
+        });
+        // For a BBS that wants the mouse, a report for each notch.
+        if self.bbs_has_mouse() {
+            let notches = self.wheel.take(NOTCH);
+            if let Some(at) = self.mouse_place(false) {
+                for _ in 0..notches.abs() {
+                    self.mouse_report(badterm_core::mouse::MouseEvent::Wheel(notches > 0), at);
+                }
+            }
             return;
         }
-        if !self.dialer_open
-            && let Some(tab) = self.tabs.get_mut(self.active)
-        {
-            let max = tab.session.term.screen.scrollback_len() as isize;
-            tab.scroll = (tab.scroll as isize + lines).clamp(0, max) as usize;
-            self.selection = None;
-            self.request_redraw();
+        let lines = self.wheel.take(1.0);
+        if lines == 0 || self.drag.is_some() {
+            return;
         }
+        match self.front() {
+            Front::Art => {
+                if let Some(v) = self.art.as_mut() {
+                    v.scroll(lines);
+                }
+            }
+            Front::Settings => self.settings_ui.scroll(lines),
+            Front::Dialer => self.dialer.scroll(lines, &self.directory),
+            Front::Picker => {
+                if let Some(p) = self.art_picker.as_mut() {
+                    p.scroll(lines);
+                }
+            }
+            front => match self.tab_mut() {
+                Some(Tab { save_prompt: Some(p), .. }) if front == Front::Save => p.picker.scroll(lines),
+                Some(Tab { upload_prompt: Some(p), .. }) if front == Front::Upload => p.picker.scroll(lines),
+                Some(tab) if front == Front::Terminal => {
+                    let max = tab.session.term.screen.scrollback_len();
+                    tab.scroll = tab.scroll.saturating_add_signed(lines).min(max);
+                    self.selection = None;
+                }
+                _ => {}
+            },
+        }
+        self.request_redraw();
     }
 }

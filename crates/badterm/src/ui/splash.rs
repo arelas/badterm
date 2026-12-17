@@ -63,14 +63,22 @@ fn logo() -> &'static [Cell] {
     })
 }
 
+/// The keys to go on with: the row each is on, its usual letter and what it
+/// does.
+const KEYS: [(usize, &str, &str); 5] =
+    [(15, "D", "Directory"), (17, "O", "Settings"), (18, "F", "ANSI art"), (19, "Z", "Help"), (21, "X", "Exit")];
+
+/// The key the start screen has at (x, y), by its usual letter.
+pub fn key_at(x: usize, y: usize) -> Option<&'static str> {
+    KEYS.iter().find(|k| k.0 == y && x < CORNER_X).map(|k| k.1)
+}
+
 /// The start screen: the logo, with the keys to go on with in its corner.
 pub fn start(s: &mut Screen) {
     picture(s);
     let key = crate::hotkeys::label;
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
-    for (y, k, what) in
-        [(15, "D", "Directory"), (17, "O", "Settings"), (18, "F", "ANSI art"), (19, "Z", "Help"), (21, "X", "Exit")]
-    {
+    for (y, k, what) in KEYS {
         let k = key(k);
         label(s, TEXT_X, y, &k, vga(14), vga(0));
         label(s, TEXT_X + 7, y, what, vga(if y == 15 { 15 } else { 7 }), vga(0));

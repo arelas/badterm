@@ -155,6 +155,10 @@ impl UploadPrompt {
         label_to(s, x + 2, y + 1, end, "Protocol:", name_attr.fg(), name_attr.bg());
         let v = format!("\u{25C4} {:<10} \u{25BA}", self.protocol().name());
         label_to(s, x + 12, y + 1, end, &v, t.field_value.fg(), t.field_value.bg());
+        if !self.requested {
+            spot(x + 12, y + 1, 1, Key::Left);
+            spot(x + 13, y + 1, 13, Key::Right);
+        }
         let note = match self.protocol() {
             Proto::Zmodem if self.requested => "(the BBS started ZMODEM)",
             Proto::Zmodem => "(drop files on the window, too)",
@@ -191,6 +195,10 @@ pub enum DownloadAction {
     /// Receive with this protocol; the name is for XMODEM.
     Receive(Proto, Option<String>),
 }
+
+/// The size of its window.
+const DOWNLOAD_W: usize = 60;
+const DOWNLOAD_H: usize = 14;
 
 /// The window that starts an XMODEM or YMODEM download.
 pub struct DownloadPrompt {
@@ -230,8 +238,25 @@ impl DownloadPrompt {
         DownloadAction::None
     }
 
+    pub fn takes(&self) -> Takes {
+        if self.proto().batch() { Takes::Nothing } else { Takes::Text }
+    }
+
+    /// Where the window is on a screen of this size.
+    fn place(cols: usize, rows: usize) -> (usize, usize) {
+        (cols.saturating_sub(DOWNLOAD_W) / 2, rows.saturating_sub(DOWNLOAD_H) / 2)
+    }
+
+    /// A click on row `y` of a screen this size: the protocol on it.
+    pub fn click(&mut self, y: usize, cols: usize, rows: usize) -> Hit {
+        let first = DownloadPrompt::place(cols, rows).1 + 3;
+        let Some(i) = y.checked_sub(first).filter(|i| *i < DOWNLOAD_PROTOCOLS.len()) else { return Hit::Nothing };
+        self.protocol = i;
+        Hit::Row
+    }
+
     pub fn draw(&self, s: &mut Screen) -> Option<(usize, usize)> {
-        let (x, y, w, h) = place(s, 60, 14);
+        let (x, y, w, h) = place(s, DOWNLOAD_W, DOWNLOAD_H);
         let end = x + w - 1;
         let t = theme::current();
         frame(s, x, y, w, h, "Download", t.window.fg(), t.window.bg());

@@ -25,7 +25,8 @@ const LEFT: [Group; 2] = [
             ("@-L", "Send login (name, password)"),
             ("@-1..0", "Send a keyboard macro"),
             ("@-J", "Run or stop a script"),
-            ("@-H / X", "Hang up / exit BadTerm"),
+            ("@-H", "Hang up"),
+            ("@-X", "Exit BadTerm"),
         ],
     },
     Group {
@@ -51,7 +52,7 @@ const RIGHT: [Group; 2] = [
             ("@-O", "Settings and colors"),
             ("@-P", "Phosphor mode (CRT look)"),
             ("@-A", "Aspect ratio"),
-            ("@-W", "9-dot or 8-dot characters"),
+            ("@-W", "8- or 9-dot characters"),
             ("@-Enter", "Full screen"),
             ("@-I", "iCE colors or blinking"),
             ("@-E", "CP437 or UTF-8"),
@@ -74,7 +75,8 @@ const RIGHT: [Group; 2] = [
     },
 ];
 
-/// The key column's width; descriptions follow it.
+/// The key column's width; descriptions follow it, or a longer key (a Mac's
+/// "Shift-Cmd-C").
 const KEY_W: usize = 10;
 
 pub fn draw(s: &mut Screen) {
@@ -113,8 +115,9 @@ fn column(s: &mut Screen, x: usize, groups: &[Group]) {
         label(s, x, y, g.heading, t.window_title.fg(), t.window_title.bg());
         y += 1;
         for (key, what) in g.keys {
-            label(s, x + 1, y, &key_label(key), t.keys.fg(), t.keys.bg());
-            label(s, x + 1 + KEY_W, y, what, t.window.fg(), t.window.bg());
+            let key = key_label(key);
+            label(s, x + 1, y, &key, t.keys.fg(), t.keys.bg());
+            label(s, x + 1 + KEY_W.max(key.chars().count() + 1), y, what, t.window.fg(), t.window.bg());
             y += 1;
         }
         y += 1;
@@ -138,8 +141,12 @@ mod tests {
             assert!(3 + lines <= 23, "{lines} lines");
             for g in groups {
                 for (key, what) in g.keys {
-                    assert!(key.replace('@', "Cmd").len() < KEY_W, "{key}");
-                    assert!(x + 1 + KEY_W + what.len() <= if x == 2 { 40 } else { 78 }, "{what}");
+                    // As long as a key is: on a Mac, Shift-Cmd and a letter
+                    // that is the Mac's own.
+                    let mac_own = ["C", "H", "M", "Q", "W"].iter().any(|l| key.strip_prefix("@-") == Some(l));
+                    let longest = key.replace('@', if mac_own { "Shift-Cmd" } else { "Cmd" }).len();
+                    let at = KEY_W.max(longest + 1);
+                    assert!(x + 1 + at + what.len() <= if x == 2 { 40 } else { 78 }, "{key} {what}");
                 }
             }
         }

@@ -38,11 +38,15 @@ zmodem2 = "0.7"
 # Modems. Without libudev, so the Linux build needs nothing beyond glibc;
 # the port list then comes from /sys.
 serialport = { version = "4.10", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 directories = "6.0"
 winit = "0.30.13"
 softbuffer = "0.4.8"
 arboard = { version = "3.7", default-features = false }
+# A Wayland window's own clipboard, as SyncTERM and other terminals use it.
+# 0.7.3 is the same but for a newer smithay-client-toolkit than winit 0.30's,
+# which would then be in twice.
+smithay-clipboard = "=0.7.2"
 # Keychain (macOS), Credential Manager (Windows), Secret Service over zbus (Linux, pure Rust).
 keyring = "4.2"
 # SyncTERM's graphics: JPEG XL pictures (pure Rust), base64 blobs, and
