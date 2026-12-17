@@ -1128,7 +1128,9 @@ impl DialerUi {
             }
             label(s, 5, y, &truncate(&e.name, 28), name.fg(), bg);
             label(s, 34, y, &truncate(&e.address(), 27), addr.fg(), bg);
-            label(s, 62, y, e.protocol.name(), a.fg(), bg);
+            // A newer BadTerm's protocol by its own name, not as Telnet.
+            let kind = e.unread("protocol").unwrap_or_else(|| e.protocol.name().to_string());
+            label(s, 62, y, &truncate(&kind, 8), a.fg(), bg);
             let calls = e.calls.to_string();
             label(s, 75 - calls.len().min(5), y, &calls, a.fg(), bg);
         }
@@ -1306,7 +1308,12 @@ fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
         let (fg, bg) = (a.fg(), a.bg());
         match i {
             F_PROTOCOL => {
-                let v = format!("\u{25C4} {:<7} \u{25BA}", form.protocol.name());
+                // A newer BadTerm's, until another is chosen here.
+                let newer = form.base.unread("protocol").filter(|_| form.protocol == form.base.protocol);
+                let v = match newer {
+                    Some(p) => format!("\u{25C4} {} \u{25BA} (a newer BadTerm's)", truncate(&p, 16)),
+                    None => format!("\u{25C4} {:<7} \u{25BA}", form.protocol.name()),
+                };
                 text(s, fx, yy, fw, &v, fg, bg);
             }
             F_ENCODING => {

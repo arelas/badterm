@@ -373,6 +373,23 @@ impl Entry {
         Some(value.as_str().map_or_else(|| value.to_string(), String::from))
     }
 
+    /// Why this BadTerm cannot make the call the entry asks for: a newer
+    /// BadTerm's protocol, say, or a port it cannot read. Made with the
+    /// usual one in its place, the call would go somewhere else, or in
+    /// another way, than the user chose (and the login with it).
+    pub fn cannot_call(&self) -> Option<String> {
+        const CALL: [(&str, &str); 4] =
+            [("protocol", "protocol"), ("host", "address"), ("port", "port"), ("auto_login", "auto-login")];
+        let (key, what) = CALL.iter().find(|(key, _)| self.extra.0.contains_key(*key))?;
+        let value = self.unread(key).unwrap_or_default();
+        let value: String = value.chars().filter(|c| !c.is_control()).take(24).collect();
+        Some(format!(
+            "{} has a {what} this BadTerm cannot use ({value}): a newer BadTerm's. Choose another in its settings \
+             (E), or call it from the newer BadTerm.",
+            self.name
+        ))
+    }
+
     /// Forget what could not be read of the settings that have been chosen
     /// here since they were as in `before`.
     fn drop_chosen(&mut self, before: &Entry) {
@@ -1125,6 +1142,10 @@ mod tests {
         assert_eq!(d.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["A", "W"]);
         assert_eq!((d.entries[0].calls, d.entries[0].bell), (7, None));
         assert_eq!(d.entries[1].unread("protocol").as_deref(), Some("websocket"));
+        // Not called as something else.
+        assert_eq!(d.entries[0].cannot_call(), None);
+        let why = d.entries[1].cannot_call().unwrap();
+        assert!(why.contains("protocol") && why.contains("websocket"), "{why}");
         let back: Table = d.to_toml().unwrap().parse().unwrap();
         for key in ["version", "flavour", "sort"] {
             assert_eq!(back[key], t[key], "{key}");

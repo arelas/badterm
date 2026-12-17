@@ -180,6 +180,12 @@ impl App {
     /// the dialer was opened for one (Alt-N); otherwise after asking
     /// whether to call in a new tab or hang up the call on screen.
     pub(super) fn dial(&mut self, mut entry: Entry, index: Option<usize>) {
+        // Not as another protocol, or to another port, than the entry's.
+        if let Some(why) = entry.cannot_call() {
+            self.dialer.show_message(why);
+            self.dialer_open = true;
+            return;
+        }
         // An address not in the directory gets the settings' font and
         // screen mode, as a new entry would.
         if index.is_none() {
