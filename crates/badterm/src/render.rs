@@ -1304,6 +1304,42 @@ mod tests {
         }
     }
 
+    /// The directory through one loop of its fire, and dialogs over it, as
+    /// PNGs: `BADTERM_SNAPSHOT_DIR=/tmp/shots cargo test -p badterm loop_snapshot -- --ignored`
+    #[test]
+    #[ignore]
+    fn loop_snapshot() {
+        use crate::ui::metal;
+        let dir = std::path::PathBuf::from(std::env::var("BADTERM_SNAPSHOT_DIR").expect("set BADTERM_SNAPSHOT_DIR"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = |name: &str, host: &str, calls: u32| Entry {
+            name: name.into(),
+            host: host.into(),
+            calls: calls.into(),
+            ..Entry::default()
+        };
+        let mut d = Directory::default();
+        d.offer_defaults();
+        d.merge(vec![
+            entry("Example BBS", "bbs.example.org", 12),
+            entry("Another Board", "another.example.com", 7),
+            entry("The Night Shift", "night.example.net", 31),
+            entry("Sysop's Corner", "corner.example.org", 2),
+        ]);
+        let mut ui = DialerUi::new(dir.clone(), std::rc::Rc::new(crate::secrets::tests::Memory::default()));
+        let mut r = Renderer::new(Font::vga_8x16(), 80, 25);
+        for k in 0..48 {
+            metal::set_time(k as f64 / metal::FPS as f64 + 0.01);
+            let mut s = badterm_core::Screen::new(80, 25, 0);
+            ui.draw(&mut s, &d);
+            let rows: Vec<&[Cell]> = (0..25).map(|y| s.row(y)).collect();
+            r.draw(&Frame::plain(rows, None, true), true, true);
+            let png = crate::png::encode(r.pixels(), r.native_width(), r.native_height());
+            std::fs::write(dir.join(format!("loop-{k:02}.png")), png).unwrap();
+        }
+        metal::set_time(0.0);
+    }
+
     /// Fonts at each mode's height, as PNGs:
     /// `BADTERM_SNAPSHOT_DIR=/tmp/shots cargo test -p badterm fonts_snapshot -- --ignored`
     #[test]
