@@ -547,7 +547,7 @@ impl App {
     /// time (a key's fingerprint whole).
     fn notify(&mut self, msg: impl Into<String>) {
         let width = self.view_cols().saturating_sub(2).max(20);
-        self.notices.extend(notice_pages(&msg.into(), width));
+        self.notices.extend(ui::wrap(&msg.into(), width));
         self.next_notice(Instant::now());
     }
 
@@ -993,34 +993,6 @@ fn stamp(now: u64) -> String {
 
 fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
-}
-
-/// A notice in pieces of at most `width` characters, broken between words
-/// (a word longer than that, in pieces of its own).
-fn notice_pages(msg: &str, width: usize) -> Vec<String> {
-    let mut pages = Vec::new();
-    let mut page = String::new();
-    for word in msg.split(' ').filter(|w| !w.is_empty()) {
-        let mut word: Vec<char> = word.chars().collect();
-        let used = page.chars().count();
-        if used > 0 && used + 1 + word.len() > width {
-            pages.push(std::mem::take(&mut page));
-        }
-        while word.len() > width {
-            if !page.is_empty() {
-                pages.push(std::mem::take(&mut page));
-            }
-            pages.push(word.drain(..width).collect());
-        }
-        if !page.is_empty() {
-            page.push(' ');
-        }
-        page.extend(word);
-    }
-    if !page.is_empty() || pages.is_empty() {
-        pages.push(page);
-    }
-    pages
 }
 
 fn is_art(path: &std::path::Path) -> bool {

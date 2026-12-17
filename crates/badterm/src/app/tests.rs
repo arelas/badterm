@@ -644,6 +644,6 @@ fn notices_take_turns_and_are_seen_whole() {
             " has nothing newer".into(),
         ]
     );
-    assert!(notice_pages("one two", 78) == ["one two"] && notice_pages("", 10) == [""]);
-    assert_eq!(notice_pages("abcdefghij klm", 4), ["abcd", "efgh", "ij", "klm"]);
+    assert!(ui::wrap("one two", 78) == ["one two"] && ui::wrap("", 10) == [""]);
+    assert_eq!(ui::wrap("abcdefghij klm", 4), ["abcd", "efgh", "ij", "klm"]);
 }
