@@ -95,8 +95,9 @@ fonts and colors of a host terminal.
   send their commands. RIP's ten stroked fonts are Borland's and do not
   come with BadTerm: copy their `.CHR` files (`TRIP.CHR`, `LITT.CHR` and
   the rest, from any Borland compiler) into the `fonts` folder
-  (`badterm --paths`); without them, that text is drawn in the 8x8 font at
-  about their size, and a title an artist filled in may fill wrongly. Buttons
+  (`badterm --paths`), and the BBS's next screen uses them; without them,
+  that text is drawn in the 8x8 font at about their size, and a title an
+  artist filled in may fill wrongly. Buttons
   are drawn in their styles (bevelled, chiselled, sunken, recessed, icon
   and clipboard buttons, the label where the style puts it), and a
   button's hot key, typed, sends its command. A text window of all zeros hides text, and a carriage return goes to

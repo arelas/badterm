@@ -1051,7 +1051,8 @@ impl Rip {
     /// `RIP_RESET_WINDOWS`: the windows, palette, mouse areas and screen
     /// back as they start. As in RIPterm (SyncTERM checked it against
     /// RIPterm), the drawing color, the line and fill styles, the font
-    /// and the clipboard stay as they were.
+    /// and the clipboard stay as they were; a font that was missing is
+    /// looked for again at its next `|Y`.
     fn reset(&mut self, s: &mut Screen) {
         *self = Rip {
             line: self.line.take(),
@@ -1069,7 +1070,9 @@ impl Rip {
             font: self.font,
             font_size: self.font_size,
             vertical: self.vertical,
-            stroke_fonts: std::mem::take(&mut self.stroke_fonts),
+            // A font found missing is looked for again: the user may
+            // have put it in the fonts folder since.
+            stroke_fonts: std::mem::take(&mut self.stroke_fonts).map(|f| f.filter(Option::is_some)),
             button: self.button,
             clipboard: self.clipboard.take(),
             ..Rip::default()
@@ -1787,6 +1790,28 @@ mod tests {
         let t = term(b"!|Y020004|@0A0AA\r\n");
         let lit = |y0: usize, y1: usize| (y0..y1).any(|y| (0..60).any(|x| px(&t, x, y) != 0));
         assert!(lit(10, 19) && !lit(19, 60));
+    }
+
+    #[test]
+    fn fonts_put_in_the_folder_during_a_call_are_used_by_the_next_scene() {
+        let dir = std::env::temp_dir().join(format!("badterm-rip-fonts-later-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut t = Terminal::new(COLS, ROWS, 0);
+        t.encoding = Encoding::Rip;
+        t.fonts_dir = Some(dir.clone());
+        t.start_emulation();
+        // Not there yet: the 8x8 stand-in (a solid block of an 'A' has
+        // pixels where the caret's thin lines have none).
+        let scene = b"!|*|Y020004|@0A0AA\r\n";
+        t.feed(scene);
+        let caret = |t: &Terminal| (px(t, 10, 35), px(t, 15, 15), px(t, 20, 35), px(t, 15, 30));
+        assert_ne!(caret(&t), (15, 15, 15, 0));
+        // The user copies the font in; the BBS's next scene uses it.
+        std::fs::write(dir.join("LITT.CHR"), font::tests::sample_font()).unwrap();
+        t.feed(scene);
+        assert_eq!(caret(&t), (15, 15, 15, 0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
