@@ -727,7 +727,8 @@ impl DialerUi {
                     let next = if key == Key::Left { (i + all.len() - 1) % all.len() } else { (i + 1) % all.len() };
                     form.encoding = all[next];
                 }
-                Key::Char(c) if form.focus == F_PORT && !c.is_ascii_digit() => {}
+                // (Ctrl-U clears it, as every field.)
+                Key::Char(c) if form.focus == F_PORT && !c.is_ascii_digit() && !mods.ctrl => {}
                 _ => {
                     if !OPTION_FIELDS.contains(&form.focus) {
                         form.text[form.focus].handle_key(key, mods);
@@ -1751,6 +1752,22 @@ mod tests {
         assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Changed));
         assert_eq!((d.entries[1].cannot_call(), d.entries[1].port), (None, 23));
         assert_eq!(d.entries.len(), 2);
+    }
+
+    /// Ctrl-U clears the port, as it does every field of the form; a
+    /// letter is no port.
+    #[test]
+    fn ctrl_u_clears_the_port_too() {
+        let (mut ui, mut d) = (DialerUi::new(PathBuf::new(), Rc::new(Memory::default())), dir());
+        key(&mut ui, &mut d, Key::Char('e'));
+        let Mode::Edit(form) = &mut ui.mode else { panic!() };
+        form.focus = F_PORT;
+        ui.handle_key(Key::Char('u'), Mods { ctrl: true, ..Mods::default() }, &mut d);
+        for c in "2x6698".chars() {
+            key(&mut ui, &mut d, Key::Char(c));
+        }
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Changed));
+        assert_eq!(d.entries[0].port, 26698);
     }
 
     /// The system password's note says when Alt-L sends it: third on
