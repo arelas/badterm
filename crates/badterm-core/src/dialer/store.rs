@@ -103,10 +103,14 @@ pub(super) fn read(path: &Path) -> Result<Option<Contents>> {
     if text.trim().is_empty() {
         return Ok(None);
     }
-    let (table, whole) = files::read_toml(&text);
+    // (What is damaged is told by whoever reads it: see DirectoryFile.)
+    let (table, why) = files::read_toml_why(&text);
+    if let Some(why) = &why {
+        log::info!("{}: reading line by line: {why}", path.display());
+    }
     let mut directory = Directory::from_table(table);
     give_ids(&mut directory, None);
-    Ok(Some(Contents { directory, text, damaged: (!whole || !utf8).then_some(bytes) }))
+    Ok(Some(Contents { directory, text, damaged: (why.is_some() || !utf8).then_some(bytes) }))
 }
 
 impl Directory {

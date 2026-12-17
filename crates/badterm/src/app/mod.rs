@@ -1158,10 +1158,7 @@ pub fn import_into_directory(paths: &Paths, file: &std::path::Path, own: bool) -
 }
 
 fn import_with(paths: &Paths, file: &std::path::Path, own: bool, store: &dyn Store) -> Result<String> {
-    let (mut dir_file, mut dir) = DirectoryFile::open(&paths.directory);
-    if let Some(problem) = dir_file.problem().filter(|_| !dir_file.readable()) {
-        anyhow::bail!(problem);
-    }
+    let (mut dir_file, mut dir) = directory_for_command(paths)?;
     let list = dialer::import(file)?;
     let (left_out, with_own) = (list.left_out.clone(), list.with_own_in(&dir));
     let done = dir.merge(list.entries(own), own);
@@ -1176,13 +1173,33 @@ fn import_with(paths: &Paths, file: &std::path::Path, own: bool, store: &dyn Sto
         log::info!("keychain unavailable: {e}");
         msg.push_str(" No keychain is available, so the passwords are kept in the directory file.");
     }
-    Ok(msg)
+    Ok(told(&mut dir_file, msg))
+}
+
+/// The directory, for the command line. One that cannot be read is not
+/// used; one that is damaged is read for what it has, and kept as it was
+/// beside it, as the window does (see [`told`]).
+fn directory_for_command(paths: &Paths) -> Result<(DirectoryFile, Directory)> {
+    let (mut dir_file, dir) = DirectoryFile::open(&paths.directory);
+    if !dir_file.readable() {
+        anyhow::bail!(dir_file.problem().unwrap_or_default());
+    }
+    Ok((dir_file, dir))
+}
+
+/// What the command line says: what there is to say about the directory's
+/// file (a damaged one, and where it is kept), then `msg`.
+fn told(dir_file: &mut DirectoryFile, msg: String) -> String {
+    match dir_file.problem() {
+        Some(problem) => format!("{problem}\n{msg}"),
+        None => msg,
+    }
 }
 
 /// The command line's export: `passwords` puts them in, from the keychain
-/// too.
-pub fn export_directory(paths: &Paths, file: &std::path::Path, passwords: bool) -> Result<usize> {
-    let dir = Directory::load(&paths.directory)?;
+/// too. What to tell the user.
+pub fn export_directory(paths: &Paths, file: &std::path::Path, passwords: bool) -> Result<String> {
+    let (mut dir_file, dir) = directory_for_command(paths)?;
     let entries = match passwords {
         true => dir
             .entries
@@ -1193,7 +1210,11 @@ pub fn export_directory(paths: &Paths, file: &std::path::Path, passwords: bool) 
         false => dir.entries,
     };
     dialer::export(file, &entries, passwords)?;
-    Ok(entries.len())
+    let n = match entries.len() {
+        1 => "1 entry".to_string(),
+        n => format!("{n} entries"),
+    };
+    Ok(told(&mut dir_file, format!("Exported {n} to {}", file.display())))
 }
 
 /// The command line's import and export, and where things are kept.
@@ -1261,6 +1282,49 @@ mod cli_tests {
         assert!(said.ends_with("No keychain is available, so the passwords are kept in the directory file."), "{said}");
         let e = &Directory::load(&p.directory).unwrap().entries[0];
         assert_eq!((e.capture, e.capture_file.as_str()), (true, "~/.bashrc"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A damaged directory met first by the command line: it is told, and
+    /// where the file as it was is kept, as the window tells it.
+    #[test]
+    fn the_command_line_tells_of_a_damaged_directory() {
+        let dir = std::env::temp_dir().join(format!("badterm-cli-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = paths(&dir);
+        let list = dir.join("one.toml");
+        std::fs::write(&list, "[[entry]]\nname = \"New\"\nhost = \"new.example\"\n").unwrap();
+        let kept = || {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|f| f.file_name().unwrap().to_string_lossy().starts_with("dialer.toml.bad-"))
+                .collect::<Vec<_>>()
+        };
+        let cut =
+            b"version = 1\n\n[[entry]]\nname = \"A\"\nhost = \"a.example\"\n\n[[entry]]\nname = \"B\"\nhost = \"b.exa";
+        let latin1 = b"version = 1\n\n[[entry]]\nname = \"Caf\xe9\"\nhost = \"c.example\"\n";
+        let cases = [
+            (&cut[..], "was damaged. 2 of its entries could be read.", "2 entries"),
+            (&latin1[..], "not UTF-8", "1 entry"),
+        ];
+        for (bytes, what, exported) in cases {
+            std::fs::write(&p.directory, bytes).unwrap();
+            let said = import_with(&p, &list, false, &Memory::default()).unwrap();
+            let [aside] = kept().try_into().unwrap();
+            assert_eq!(std::fs::read(&aside).unwrap(), bytes);
+            let first = format!("The file as it was is kept as {}.\n", aside.display());
+            assert!(said.contains(what) && said.contains(&first) && said.ends_with("Imported 1 new entry."), "{said}");
+            std::fs::remove_file(aside).unwrap();
+            // An export says it too; the file is not written by it.
+            std::fs::write(&p.directory, bytes).unwrap();
+            let said = export_directory(&p, &dir.join("out.toml"), false).unwrap();
+            assert!(said.contains(what) && said.contains(&format!("Exported {exported} to ")), "{said}");
+            assert_eq!(std::fs::read(&p.directory).unwrap(), bytes);
+            std::fs::remove_file(&kept()[0]).unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

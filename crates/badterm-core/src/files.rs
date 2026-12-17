@@ -188,12 +188,19 @@ pub fn set_aside(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 /// line costs that line; one cut short costs the line it ends in (half a
 /// value can look like a whole one).
 pub fn read_toml(text: &str) -> (Table, bool) {
+    let (table, why) = read_toml_why(text);
+    if let Some(e) = &why {
+        log::warn!("reading line by line: {e}");
+    }
+    (table, why.is_none())
+}
+
+/// The same, with why it is not all of it, for a caller that tells the user
+/// itself (in words of its own, not the parser's).
+pub fn read_toml_why(text: &str) -> (Table, Option<String>) {
     match text.parse::<Table>() {
-        Ok(t) => (t, true),
-        Err(e) => {
-            log::warn!("reading line by line: {e}");
-            (salvage(text), false)
-        }
+        Ok(t) => (t, None),
+        Err(e) => (salvage(text), Some(e.to_string())),
     }
 }
 
