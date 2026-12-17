@@ -28,6 +28,16 @@ fn old_in(dir: &Path) -> PathBuf {
     dir.join("badterm.1.log")
 }
 
+/// Open the log to add to it: a file of the user's own, as the dialing
+/// directory is (where it says which BBSes were called, and when).
+fn open(path: &Path) -> std::io::Result<File> {
+    let mut how = OpenOptions::new();
+    how.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+    how.open(path)
+}
+
 struct Written {
     file: Option<File>,
     size: u64,
@@ -55,9 +65,11 @@ impl Logger {
             size = 0;
         }
         let file = std::fs::create_dir_all(dir)
-            .and_then(|()| OpenOptions::new().create(true).append(true).open(file_in(dir)))
+            .and_then(|()| open(&file_in(dir)))
             .map_err(|e| eprintln!("badterm: no log file in {}: {e}", dir.display()))
             .ok();
+        // (One an older BadTerm made open to the others is closed.)
+        badterm_core::files::make_private(&file_in(dir));
         Logger { stderr, dir: dir.to_path_buf(), written: Mutex::new(Written { file, size }) }
     }
 
@@ -74,7 +86,7 @@ impl Logger {
         if w.size > MAX {
             w.file = None;
             let _ = std::fs::rename(file_in(&self.dir), old_in(&self.dir));
-            w.file = File::create(file_in(&self.dir)).ok();
+            w.file = open(&file_in(&self.dir)).ok();
             w.size = 0;
         }
         if let Some(f) = &mut w.file
@@ -126,7 +138,10 @@ pub fn report(dir: &Path, window: &str) -> String {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
-    for line in last_lines(dir, 60) {
+    // A line of a damaged file, as BadTerm 1.1 and older quoted it under a
+    // TOML error (`28 | password = "..."`), stays out.
+    let quoted = |l: &str| l.trim_start().split_once(" | ").is_some_and(|(n, _)| n.parse::<u32>().is_ok());
+    for line in last_lines(dir, 60).into_iter().filter(|l| !quoted(l)) {
         out.push_str(&line);
         out.push('\n');
     }
@@ -212,6 +227,32 @@ mod tests {
         assert!(
             chatter(Level::Info, "badterm::app") && chatter(Level::Warn, "winit") && !chatter(Level::Info, "winit")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The log is the user's own, as the dialing directory is; and a line
+    /// an older BadTerm quoted from a damaged file stays out of a report.
+    #[test]
+    fn the_log_is_private_and_a_report_quotes_no_file() {
+        let dir = scratch("private");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            file_in(&dir),
+            "2026-12-17 10:00:00 WARN  badterm_core::files: reading line by line: TOML parse error at line 28, column 1\n   \
+             |\n28 | password = \"hunter2\"\n   | ^^^^^^^^\nduplicate key\n2026-12-17 10:00:01 INFO  badterm: started\n",
+        )
+        .unwrap();
+        let logger = Logger::new(&dir, env_logger::Builder::new().build());
+        logger.write("a line\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(file_in(&dir)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let r = report(&dir, "X11");
+        assert!(!r.contains("hunter2"), "{r}");
+        assert!(r.contains("duplicate key") && r.contains("started") && r.contains("a line"), "{r}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
