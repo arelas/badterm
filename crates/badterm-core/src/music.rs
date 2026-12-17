@@ -2,8 +2,9 @@
 //! (or `ESC [ N`, `ESC [ |`) and Ctrl-N, turned into tones to play.
 //!
 //! As CTerm (SyncTERM) plays it: notes `A`-`G` with `#`/`+` (sharp) or `-`
-//! (flat), a length and dots, in any order; `O` octave, `<` and `>`; `L`
-//! default length; `T` tempo; `P` pause; `N` note number; `MN`/`ML`/`MS`
+//! (flat), a length and a dot, in any order; `O` octave, `<` and `>`; `L`
+//! default length; `T` tempo; `P` pause; `N` note number (0 is C in octave
+//! 0, 48 is `O4C`); `MN`/`ML`/`MS`
 //! normal, legato and staccato; `MF`/`MB`, whether the BBS's text waits for
 //! it. A number out of range is taken as the nearest that is in it.
 //!
@@ -23,6 +24,8 @@ pub struct Tone {
 const MAX_TOTAL_MS: u32 = 5 * 60 * 1000;
 /// The highest key there is: B in octave 6.
 const TOP_KEY: i32 = 83;
+/// The highest `N` plays: B in octave 5, the end of CTerm's table.
+const TOP_NOTE_NUMBER: i32 = 71;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Style {
@@ -65,17 +68,20 @@ impl Player {
             // The key to sound (nothing for a rest), its length and dots.
             let note = match c.to_ascii_uppercase() {
                 n @ b'A'..=b'G' => {
-                    let (shift, len, dots) = p.modifiers();
-                    Some((Some(self.octave as i32 * 12 + semitone(n) + shift), len, dots))
+                    let (shift, len, dotted) = p.modifiers();
+                    Some((Some(self.octave as i32 * 12 + semitone(n) + shift), len, dotted))
                 }
                 b'N' => p.number().map(|n| {
-                    let (shift, len, dots) = p.modifiers();
-                    // 1 is the lowest C; 0 is a rest.
-                    ((n > 0).then_some(n as i32 - 1 + shift), len, dots)
+                    let (shift, len, dotted) = p.modifiers();
+                    // CTerm's numbers, the keys': 0 is C in octave 0, so 33
+                    // is A in octave 2 and 48 is `O4C`. Past 71 (or below 0,
+                    // flattened) is a silence, as in CTerm.
+                    let key = (n.min(1000) as i32).saturating_add(shift);
+                    ((0..=TOP_NOTE_NUMBER).contains(&key).then_some(key), len, dotted)
                 }),
                 b'P' => {
-                    let (_, len, dots) = p.modifiers();
-                    Some((None, len, dots))
+                    let (_, len, dotted) = p.modifiers();
+                    Some((None, len, dotted))
                 }
                 b'O' => {
                     self.octave = p.number().map_or(self.octave, |n| n.min(6));
@@ -112,8 +118,8 @@ impl Player {
                 }
                 _ => None,
             };
-            let Some((key, length, dots)) = note else { continue };
-            for t in self.tones(key, length.unwrap_or(self.length), dots) {
+            let Some((key, length, dotted)) = note else { continue };
+            for t in self.tones(key, length.unwrap_or(self.length), dotted) {
                 total = total.saturating_add(t.ms);
                 if total > MAX_TOTAL_MS {
                     return out;
@@ -129,14 +135,11 @@ impl Player {
     }
 
     /// A note, and the silence after it that its style leaves.
-    fn tones(&self, key: Option<i32>, length: u32, dots: u32) -> Vec<Tone> {
-        // A whole note is four beats.
-        let mut ms = 240_000 / (self.tempo * length.clamp(1, 64));
-        let mut extra = ms;
-        for _ in 0..dots.min(8) {
-            extra /= 2;
-            ms += extra;
-        }
+    fn tones(&self, key: Option<i32>, length: u32, dotted: bool) -> Vec<Tone> {
+        // A whole note is four beats; dotted, six. "Dots are not
+        // cumulative, so `C..` is equivalent to `C.`" (CTerm).
+        let whole = if dotted { 360_000 } else { 240_000 };
+        let ms = whole / (self.tempo * length.clamp(1, 64));
         let Some(key) = key else { return vec![Tone { hz: 0.0, ms }] };
         let on = match self.style {
             Style::Normal => ms * 7 / 8,
@@ -202,19 +205,19 @@ impl Parser<'_> {
     }
 
     /// What follows a note, in any order: how many semitones sharp or flat,
-    /// a length, and dots.
-    fn modifiers(&mut self) -> (i32, Option<u32>, u32) {
-        let (mut shift, mut length, mut dots) = (0, None, 0);
+    /// a length, and whether it is dotted (one dot or several).
+    fn modifiers(&mut self) -> (i32, Option<u32>, bool) {
+        let (mut shift, mut length, mut dotted) = (0i32, None, false);
         loop {
             match self.peek() {
                 Some(b'#' | b'+') => shift += 1,
                 Some(b'-') => shift -= 1,
-                Some(b'.') => dots += 1,
+                Some(b'.') => dotted = true,
                 Some(b'0'..=b'9') => {
                     length = self.number();
                     continue;
                 }
-                _ => return (shift, length, dots),
+                _ => return (shift, length, dotted),
             }
             self.i += 1;
         }
@@ -264,14 +267,36 @@ mod tests {
     #[test]
     fn rests_numbers_and_junk() {
         same(parse(b"L8P4"), &[(0.0, 500)]);
-        // N34 is A in octave 2; N0 is a rest. Rests in a row merge.
-        same(parse(b"MLN34N0P8"), &[(440.0, 500), (0.0, 750)]);
+        // Rests in a row merge.
+        same(parse(b"MLP4P8"), &[(0.0, 750)]);
         // Lower case works; unknown letters are ignored.
         same(parse(b"ml o2 a xyz"), &[(440.0, 500)]);
         // Out of range is the nearest in it: T255, L64, O6; T32, L1.
         same(parse(b"MLT300L80O9C"), &[(4186.0, 14)]);
         same(parse(b"MLT10L0O2A"), &[(440.0, 7500)]);
         assert!(parse(b"MFMB").is_empty());
+    }
+
+    /// `N` numbers the notes as CTerm does: "Note zero is C in octave 0", so
+    /// N33 is A in octave 2 and N48 is the same note as `O4C`. Up to 71; past
+    /// that, or below 0, the note is a silence of its length.
+    #[test]
+    fn note_numbers_are_cterm_s() {
+        same(parse(b"MLN33"), &[(440.0, 500)]);
+        same(parse(b"MLN48O4C"), &[(1046.5, 500), (1046.5, 500)]);
+        same(parse(b"MLN0"), &[(65.406, 500)]);
+        same(parse(b"MLN71"), &[(3951.1, 500)]);
+        // Sharp, flat, a length and a dot follow a number as they do a letter.
+        same(parse(b"MLN33#8N33-."), &[(466.16, 250), (415.3, 750)]);
+        same(parse(b"MLN72N71#N0-"), &[(0.0, 1500)]);
+    }
+
+    /// "Dots are not cumulative, so `C..` is equivalent to `C.`" (CTerm).
+    #[test]
+    fn dots_are_not_cumulative() {
+        same(parse(b"O2A.."), &[(440.0, 656), (0.0, 94)]);
+        same(parse(b"MLO2A8..."), &[(440.0, 375)]);
+        assert_eq!(parse(b"C.."), parse(b"C."));
     }
 
     /// A tune in several strings says its tempo, octave and length once.
