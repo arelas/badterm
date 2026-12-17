@@ -1718,13 +1718,15 @@ mod tests {
         let (mut ui, mut d) = (DialerUi::new(files.clone(), store.clone()), dir());
         d.entries[0].password = "secret1".into();
         crate::secrets::migrate(&mut d, &*store).unwrap();
+        // And one kept in the file, as where there is no keychain.
+        d.entries[1].password = "secret2".into();
         for (answer, with) in [(Key::Char('n'), false), (Key::Char('y'), true)] {
             key(&mut ui, &mut d, Key::Char('x'));
             key(&mut ui, &mut d, Key::Enter);
             assert!(matches!(ui.mode, Mode::ConfirmPasswords(_)));
             key(&mut ui, &mut d, answer);
             let text = std::fs::read_to_string(files.join("badterm-export.toml")).unwrap();
-            assert_eq!(text.contains("secret1"), with, "{text}");
+            assert_eq!((text.contains("secret1"), text.contains("secret2")), (with, with), "{text}");
             key(&mut ui, &mut d, Key::Escape);
             std::fs::remove_file(files.join("badterm-export.toml")).unwrap();
         }
