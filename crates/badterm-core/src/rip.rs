@@ -1932,9 +1932,7 @@ mod tests {
         assert!(!t.rip_down(300, 300));
         assert_eq!(t.rip_up(Some((300, 300))), None);
         // A button that inverts (flag 2) is inverted with its bevel (2).
-        let mut t = term(
-            b"!|1B00000200EA020F000F080700000000000000|1U1E0A2S1E0000<>B<>two^m\r\n",
-        );
+        let mut t = term(b"!|1B00000200EA020F000F080700000000000000|1U1E0A2S1E0000<>B<>two^m\r\n");
         let before = t.rip().unwrap().pixels().to_vec();
         assert!(t.rip_down(75, 30));
         let p = t.rip().unwrap().pixels();

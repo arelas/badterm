@@ -446,8 +446,11 @@ fn stereo(mono: &[i16]) -> Vec<i16> {
 fn sweep(phase: f64, start: f64, end: f64, frames: usize, out: &mut Vec<i16>) -> f64 {
     use std::f64::consts::TAU;
     let k = TAU / RATE as f64;
-    let (pc0, dpc) =
-        if start < end { (-k * start, k * (end - start) / frames as f64) } else { (k * start, -k * (start - end) / frames as f64) };
+    let (pc0, dpc) = if start < end {
+        (-k * start, k * (end - start) / frames as f64)
+    } else {
+        (k * start, -k * (start - end) / frames as f64)
+    };
     let mut phase = phase;
     for i in 0..frames {
         phase += pc0 + i as f64 * dpc;

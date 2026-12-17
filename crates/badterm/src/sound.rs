@@ -518,8 +518,7 @@ struct Mixer {
 
 impl Mixer {
     fn new(rate: u32) -> Mixer {
-        let channels =
-            (0..CHANNELS).map(|c| Channel::new(if c >= EFFECTS_CHANNEL { BASE_DB } else { 0.0 })).collect();
+        let channels = (0..CHANNELS).map(|c| Channel::new(if c >= EFFECTS_CHANNEL { BASE_DB } else { 0.0 })).collect();
         Mixer {
             step: audio::RATE as f64 / rate as f64,
             music: VecDeque::new(),
