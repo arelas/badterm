@@ -1669,6 +1669,19 @@ mod tests {
     }
 
     #[test]
+    fn copied_pixels_hold_the_text() {
+        // HELLO copied, the screen cleared, pasted back: the letters return,
+        // in their color, the underline too.
+        let mut t = term();
+        t.feed(b"\x1b[1;33mHEL\x1b[4mLO\x1b[0m\x1b_SyncTERM:P;Copy;X=0;Y=0;W=40;H=16\x1b\\");
+        t.feed(b"\x1b[2J\x1b_SyncTERM:P;Paste;DX=0;DY=0\x1b\\");
+        let lit = (0..16).flat_map(|y| (0..40).map(move |x| (x, y))).filter(|&(x, y)| t.screen.pixel_at(x, y) != 0);
+        assert!(lit.clone().count() > 100, "{}", lit.count());
+        assert!((0..40).all(|x| t.screen.pixel_at(x, 15) == 0 || x >= 24), "underlined only under LO");
+        assert_eq!(t.screen.pixel_at(30, 15), 0xFFFF55);
+    }
+
+    #[test]
     fn jpeg_xl_is_decoded_aside_and_text_waits_for_it() {
         let blob = data_encoding::BASE64.encode(include_bytes!("../tests/data/green4x2.jxl"));
         let mut t = term();

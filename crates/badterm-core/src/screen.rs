@@ -266,6 +266,25 @@ pub struct Screen {
     scrollback_limit: usize,
     /// The pixel graphics cells show (see [`Cell::tile`]).
     pub tiles: Tiles,
+    /// The glyphs text is drawn in, as the front end draws them, for
+    /// copying the screen's pixels (see [`Screen::pixel_at`]); without, the
+    /// VGA's.
+    pub glyphs: Option<GlyphRows>,
+}
+
+/// A glyph's row of pixels, most significant bit leftmost: in the screen's
+/// look, font (a CTerm ID), character, row and cell height.
+pub type GlyphRows = fn(look: &Look, font: u8, ch: u8, row: usize, height: usize) -> u8;
+
+/// The VGA's glyphs, whatever the font: 8x8, or 8x16 stretched to the
+/// cell's height.
+fn vga_glyph_row(_: &Look, _: u8, ch: u8, row: usize, height: usize) -> u8 {
+    static TALL: &[u8; 4096] = include_bytes!("../assets/vga_8x16.bin");
+    static SHORT: &[u8; 2048] = include_bytes!("../assets/vga_8x8.bin");
+    match height {
+        ..=8 => SHORT[ch as usize * 8 + row.min(7)],
+        _ => TALL[ch as usize * 16 + (row * 16 / height).min(15)],
+    }
 }
 
 impl Screen {
@@ -293,6 +312,7 @@ impl Screen {
             scrollback_pictured: VecDeque::new(),
             scrollback_limit,
             tiles: Tiles::default(),
+            glyphs: None,
         }
     }
 
@@ -761,9 +781,10 @@ impl Screen {
         self.collect_tiles();
     }
 
-    /// The color of a screen pixel, as pixel operations see it: the
-    /// cell's pixel graphics, or else its background (text isn't drawn
-    /// here, so it reads as background).
+    /// The color of a screen pixel, as pixel operations (`P;Copy`) see it:
+    /// the cell's pixel graphics, else its text as drawn (in the glyphs
+    /// the front end gives, see [`Screen::glyphs`]; blinking text shown,
+    /// the underline too), else its background.
     pub fn pixel_at(&self, x: usize, y: usize) -> crate::palette::Rgb {
         let (tw, th) = self.cell_px();
         let Some(cell) = self.cells.get((y / th) * self.cols + x / tw).filter(|_| x / tw < self.cols) else {
@@ -775,7 +796,14 @@ impl Screen {
                 return p & 0x00FF_FFFF;
             }
         }
-        cell.resolve_with(self.ice_colors, &self.look).1
+        let (fg, bg, _) = cell.resolve_with(self.ice_colors, &self.look);
+        let row = y % th;
+        let bits = if cell.flags & flags::UNDERLINE != 0 && row == th - 1 {
+            0xFF
+        } else {
+            (self.glyphs.unwrap_or(vga_glyph_row))(&self.look, self.look.font_for(cell), cell.ch, row, th)
+        };
+        if bits & (0x80 >> (x % tw)) != 0 { fg } else { bg }
     }
 
     /// Plain-text contents of a row, trailing blanks trimmed.

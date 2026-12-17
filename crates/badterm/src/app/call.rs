@@ -38,6 +38,9 @@ impl App {
         session.term.syncterm.cache_dir = Some(self.paths.bbs_cache.join(cache_folder(&session.entry)));
         session.term.download_dir = Some(downloads);
         session.term.fonts_dir = Some(self.paths.fonts.clone());
+        // Pixels copied from the screen (SyncTERM's P;Copy) hold its text
+        // as it is drawn.
+        session.term.screen.glyphs = Some(crate::render::Font::glyph_row);
         self.load_entry_font(&mut session);
         self.last_id += 1;
         let id = self.last_id;
