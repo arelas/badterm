@@ -160,6 +160,21 @@ The next things to do, in order.
 - [x] macOS builds back on (2026-12-12): the Mac runner was offline 2026-12-05 to 12-12, so 0.4.11 went out without a
       disk image; the macOS job is on again in `.forgejo/workflows/ci.yml`, and the next release has one
 
+## Done (1.2): the second round of the grand review
+
+All 72 of the first round's fixes used again and found to work; what the first
+round could not reach; and whole journeys a person takes. 46 findings, 45 fixed,
+each with a test that fails without it; the last is the owner's to decide
+(Alt-M off as a mute, so a door's looping music comes back). Testers ran
+behind a fence that lets BadTerm reach the machine it runs on only.
+See [CHANGELOG.md](CHANGELOG.md). Left for the owner:
+
+- [ ] Alt-M off: stop the sound (now), or mute it so a door's music returns
+- [ ] Ship `login.rhai` in the packages, or only link it (now linked)
+- [ ] A "SyncTERM keys" preset for the hotkeys
+- [ ] The website's logo file writes a line break after full rows (its
+      generator, site-next/tools/powerup.py)
+
 ## Done (1.1): the first round of the grand review
 
 Every feature of 1.0 used in a real window against servers of the kinds BBSes

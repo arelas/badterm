@@ -3,6 +3,104 @@
 What changed in each release, for the people who use BadTerm. The newest is
 first. Each release's section is also its release notes.
 
+## 1.2.0
+
+The second and last round of the grand review: every fix of 1.1 used again
+in a real window, what the first round could not reach, and whole journeys a
+person takes, from a SyncTERM user moving over to a first evening on a BBS.
+What it found, fixed, each with a test that fails without the fix:
+
+### Calls and file transfers
+
+- Two tabs downloading files of the same name at once both keep theirs; the
+  second is saved as "name (1).ext".
+- A file that cannot be saved (a folder that cannot be written, a name too
+  long) is skipped and the rest of a ZMODEM batch still arrives, with the BBS
+  back at its prompt; an upload file that cannot be read is skipped and the
+  others go.
+- Files whose names are not UTF-8 (old Latin-1 archives) can be uploaded
+  under their real names, and very long download names keep their
+  extension.
+- A very fast connection (a board on your LAN, a shell printing a huge file)
+  no longer fills memory: BadTerm reads only as far ahead as it shows, stays
+  near 35 MB, and Ctrl-C acts at once. With a modem speed emulated, the BBS
+  is slowed to it, as with a real modem.
+- Transfer errors give the reason first and the file's name, not its path,
+  and a 40-column status bar keeps "Esc cancels" during a transfer.
+
+### The screen and art
+
+- Art opened in the viewer (Alt-F, `badterm FILE`) or drawn with `--render`
+  shows as 16colo.rs and a BBS show it: old art no longer loses lines or rows
+  of its logo, and pieces pulled up a row sit where the artist put them.
+  Files whose writer put a line break after every full 80-column row show an
+  empty row after each, as everywhere else.
+- A board can set the speed its text arrives at, as in SyncTERM: an
+  animation marked for 2400 bps plays at that speed, and the status bar says
+  so.
+- A drag selection scrolls: hold the mouse above or below the text, or turn
+  the wheel while dragging, and copy a listing longer than the window in one
+  go.
+- `--render` takes its options anywhere on the command line, and a missing
+  output file is said, not written as an option's name.
+
+### Pictures and sound
+
+- A door's sound is not lost when the sound cache is full.
+- A goodbye tune a BBS plays as it hangs up is heard to the end, with its
+  screen, before the call is over (Alt-H still cuts it off).
+- A switch pressed several times (Alt-M, Alt-P, Alt-A) names the setting it
+  is on now, at once.
+- A sixel picture that claims to be far taller than what it draws no longer
+  scrolls the screen away.
+- RIP: in a text window that does not start at the left edge, long lines go
+  on at the window's edge; radio buttons and check boxes show what is chosen.
+- On Linux a bell set to "The system's" (from a Windows or Mac file) beeps.
+
+### Keys and the desktop
+
+- A damaged directory or settings file no longer writes its offending line
+  (which can be a password) into badterm.log or "Copy a report": the log
+  says the line's number and what is wrong, and only you can read it.
+- A Viewdata call starts with no cursor, as on a Prestel set and in
+  SyncTERM, so the arrows send Prestel's codes; a host that switches the
+  backspace mode (`CSI ? 67 l`) gets DEL from Backspace.
+- The status bar answers the key just pressed: a key pressed again says its
+  notice once, and a notice about something over is taken back.
+- The help screen names Alt-N and Alt-T on lines of their own, and Settings
+  shows each folder's own name with "(default)" after it.
+- Save as a theme refuses a built-in scheme's name, a theme that cannot be
+  imported says which line is wrong, and hotkeys given one key by hand keep
+  a key each.
+
+### The dialing directory
+
+- Pressing I finds SyncTERM's own list at the top of the picker, already
+  chosen. Ctrl-H shows or hides hidden folders in every file picker.
+- Exporting to a SyncTERM list and importing it back no longer adds copies.
+- After a quick connect, Y to "Keep this BBS?" opens the new entry's form, as
+  SyncTERM does, so its name and login can be filled in while remembered.
+- A script started with Alt-J at a Login: prompt answers it at once.
+- A change that could not be saved (a full disk, a folder that cannot be
+  written) is tried again until it is saved, and the exit question says if
+  it still is not.
+- A capture is complete on disk as soon as the board hangs up.
+- With two calls open, a notice from the other call names its tab.
+- Downloads go to ~/Downloads/BadTerm on a Linux system that names no
+  downloads folder, as the README always said.
+- `--import` and `--export` say when they find a damaged directory, and
+  where the original is kept.
+- A SyncTERM list date in the hour the clocks go back is read as SyncTERM
+  reads it; Ctrl-U clears the Port field; import messages count right and
+  say which entries were kept as they are.
+- BadTerm killed in the middle of a save leaves no temporary file behind.
+
+### Changes you may notice
+
+- Y to "Keep this BBS?" opens the entry's form (Esc keeps it as added).
+- The README lists the keys that differ from SyncTERM's (Alt-D is the
+  directory; download is Alt-G).
+
 ## 1.1.0
 
 The first of two rounds of a grand review of 1.0: every feature used as a
