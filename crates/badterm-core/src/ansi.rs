@@ -93,21 +93,22 @@ impl Encoding {
     /// Typed or pasted text as the remote expects it. A CR (Enter) becomes
     /// the system's own end of line.
     pub fn encode_text(self, text: &str) -> Vec<u8> {
+        use crate::cp437::encode_with;
         match self {
-            Encoding::Cp437 | Encoding::Avatar | Encoding::Rip | Encoding::Igs => cp437::encode(text),
+            Encoding::Cp437 | Encoding::Avatar | Encoding::Rip | Encoding::Igs => {
+                encode_with(text, cp437::to_send, Some(b'?'))
+            }
             // The Amiga's character set is ISO-8859-1.
-            Encoding::Skypix => text.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect(),
+            Encoding::Skypix => encode_with(text, |c| u8::try_from(c as u32).ok(), Some(b'?')),
             Encoding::Utf8 => text.as_bytes().to_vec(),
-            Encoding::Petscii | Encoding::C128 => text
-                .chars()
-                .filter_map(|c| if c == '\r' { Some(0x0D) } else { crate::petscii::encode_char(c) })
-                .collect(),
-            Encoding::Atascii => text
-                .chars()
-                .filter_map(|c| if c == '\r' { Some(0x9B) } else { crate::atascii::encode_char(c) })
-                .collect(),
-            Encoding::Viewdata => text.chars().filter_map(crate::viewdata::encode_char).collect(),
-            Encoding::Mode7 => text.chars().filter_map(crate::viewdata::beeb_encode_char).collect(),
+            Encoding::Petscii | Encoding::C128 => {
+                encode_with(text, |c| if c == '\r' { Some(0x0D) } else { crate::petscii::encode_char(c) }, None)
+            }
+            Encoding::Atascii => {
+                encode_with(text, |c| if c == '\r' { Some(0x9B) } else { crate::atascii::encode_char(c) }, None)
+            }
+            Encoding::Viewdata => encode_with(text, crate::viewdata::encode_char, None),
+            Encoding::Mode7 => encode_with(text, crate::viewdata::beeb_encode_char, None),
         }
     }
 }
@@ -1000,6 +1001,13 @@ impl Terminal {
                 let reply = format!("\x1b[={mode};{}$y", self.keys.state(mode));
                 return self.replies.extend_from_slice(reply.as_bytes());
             }
+            // The DEC ones (`CSI ? Ps $ p`): set, reset, or not known here.
+            if self.intermediate == b'$' && b == b'p' && self.private == b'?' {
+                let mode = self.params.first().copied().unwrap_or(0);
+                let known = self.dec_modes().into_iter().find(|m| m.0 == mode).map(|m| m.1).or(self.mouse.state(mode));
+                let state = known.map_or(0, |on| if on { 1 } else { 2 });
+                return self.replies.extend_from_slice(format!("\x1b[?{mode};{state}$y").as_bytes());
+            }
             log::debug!("unhandled CSI with intermediate {:?} {:?}", self.intermediate as char, b as char);
             return;
         }
@@ -1133,6 +1141,23 @@ impl Terminal {
         }
     }
 
+    /// The DEC private modes kept here, and which are set (the mouse's, and
+    /// they alone, are in [`crate::mouse`]).
+    fn dec_modes(&self) -> [(u32, bool); 9] {
+        let (s, l) = (&self.screen, &self.screen.look);
+        [
+            (7, s.autowrap),
+            (25, s.cursor_visible),
+            (31, l.bright_font),
+            (32, l.bright_plain),
+            (33, s.ice_colors),
+            (34, l.blink_font),
+            (35, l.blink_steady),
+            (80, self.sixel_display_mode),
+            (2004, self.bracketed_paste),
+        ]
+    }
+
     /// CTerm's state reports (`CSI = Ps n`).
     fn cterm_report(&mut self) {
         let reply = match self.params.first().copied().unwrap_or(1) {
@@ -1144,20 +1169,7 @@ impl Terminal {
             }
             // The DEC modes that are set.
             2 => {
-                let s = &self.screen;
-                let l = &s.look;
-                let set = [
-                    (7, s.autowrap),
-                    (25, s.cursor_visible),
-                    (31, l.bright_font),
-                    (32, l.bright_plain),
-                    (33, s.ice_colors),
-                    (34, l.blink_font),
-                    (35, l.blink_steady),
-                    (80, self.sixel_display_mode),
-                    (2004, self.bracketed_paste),
-                ];
-                let mut modes: Vec<String> = set.iter().filter(|m| m.1).map(|m| m.0.to_string()).collect();
+                let mut modes: Vec<String> = self.dec_modes().iter().filter(|m| m.1).map(|m| m.0.to_string()).collect();
                 modes.extend(self.mouse.set_modes().iter().map(|m| m.to_string()));
                 format!("\x1b[=2;{}n", modes.join(";"))
             }
@@ -1641,6 +1653,18 @@ mod tests {
     }
 
     #[test]
+    fn text_from_the_web_pastes_as_text() {
+        let text = "\u{201C}It\u{2019}s\u{201D} \u{2026}";
+        assert_eq!(term().paste(text), b"\"It's\" ...");
+        // CP1251 has the quotes; a C64 has none of them.
+        let mut t = term();
+        t.screen.look.fonts[0] = 1;
+        assert_eq!(t.paste(text), b"\x93It\x92s\x94 \x85");
+        assert!(Encoding::Petscii.encode_text(text).ends_with(b" ..."));
+        assert_eq!(Encoding::Utf8.encode_text(text), text.as_bytes());
+    }
+
+    #[test]
     fn bracketed_paste() {
         let mut t = term();
         assert_eq!(t.paste("hi\r"), b"hi\r");
@@ -1654,11 +1678,26 @@ mod tests {
     fn mouse_modes() {
         let mut t = term();
         t.feed(b"\x1b[?1003h\x1b[?1006h");
-        assert!(t.mouse.any && t.mouse.sgr && t.mouse.tracking());
+        assert!(t.mouse.tracking());
         t.feed(b"\x1b[=2n");
         assert_eq!(t.take_replies(), b"\x1b[=2;7;25;1003;1006n");
         t.feed(b"\x1b[?1003l\x1b[?1006l");
         assert!(!t.mouse.tracking());
+    }
+
+    /// DECRQM, as Synchronet asks at every connect.
+    #[test]
+    fn the_bbs_asks_whether_a_mode_is_set() {
+        let mut t = term();
+        let mut asked = |what: &[u8]| {
+            t.feed(what);
+            String::from_utf8(t.take_replies()).unwrap()
+        };
+        assert_eq!(asked(b"\x1b[?1000$p"), "\x1b[?1000;2$y");
+        assert_eq!(asked(b"\x1b[?1000h\x1b[?1000$p"), "\x1b[?1000;1$y");
+        assert_eq!(asked(b"\x1b[?2004$p"), "\x1b[?2004;2$y");
+        assert_eq!(asked(b"\x1b[?2004h\x1b[?2004$p"), "\x1b[?2004;1$y");
+        assert_eq!(asked(b"\x1b[?7$p\x1b[?1049$p"), "\x1b[?7;1$y\x1b[?1049;0$y");
     }
 
     #[test]
