@@ -1016,9 +1016,9 @@ impl DialerUi {
     }
 
     fn merge(&mut self, list: Imported, own: bool, dir: &mut Directory) -> Action {
-        let (left_out, with_own) = (list.left_out.clone(), list.with_own_in(dir));
+        let (left_out, with_own, differs) = (list.left_out.clone(), list.with_own_in(dir), list.differing_in(dir, own));
         let done = dir.merge(list.entries(own), own);
-        let msg = import_message(&done, dir, &left_out, if own { 0 } else { with_own });
+        let msg = import_message(&done, dir, &left_out, if own { 0 } else { with_own }, &differs);
         self.mode = Mode::Imported(msg, done);
         Action::Changed
     }
@@ -1516,8 +1516,15 @@ fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
 }
 
 /// What an import did, in a few words: how many came, the group they are in,
-/// what was left out and why.
-pub fn import_message(done: &Merged, dir: &Directory, left_out: &[(String, String)], dropped: usize) -> String {
+/// what was left out and why. `differs`: the entries here already that the
+/// list says other things of, which are kept as they are.
+pub fn import_message(
+    done: &Merged,
+    dir: &Directory,
+    left_out: &[(String, String)],
+    dropped: usize,
+    differs: &[String],
+) -> String {
     let added = done.added.len();
     let new = if added == 1 { "1 new entry".to_string() } else { format!("{added} new entries") };
     let mut msg = match done.present.len() {
@@ -1542,6 +1549,25 @@ pub fn import_message(done: &Merged, dir: &Directory, left_out: &[(String, Strin
     if let [first, rest @ ..] = left_out {
         let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
         msg.push_str(&format!(" Left out, as BadTerm cannot call it: {} ({}){more}.", first.0, first.1));
+    }
+    // What the list says that did not come in, or came in beside what was
+    // here (a board moved, or renamed): the import changes no entry's own.
+    let some = |names: &[String]| match names {
+        [one] => (one.clone(), true),
+        [first, rest @ ..] => (format!("{first} and {} more", rest.len()), false),
+        [] => (String::new(), true),
+    };
+    if !differs.is_empty() {
+        let (who, one) = some(differs);
+        let is = if one { "is kept as it is" } else { "are kept as they are" };
+        msg.push_str(&format!(" {who} {is} here, though the list says otherwise."));
+    }
+    if !done.beside.is_empty() {
+        let (who, one) = some(&done.beside);
+        msg.push_str(&match one {
+            true => format!(" {who} was added beside one here by that name or at that address."),
+            false => format!(" {who} were added beside ones here by those names or at those addresses."),
+        });
     }
     msg
 }
@@ -2012,6 +2038,27 @@ mod tests {
         let Mode::Imported(msg, _) = &ui.mode else { panic!() };
         assert_eq!(msg, "Imported 1 new entry. It is in the group \"solo\" (G).");
         std::fs::remove_dir_all(&files).unwrap();
+    }
+
+    /// What an import kept as it was, and what it added beside a board that
+    /// was here, in the singular and the plural.
+    #[test]
+    fn an_import_says_what_it_kept_and_added_beside() {
+        let d = dir();
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let one = Merged { present: names(&["A"]), beside: names(&["B"]), ..Merged::default() };
+        assert_eq!(
+            import_message(&one, &d, &[], 0, &names(&["A"])),
+            "Imported 0 new entries (1 already present). A is kept as it is here, though the list says otherwise. B \
+             was added beside one here by that name or at that address."
+        );
+        let more = Merged { present: names(&["A", "D", "E"]), beside: names(&["B", "C"]), ..Merged::default() };
+        assert_eq!(
+            import_message(&more, &d, &[], 0, &names(&["A", "D", "E"])),
+            "Imported 0 new entries (3 already present). A and 2 more are kept as they are here, though the list \
+             says otherwise. B and 1 more were added beside ones here by those names or at those addresses."
+        );
+        assert_eq!(import_message(&Merged::default(), &d, &[], 0, &[]), "Imported 0 new entries.");
     }
 
     /// A thousand boards from a list: in a group of their own, and gone

@@ -1211,11 +1211,11 @@ pub fn import_into_directory(paths: &Paths, file: &std::path::Path, own: bool) -
 fn import_with(paths: &Paths, file: &std::path::Path, own: bool, store: &dyn Store) -> Result<String> {
     let (mut dir_file, mut dir) = directory_for_command(paths)?;
     let list = dialer::import(file)?;
-    let (left_out, with_own) = (list.left_out.clone(), list.with_own_in(&dir));
+    let (left_out, with_own, differs) = (list.left_out.clone(), list.with_own_in(&dir), list.differing_in(&dir, own));
     let done = dir.merge(list.entries(own), own);
     let keychain = secrets::migrate(&mut dir, store);
     dir_file.save(&mut dir).context("saving the dialing directory")?;
-    let mut msg = dialer_ui::import_message(&done, &dir, &left_out, if own { 0 } else { with_own });
+    let mut msg = dialer_ui::import_message(&done, &dir, &left_out, if own { 0 } else { with_own }, &differs);
     if !own && with_own > 0 {
         msg.push_str(" If the list is your own, --mine keeps it.");
     }

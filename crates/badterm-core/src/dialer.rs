@@ -850,8 +850,16 @@ impl Directory {
     /// and scripts, where the entry has nothing.
     pub fn merge(&mut self, new: Vec<Entry>, own: bool) -> Merged {
         let mut done = Merged::default();
+        let had = self.entries.len();
         for e in new {
             let Some(at) = self.entries.iter().position(|x| x.is_also(&e)) else {
+                // A board here by that name, or this one under another: the
+                // list may have moved it, or named it anew.
+                let account = |x: &Entry| e.username.is_empty() || x.username.eq_ignore_ascii_case(&e.username);
+                let near = |x: &Entry| same_name(&x.name, &e.name) || x.same_system(&e) && account(x);
+                if self.entries[..had].iter().any(near) {
+                    done.beside.push(e.name.clone());
+                }
                 done.added.push(self.add(e));
                 continue;
             };
@@ -893,6 +901,9 @@ pub struct Merged {
     pub present: Vec<String>,
     /// Those of them that got something from the list, as they were before.
     pub changed: Vec<Entry>,
+    /// The names of the new ones beside a board that was here by that name,
+    /// or at that address under another.
+    pub beside: Vec<String>,
 }
 
 #[cfg(test)]

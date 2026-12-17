@@ -55,6 +55,9 @@ pub struct Imported {
     /// Entries that are of no use here, by name, with what they are
     /// ("Shell", "Serial").
     pub left_out: LeftOut,
+    /// It is BadTerm's own TOML or JSON, which has every setting of an
+    /// entry.
+    whole: bool,
 }
 
 impl Imported {
@@ -77,6 +80,37 @@ impl Imported {
             }
         };
         self.entries.iter().filter(|e| **e != e.without_own() && counts(e)).count()
+    }
+
+    /// The names of its entries that are here already, in `dir`, of which
+    /// it says other things than the directory does (a comment, a setting;
+    /// not calls or passwords): the import keeps them as they are here.
+    /// Known of BadTerm's own lists, which have every setting. `own`: as
+    /// for [`Imported::entries`].
+    pub fn differing_in(&self, dir: &Directory, own: bool) -> Vec<String> {
+        if !self.whole {
+            return Vec::new();
+        }
+        let settings = |e: &Entry| Entry {
+            id: String::new(),
+            calls: 0,
+            last_connected: None,
+            added: None,
+            password: String::new(),
+            system_password: String::new(),
+            keychain: false,
+            system_keychain: false,
+            ..if own { e.clone() } else { e.without_own() }
+        };
+        let differs = |e: &Entry| {
+            let here = dir.entries.iter().find(|x| x.is_also(e))?;
+            let mut taken = here.clone();
+            if own {
+                taken.take_own(e);
+            }
+            (settings(&taken) != settings(e)).then(|| e.name.clone())
+        };
+        self.entries.iter().filter_map(differs).collect()
     }
 
     /// The entries. `own`: the list is the user's, who may say all that
@@ -153,7 +187,7 @@ pub fn import(path: &Path) -> Result<Imported> {
     if !own_format {
         entries.iter_mut().filter(|e| e.group.is_empty()).for_each(|e| e.group.clone_from(&group));
     }
-    Ok(Imported { entries, left_out })
+    Ok(Imported { entries, left_out, whole: own_format })
 }
 
 const KNOWN: &str = "SyncTERM's .lst, NetRunner's .phn, icy_term's phonebook.toml, Qodem's fonebook.txt, MagiTerm's \
@@ -943,6 +977,44 @@ mod tests {
         let others =
             [board("Home BBS (2)", "telnet://elsewhere.example"), board("??? Plain", "telnet://plain.example")];
         assert_eq!(directory.merge(others.to_vec(), true).added.len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One's own export, edited by hand and imported back: an entry here
+    /// that it says other things of is kept as it is here, and said to be;
+    /// one moved to another port, or renamed, comes in beside the one here,
+    /// and is said to. Calls made since the export are no difference.
+    #[test]
+    fn an_edited_export_says_what_it_did_not_change() {
+        let dir = std::env::temp_dir().join(format!("badterm-edited-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let board = |name: &str, address: &str| Entry { name: name.into(), ..Entry::from_address(address).unwrap() };
+        let mut d = Directory::default();
+        let boards = [
+            board("One", "telnet://one.example"),
+            board("Two", "two.example:2323"),
+            board("Three", "ssh://three.example"),
+        ];
+        d.merge(boards.to_vec(), true);
+        let file = dir.join("mine.toml");
+        export(&file, &d.entries, false).unwrap();
+        assert!(import(&file).unwrap().differing_in(&d, false).is_empty());
+        d.entries.iter_mut().for_each(|e| e.calls = 5);
+        let text = fs::read_to_string(&file).unwrap();
+        let edited = text
+            .replacen("name = \"One\"", "name = \"One\"\ncomment = \"edited\"", 1)
+            .replace("port = 2323", "port = 2424")
+            .replace("name = \"Three\"", "name = \"3\"");
+        fs::write(&file, edited).unwrap();
+        let list = import(&file).unwrap();
+        assert_eq!(list.differing_in(&d, true), ["One"]);
+        let done = d.merge(list.entries(true), true);
+        assert_eq!((done.added.len(), done.beside.as_slice()), (2, ["3".to_string(), "Two".to_string()].as_slice()));
+        assert_eq!(d.entries.iter().find(|e| e.name == "One").unwrap().comment, "", "kept as it was");
+        // Another program's list says only some of it: nothing is known.
+        export(&dir.join("mine.csv"), &d.entries, false).unwrap();
+        assert!(import(&dir.join("mine.csv")).unwrap().differing_in(&d, true).is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 
