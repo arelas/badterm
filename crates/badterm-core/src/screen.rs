@@ -132,6 +132,11 @@ pub struct LoadedFont {
 /// CTerm's built-in fonts are 0-42; loaded ones go in the slots after.
 pub const FIRST_LOADABLE_FONT: u8 = 43;
 
+/// The most memory pictures in the scrollback may take: past it, the
+/// oldest lines lose their pictures (their text stays) down to half of it.
+/// A film or slide show played in sixel would otherwise keep every frame.
+pub const MAX_TILE_BYTES: usize = 64 << 20;
+
 /// The slot a directory entry's own font file goes in.
 pub const ENTRY_FONT: u8 = 255;
 
@@ -255,6 +260,9 @@ pub struct Screen {
     /// Whether a reset leaves iCE colors on: the entry's choice.
     pub base_ice: bool,
     scrollback: VecDeque<Vec<Cell>>,
+    /// Which scrollback lines show any pictures, so looking for the tiles
+    /// in use skips the (many) lines of text.
+    scrollback_pictured: VecDeque<bool>,
     scrollback_limit: usize,
     /// The pixel graphics cells show (see [`Cell::tile`]).
     pub tiles: Tiles,
@@ -282,6 +290,7 @@ impl Screen {
             base_font: 0,
             base_ice: false,
             scrollback: VecDeque::new(),
+            scrollback_pictured: VecDeque::new(),
             scrollback_limit,
             tiles: Tiles::default(),
         }
@@ -318,6 +327,7 @@ impl Screen {
 
     pub fn clear_scrollback(&mut self) {
         self.scrollback.clear();
+        self.scrollback_pictured.clear();
     }
 
     /// Full reset (RIS): clears the screen and modes but keeps scrollback.
@@ -466,7 +476,9 @@ impl Screen {
         }
         if self.scrollback.len() >= self.scrollback_limit {
             self.scrollback.pop_front();
+            self.scrollback_pictured.pop_front();
         }
+        self.scrollback_pictured.push_back(line.iter().any(|c| c.tile != 0));
         self.scrollback.push_back(line);
     }
 
@@ -708,14 +720,45 @@ impl Screen {
                     continue;
                 }
                 if self.tiles.full() {
-                    let mut used = std::collections::HashSet::new();
-                    used.extend(self.cells.iter().map(|c| c.tile));
-                    used.extend(self.scrollback.iter().flatten().map(|c| c.tile));
-                    self.tiles.collect(&used);
+                    self.collect_tiles();
                 }
                 self.cells[idx].tile = self.tiles.add(Tile { width: tw, height: th, pixels: px.into() });
             }
         }
+        self.limit_tiles();
+    }
+
+    /// Free the tiles no cell shows, on the screen or in the scrollback.
+    fn collect_tiles(&mut self) {
+        let mut used = std::collections::HashSet::new();
+        used.extend(self.cells.iter().map(|c| c.tile));
+        let pictured = self.scrollback.iter().zip(&self.scrollback_pictured).filter(|(_, p)| **p);
+        used.extend(pictured.flat_map(|(line, _)| line.iter().map(|c| c.tile)));
+        self.tiles.collect(&used);
+    }
+
+    /// Past MAX_TILE_BYTES, the oldest scrollback lines lose their
+    /// pictures (their text stays), down to half of it.
+    fn limit_tiles(&mut self) {
+        if self.tiles.bytes <= MAX_TILE_BYTES {
+            return;
+        }
+        self.collect_tiles();
+        let mut left = self.tiles.bytes;
+        for (line, pictured) in self.scrollback.iter_mut().zip(self.scrollback_pictured.iter_mut()) {
+            if left <= MAX_TILE_BYTES / 2 {
+                break;
+            }
+            if !*pictured {
+                continue;
+            }
+            for cell in line.iter_mut().filter(|c| c.tile != 0) {
+                left = left.saturating_sub(self.tiles.get(cell.tile).map_or(0, Tile::bytes));
+                cell.tile = 0;
+            }
+            *pictured = false;
+        }
+        self.collect_tiles();
     }
 
     /// The color of a screen pixel, as pixel operations see it: the
@@ -816,6 +859,13 @@ pub struct Tile {
     pub pixels: Box<[u32]>,
 }
 
+impl Tile {
+    /// The memory its pixels take.
+    pub fn bytes(&self) -> usize {
+        self.pixels.len() * std::mem::size_of::<u32>()
+    }
+}
+
 /// The tiles the screen's cells (and scrollback) show, by ID. Ones no cell
 /// shows any more are reused once there are many.
 #[derive(Debug, Default)]
@@ -824,11 +874,19 @@ pub struct Tiles {
     free: Vec<u32>,
     /// Look for unused tiles once there are this many.
     next_collect: usize,
+    /// The memory the tiles kept take.
+    bytes: usize,
 }
 
 impl Tiles {
     pub fn get(&self, id: u32) -> Option<&Tile> {
         id.checked_sub(1).and_then(|i| self.store.get(i as usize)).and_then(|t| t.as_ref())
+    }
+
+    /// The memory the tiles kept take, those no cell shows any more and
+    /// not yet freed included.
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     fn full(&self) -> bool {
@@ -841,7 +899,7 @@ impl Tiles {
         for (i, t) in self.store.iter_mut().enumerate() {
             let id = i as u32 + 1;
             if !used.contains(&id) {
-                *t = None;
+                self.bytes -= t.take().map_or(0, |t| t.bytes());
                 self.free.push(id);
             }
         }
@@ -849,6 +907,7 @@ impl Tiles {
     }
 
     fn add(&mut self, tile: Tile) -> u32 {
+        self.bytes += tile.bytes();
         match self.free.pop() {
             Some(id) => {
                 self.store[id as usize - 1] = Some(tile);

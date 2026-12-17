@@ -1646,6 +1646,29 @@ mod tests {
     }
 
     #[test]
+    fn pictures_in_the_scrollback_are_kept_within_a_limit() {
+        // A slide show: a full-screen picture, the screen cleared between
+        // them, each kept in the scrollback (a megabyte each).
+        let mut frame = String::from("\x1b[H\x1bP0;1q\"1;1;640;384#1;2;100;0;0");
+        frame += &"!640~-".repeat(64);
+        frame += "\x1b\\";
+        let mut t = Terminal::new(80, 25, 10_000);
+        t.feed(b"some text\r\n");
+        for _ in 0..100 {
+            t.feed(b"\x1b[2J");
+            t.feed(frame.as_bytes());
+        }
+        assert!(t.screen.tiles.bytes() <= crate::screen::MAX_TILE_BYTES, "{}", t.screen.tiles.bytes());
+        // The newest pictures are kept, the last screen whole; the oldest
+        // lines lost theirs, and kept their text.
+        assert!((0..24).all(|y| t.screen.row(y).iter().all(|c| t.screen.tiles.get(c.tile).is_some())));
+        let newest = t.screen.scrollback_line(t.screen.scrollback_len() - 1);
+        assert!(newest.iter().all(|c| t.screen.tiles.get(c.tile).is_some()));
+        assert_eq!(Screen::row_text(t.screen.scrollback_line(0)), "some text");
+        assert!(t.screen.scrollback_line(1).iter().all(|c| c.tile == 0));
+    }
+
+    #[test]
     fn sixel_pictures_scroll_the_screen() {
         let mut t = term();
         t.feed(b"\x1b[25;1HX\x1bPq\"1;1;8;32\x1b\\");
