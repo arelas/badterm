@@ -338,6 +338,9 @@ pub struct Screen {
     saved: Option<SavedCursor>,
     scroll_top: usize,
     scroll_bottom: usize,
+    /// Where a line starts: the column a line that wraps goes on in, and a
+    /// carriage return goes back to. 0, or a RIP text window's left edge.
+    pub left_edge: usize,
     pub autowrap: bool,
     /// DECOM (`CSI ? 6 h`): positions count from the scrolling region's
     /// top, and stay in it.
@@ -405,6 +408,7 @@ impl Screen {
             saved: None,
             scroll_top: 0,
             scroll_bottom: rows - 1,
+            left_edge: 0,
             autowrap: true,
             origin: false,
             cursor_visible: true,
@@ -467,6 +471,7 @@ impl Screen {
         self.saved = None;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
+        self.left_edge = 0;
         self.autowrap = true;
         self.origin = false;
         self.tab_stops = default_tab_stops(self.cols);
@@ -555,7 +560,7 @@ impl Screen {
     pub fn put(&mut self, ch: u8) {
         if self.pending_wrap {
             self.pending_wrap = false;
-            self.x = 0;
+            self.x = self.line_start();
             self.line_feed();
         }
         let idx = self.y * self.cols + self.x;
@@ -564,12 +569,17 @@ impl Screen {
             self.x += 1;
         } else if self.autowrap {
             if self.wrap == Wrap::Immediate {
-                self.x = 0;
+                self.x = self.line_start();
                 self.line_feed();
             } else {
                 self.pending_wrap = true;
             }
         }
+    }
+
+    /// The column a line starts in (see [`Screen::left_edge`]).
+    fn line_start(&self) -> usize {
+        self.left_edge.min(self.cols - 1)
     }
 
     /// Where the glyph just written is, the cursor having moved on from it
@@ -587,7 +597,7 @@ impl Screen {
     /// document the wrap is done first; in VT mode it is dropped.
     fn settle(&mut self) {
         if std::mem::take(&mut self.pending_wrap) && self.wrap == Wrap::Document {
-            self.x = 0;
+            self.x = self.line_start();
             self.line_feed();
         }
     }
@@ -601,7 +611,7 @@ impl Screen {
     }
 
     pub fn carriage_return(&mut self) {
-        self.x = 0;
+        self.x = self.line_start();
         self.pending_wrap = false;
     }
 
@@ -609,7 +619,7 @@ impl Screen {
     /// document, a line feed after a full row takes the place of the wrap.
     pub fn line_feed(&mut self) {
         if std::mem::take(&mut self.pending_wrap) && self.wrap == Wrap::Document {
-            self.x = 0;
+            self.x = self.line_start();
         }
         if self.y == self.scroll_bottom {
             self.scroll_up(1);
@@ -641,7 +651,7 @@ impl Screen {
         match (self.x + 1..self.cols).find(|&x| self.tab_stops[x]) {
             Some(x) => self.x = x,
             None => {
-                self.x = 0;
+                self.x = self.line_start();
                 self.line_feed();
             }
         }

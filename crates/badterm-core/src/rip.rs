@@ -491,6 +491,7 @@ impl Rip {
                     // sends.
                     self.text_window = (0, 0, COLS - 1, ROWS - 1);
                     s.set_scroll_region(0, s.rows() - 1);
+                    s.left_edge = 0;
                     self.action(s, "ETW");
                 }
                 r.text
@@ -817,12 +818,17 @@ impl Rip {
         let mut a = Args(args);
         match (level, op) {
             (0, b'w') => {
-                let (x0, y0, x1, y1) = (a.n2(), a.n2(), a.n2(), a.n2());
+                let (x0, y0, x1, y1, wrap) = (a.n2(), a.n2(), a.n2(), a.n2(), a.n1());
                 // All four 0: no text window, and text is not shown at all.
                 self.text_hidden = (x0, y0, x1, y1) == (0, 0, 0, 0);
-                if self.text_hidden {
+                // A wrap that is neither 0 nor 1 leaves the window as it
+                // was, as in SyncTERM.
+                if self.text_hidden || wrap > 1 {
                     return;
                 }
+                // Wrap 0: a line longer than the window is cut off, not
+                // wrapped (SyncTERM turns autowrap off).
+                s.autowrap = wrap == 1;
                 // The corners come from the BBS: the first is clipped to the
                 // screen before the second is held to it, as SyncTERM does.
                 let (x0, y0) = (x0.min(COLS - 1), y0.min(ROWS - 1));
@@ -832,6 +838,8 @@ impl Rip {
                     return;
                 }
                 self.text_window = (x0, y0, x1, y1);
+                // A line that wraps goes on at the window's left edge.
+                s.left_edge = x0;
                 s.set_scroll_region(self.text_window.1, self.text_window.3);
                 s.move_to(self.text_window.0, self.text_window.1);
             }
@@ -1184,6 +1192,7 @@ impl Rip {
             ..Rip::default()
         };
         s.set_scroll_region(0, s.rows() - 1);
+        (s.left_edge, s.autowrap) = (0, true);
         s.erase_display(2);
         s.move_to(0, 0);
     }
@@ -2107,6 +2116,33 @@ mod tests {
         assert_eq!(Screen::row_text(t.screen.row(6)), "          def");
         // The same window again left the cursor where it was.
         assert_eq!(Screen::row_text(t.screen.row(7)), "          x");
+    }
+
+    /// RIP_TEXT_WINDOW's wrap: a line longer than the window goes on in
+    /// the window's next line, from its left edge (as SyncTERM makes the
+    /// window the terminal's margins); with wrap 0 it is cut off at the
+    /// edge. Text outside the window would be over the picture.
+    #[test]
+    fn a_line_wraps_inside_the_text_window() {
+        let digits = b"0123456789".repeat(6);
+        let mut t = term(b"!|w140U271610\r\n");
+        t.feed(&digits);
+        t.feed(b"|wrapped\r\nnext\r\n");
+        let row = |t: &Terminal, y: usize| Screen::row_text(t.screen.row(y));
+        let pad = " ".repeat(40);
+        assert_eq!(row(&t, 30), format!("{pad}{}", String::from_utf8_lossy(&digits[..40])));
+        assert_eq!(row(&t, 31), format!("{pad}{}|wrapped", String::from_utf8_lossy(&digits[40..])));
+        assert_eq!(row(&t, 32), format!("{pad}next"));
+        // Wrap 0: cut off at the window's right edge, the cursor held there.
+        let mut t = term(b"!|w140U271600\r\n");
+        t.feed(&digits);
+        t.feed(b"!\r\nnext");
+        assert_eq!(row(&t, 30), format!("{pad}{}!", String::from_utf8_lossy(&digits[..39])));
+        assert_eq!(row(&t, 31), format!("{pad}next"));
+        // A reset makes the whole screen the window again, wrapping.
+        t.feed(b"\r\n!|*\r\n");
+        t.feed(&b"x".repeat(90));
+        assert_eq!(row(&t, 1), "x".repeat(10));
     }
 
     #[test]
