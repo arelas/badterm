@@ -384,6 +384,17 @@ impl Entry {
         self.extra.0.retain(|k, _| was.get(k) == is.get(k));
     }
 
+    /// This entry, with what was changed from `before` to `after` and the
+    /// rest of it as it is: an edit made of the entry as it was when its
+    /// form opened, put in after another BadTerm has changed (or called) it
+    /// meanwhile.
+    pub fn with_changes(&self, before: &Entry, after: &Entry) -> Entry {
+        let known = |e: &Entry| Entry { extra: Extra::default(), ..e.clone() }.to_table();
+        let mut table = known(self);
+        files::put_changes(&mut table, &known(before), &known(after));
+        Entry { extra: self.extra.clone(), ..Entry::from_table(table) }
+    }
+
     /// What the entry would be from a list of somebody else's. Where files
     /// go on this computer, what is read from it and what runs on it are not
     /// theirs to say, nor is what this BadTerm cannot judge.
@@ -1078,6 +1089,28 @@ mod tests {
         let gone = d.unmerge(&done);
         assert_eq!(gone.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["New"]);
         assert_eq!(d, before);
+    }
+
+    /// An edit lands on the entry as it is by then, setting by setting.
+    #[test]
+    fn an_edit_keeps_what_changed_meanwhile() {
+        let opened = Entry { name: "A".into(), host: "a.example".into(), added: Some(5), ..Entry::default() };
+        let edited = Entry { username: "fromA".into(), ..opened.clone() };
+        let now = Entry {
+            comment: "B-comment".into(),
+            calls: 1,
+            last_connected: Some(9),
+            pinned: true,
+            extra: Extra([("proxy".to_string(), Value::from("socks5://p"))].into_iter().collect()),
+            ..opened.clone()
+        };
+        let got = now.with_changes(&opened, &edited);
+        assert_eq!(got, Entry { username: "fromA".into(), ..now.clone() });
+        // Nothing changed is the entry as it is.
+        assert_eq!(now.with_changes(&opened, &opened), now);
+        // A setting changed in both is the edit's.
+        let edited = Entry { comment: "A-comment".into(), ..opened.clone() };
+        assert_eq!(now.with_changes(&opened, &edited).comment, "A-comment");
     }
 
     /// What a newer BadTerm writes: a protocol, a setting and a whole table

@@ -585,10 +585,14 @@ impl DialerUi {
             Mode::Edit(form) => match key {
                 Key::Escape => self.mode = Mode::List,
                 Key::Enter => match form.to_entry() {
-                    Ok(e) => {
+                    Ok(mut e) => {
                         // (Removed meanwhile by another BadTerm: it is new again.)
                         let at = form.id.as_deref().and_then(|id| dir.position(id));
                         if let Some(old) = at.map(|i| dir.entries[i].clone()) {
+                            // What the form changed, on the entry as it is now:
+                            // another BadTerm may have changed or called it
+                            // since the form opened.
+                            e = old.with_changes(&form.base, &e);
                             // A password that moved (new user or address) or
                             // was cleared leaves the keychain.
                             let moved = secrets::account(&old) != secrets::account(&e);
@@ -1588,6 +1592,38 @@ mod tests {
         assert!(d.entries[0].pinned && d.entries[0].host == "beta.example.org");
         // The selection follows the entry.
         assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Connect(0)));
+    }
+
+    /// Another BadTerm changes an entry, and calls it, while its form is
+    /// open here: Enter puts in what the form changed and keeps the rest.
+    #[test]
+    fn an_open_form_keeps_what_changed_meanwhile() {
+        let (mut ui, mut d) = (DialerUi::new(PathBuf::new(), Rc::new(Memory::default())), dir());
+        key(&mut ui, &mut d, Key::Char('e'));
+        let Mode::Edit(form) = &mut ui.mode else { panic!() };
+        form.focus = F_USER;
+        let host = d.entries[0].host.clone();
+        // As a refresh from the other window brings it in.
+        let e = &mut d.entries[0];
+        (e.comment, e.calls, e.last_connected, e.pinned) = ("B-comment".into(), 1, Some(1_797_514_534), true);
+        for c in "fromA".chars() {
+            key(&mut ui, &mut d, Key::Char(c));
+        }
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Changed));
+        let e = d.entries.iter().find(|e| e.host == host).unwrap();
+        assert_eq!(
+            (e.username.as_str(), e.comment.as_str(), e.calls, e.last_connected, e.pinned),
+            ("fromA", "B-comment", 1, Some(1_797_514_534), true)
+        );
+        // Opened and left as it was, Enter changes nothing.
+        let before = d.clone();
+        key(&mut ui, &mut d, Key::Char('e'));
+        d.entries[0].calls = 2;
+        let mut want = d.clone();
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Changed));
+        want.sort();
+        assert_eq!(d, want);
+        assert_ne!(d, before);
     }
 
     /// An entry can offer the SSH agent's keys; it doesn't unless told.
