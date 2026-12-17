@@ -87,8 +87,16 @@ fonts and colors of a host terminal.
 - **CP437 and UTF-8** sessions, switchable per entry or live with `Alt-E`
 - **RIPscrip** graphics, for RIPterm-era BBSes (set the entry's emulation
   to RIPscrip): the 640x350 EGA scenes of lines, shapes, fills, patterns
-  and text, with the 80x43 text screen over them, and clickable buttons and
-  mouse areas that send their commands. BadTerm answers the BBS's RIP
+  and text, drawn pixel for pixel as Borland's BGI drew them, with the
+  80x43 text screen over them, and clickable buttons and mouse areas that
+  send their commands. RIP's ten stroked fonts are Borland's and do not
+  come with BadTerm: copy their `.CHR` files (`TRIP.CHR`, `LITT.CHR` and
+  the rest, from any Borland compiler) into the `fonts` folder
+  (`badterm --paths`); without them, that text is drawn in the 8x8 font at
+  about their size, and a title an artist filled in may fill wrongly. RIP
+  support is partial: buttons are drawn in one style (no icon, chisel or
+  sunken buttons, no hot keys), the text window has no right edge, and
+  RIPterm's own icons are not built in. BadTerm answers the BBS's RIP
   query (`ESC [ !`), so the BBS knows to send them. Icons and scene
   files are kept in the BBS's folder of its file cache (or found in the
   downloads), and the BBS can ask whether you have them. RIP's own file

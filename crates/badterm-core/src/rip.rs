@@ -8,12 +8,13 @@
 //! "MegaNums". A backslash at the end of a line continues it on the next;
 //! `\|`, `\\` and `\!` are literal characters in text.
 //!
-//! Drawing follows the Borland BGI the format was built on: colors are
-//! indices into a 16-entry palette of the EGA's 64 colors, lines have a
-//! style and thickness, areas are filled with one of BGI's patterns, and
-//! circles are corrected for the EGA's tall pixels. Text uses the 8x8 font,
-//! scaled up for larger sizes; BGI's vector fonts (Borland's own files) are
-//! drawn in it too.
+//! Drawing follows the Borland BGI the format was built on, pixel for
+//! pixel (see [`bgi`]): colors are indices into a 16-entry palette of the
+//! EGA's 64 colors, lines have a style and thickness, areas are filled with
+//! one of BGI's patterns, and circles are corrected for the EGA's tall
+//! pixels. Text uses the 8x8 font, scaled up for larger sizes; BGI's ten
+//! stroked fonts are Borland's files, read from the user's fonts folder
+//! (see [`font`]), or else drawn in the 8x8 font at about their size.
 //!
 //! Icons (`1I`, `1W`), scenes (`1R`) and file queries (`1F`) use the
 //! BBS's own folder, `RIP` in its file cache, as SyncTERM does; icons and
@@ -30,12 +31,17 @@
 //! [`BlockTransfer`]): files come to (and go from) the RIP folder.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::palette::Rgb;
 use crate::screen::{Cell, Screen};
 
 pub const WIDTH: usize = 640;
 pub const HEIGHT: usize = 350;
+
+mod bgi;
+mod font;
+use font::StrokeFont;
 /// The text screen over the canvas: 80x43 in the 8x8 font.
 pub const COLS: usize = 80;
 pub const ROWS: usize = 43;
@@ -58,6 +64,8 @@ pub struct Io<'a> {
     pub cache: Option<&'a Path>,
     /// Where downloads go, also searched for icons and scenes.
     pub downloads: Option<&'a Path>,
+    /// The user's fonts: BGI's stroked fonts are looked for there.
+    pub fonts: Option<&'a Path>,
     pub replies: &'a mut Vec<u8>,
 }
 
@@ -153,12 +161,9 @@ const FILL_PATTERNS: [[u8; 8]; 12] = [
     [0x88, 0x00, 0x22, 0x00, 0x88, 0x00, 0x22, 0x00],
 ];
 
-/// BGI's line styles: solid, dotted, center and dashed.
+/// BGI's line styles: solid, dotted, center and dashed (the first pixel
+/// of a line is the lowest bit).
 const LINE_STYLES: [u16; 4] = [0xFFFF, 0xCCCC, 0xFC78, 0xF8F8];
-
-/// The EGA draws circles this much flatter, so they look round on a 4:3
-/// screen of 640x350 (BGI's aspect ratio for it).
-const ASPECT: f64 = 0.775;
 
 /// One of the EGA's 64 colors (bits: secondary R G B, primary R G B).
 pub fn ega_rgb(c: u8) -> Rgb {
@@ -214,14 +219,20 @@ pub struct Rip {
     color: u8,
     fill_color: u8,
     fill: [u8; 8],
+    /// The fill pattern is the BBS's own (`s`), which BGI floods its own way.
+    user_fill: bool,
     line_style: u16,
     thick: bool,
     xor: bool,
     view: Viewport,
     /// The drawing position (for text), relative to the viewport.
     pos: (i32, i32),
+    /// The text font: 0 the 8x8, 1-10 BGI's stroked ones.
+    font: usize,
     font_size: usize,
     vertical: bool,
+    /// The stroked fonts looked for so far (None inside: not found).
+    stroke_fonts: [Option<Option<Arc<StrokeFont>>>; 11],
     button: ButtonStyle,
     regions: Vec<MouseRegion>,
     clipboard: Option<(usize, usize, Vec<u8>)>,
@@ -313,13 +324,16 @@ impl Default for Rip {
             color: 15,
             fill_color: 15,
             fill: FILL_PATTERNS[1],
+            user_fill: false,
             line_style: 0xFFFF,
             thick: false,
             xor: false,
             view: FULL,
             pos: (0, 0),
+            font: 0,
             font_size: 1,
             vertical: false,
+            stroke_fonts: Default::default(),
             button: ButtonStyle::default(),
             regions: Vec::new(),
             clipboard: None,
@@ -653,9 +667,17 @@ impl Rip {
                 self.text(&text);
             }
             (0, b'Y') => {
-                let (_font, dir, size) = (a.n2(), a.n2(), a.n2());
+                let (font, dir, size) = (a.n2(), a.n2(), a.n2());
+                self.font = if font <= 10 { font } else { 0 };
                 self.vertical = dir == 1;
                 self.font_size = size.clamp(1, 10);
+                if self.font > 0 && self.stroke_fonts[self.font].is_none() {
+                    let found = io.fonts.and_then(|dir| StrokeFont::find(dir, self.font));
+                    if found.is_none() {
+                        log::info!("RIP font {} is not in the fonts folder: drawn in the 8x8 font", self.font);
+                    }
+                    self.stroke_fonts[self.font] = Some(found.map(Arc::new));
+                }
             }
             (0, b'X') => {
                 let (x, y) = (a.i2(), a.i2());
@@ -667,7 +689,11 @@ impl Rip {
             }
             (0, b'R') => {
                 let (x0, y0, x1, y1) = (a.i2(), a.i2(), a.i2(), a.i2());
-                self.polyline(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)], true);
+                // Four lines, as BGI's rectangle() draws them.
+                self.line(x0, y0, x1, y0);
+                self.line(x0, y1, x1, y1);
+                self.line(x1, y0, x1, y1);
+                self.line(x0, y0, x0, y1);
             }
             (0, b'B') => {
                 let (x0, y0, x1, y1) = (a.i2(), a.i2(), a.i2(), a.i2());
@@ -675,52 +701,32 @@ impl Rip {
             }
             (0, b'C') => {
                 let (x, y, r) = (a.i2(), a.i2(), a.i2());
-                let pts = arc_points(x, y, 0, 360, r as f64, r as f64 * ASPECT);
-                self.polyline(&pts, false);
+                self.ellipse(x, y, 0, 360, r, bgi::circle_ry(r));
             }
-            (0, b'O') => {
+            (0, b'O' | b'V') => {
                 let (x, y, st, end, xr, yr) = (a.i2(), a.i2(), a.i2(), a.i2(), a.i2(), a.i2());
-                let pts = arc_points(x, y, st, end, xr as f64, yr as f64);
-                self.polyline(&pts, false);
+                self.ellipse(x, y, st, end, xr, yr);
             }
             (0, b'o') => {
                 let (x, y, xr, yr) = (a.i2(), a.i2(), a.i2(), a.i2());
-                let pts = arc_points(x, y, 0, 360, xr as f64, yr as f64);
-                self.fill_polygon(&pts);
-                self.polyline(&pts, false);
+                self.fill_ellipse(x, y, xr, yr);
             }
             (0, b'A') => {
                 let (x, y, st, end, r) = (a.i2(), a.i2(), a.i2(), a.i2(), a.i2());
-                let pts = arc_points(x, y, st, end, r as f64, r as f64 * ASPECT);
-                self.polyline(&pts, false);
-            }
-            (0, b'V') => {
-                let (x, y, st, end, xr, yr) = (a.i2(), a.i2(), a.i2(), a.i2(), a.i2(), a.i2());
-                let pts = arc_points(x, y, st, end, xr as f64, yr as f64);
-                self.polyline(&pts, false);
+                self.ellipse(x, y, st, end, r, bgi::circle_ry(r));
             }
             (0, b'I') => {
                 let (x, y, st, end, r) = (a.i2(), a.i2(), a.i2(), a.i2(), a.i2());
-                self.pie(x, y, st, end, r as f64, r as f64 * ASPECT);
+                self.pie(x, y, st, end, r, bgi::circle_ry(r));
             }
             (0, b'i') => {
                 let (x, y, st, end, xr, yr) = (a.i2(), a.i2(), a.i2(), a.i2(), a.i2(), a.i2());
-                self.pie(x, y, st, end, xr as f64, yr as f64);
+                self.pie(x, y, st, end, xr, yr);
             }
             (0, b'Z') => {
-                let p: Vec<(f64, f64)> = (0..4).map(|_| (a.i2() as f64, a.i2() as f64)).collect();
-                let n = a.n2().max(1);
-                let pts: Vec<(i32, i32)> = (0..=n)
-                    .map(|i| {
-                        let t = i as f64 / n as f64;
-                        let u = 1.0 - t;
-                        let (b0, b1, b2, b3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-                        let x = b0 * p[0].0 + b1 * p[1].0 + b2 * p[2].0 + b3 * p[3].0;
-                        let y = b0 * p[0].1 + b1 * p[1].1 + b2 * p[2].1 + b3 * p[3].1;
-                        (x.round() as i32, y.round() as i32)
-                    })
-                    .collect();
-                self.polyline(&pts, false);
+                let p = [(a.i2(), a.i2()), (a.i2(), a.i2()), (a.i2(), a.i2()), (a.i2(), a.i2())];
+                let n = a.n2() as i32;
+                self.bezier(p, n);
             }
             (0, b'P' | b'p' | b'l') => {
                 let n = a.n2();
@@ -743,12 +749,14 @@ impl Rip {
                 let (pattern, color) = (a.n2(), a.n2());
                 self.fill = FILL_PATTERNS.get(pattern).copied().unwrap_or(FILL_PATTERNS[1]);
                 self.fill_color = color as u8 & 15;
+                self.user_fill = false;
             }
             (0, b's') => {
                 for row in self.fill.iter_mut() {
                     *row = a.n2() as u8;
                 }
                 self.fill_color = a.n2() as u8 & 15;
+                self.user_fill = true;
             }
             (0, b'#') => {}
             (1, b'M') => {
@@ -765,12 +773,15 @@ impl Rip {
             (1, b't') => {
                 let _justify = a.n1();
                 let text = a.rest().to_vec();
+                let height = self.text_height();
                 if let Some(tb) = self.text_block.as_mut() {
                     let (x0, x1, y) = (tb.x0, tb.x1, tb.y);
-                    tb.y += 8 * self.font_size as i32;
-                    let room = ((x1 - x0).max(0) as usize / (8 * self.font_size)).max(1);
+                    tb.y += height;
+                    // As much of the line as fits in the block, at least
+                    // a character.
+                    let fits = (1..=text.len()).take_while(|&n| self.text_width(&text[..n]) <= (x1 - x0).max(0)).last();
                     self.pos = (x0, y);
-                    self.text(&text[..text.len().min(room)]);
+                    self.text(&text[..fits.unwrap_or(1).min(text.len())]);
                 }
             }
             (1, b'E') => self.text_block = None,
@@ -909,7 +920,10 @@ impl Rip {
         }
     }
 
-    /// `RIP_RESET_WINDOWS`: everything back as it starts.
+    /// `RIP_RESET_WINDOWS`: the windows, palette, mouse areas and screen
+    /// back as they start. As in RIPterm (SyncTERM checked it against
+    /// RIPterm), the drawing color, the line and fill styles, the font
+    /// and the clipboard stay as they were.
     fn reset(&mut self, s: &mut Screen) {
         *self = Rip {
             line: self.line.take(),
@@ -917,6 +931,19 @@ impl Rip {
             scene_depth: self.scene_depth,
             vars: std::mem::take(&mut self.vars),
             vars_loaded: self.vars_loaded,
+            color: self.color,
+            fill_color: self.fill_color,
+            fill: self.fill,
+            user_fill: self.user_fill,
+            line_style: self.line_style,
+            thick: self.thick,
+            xor: self.xor,
+            font: self.font,
+            font_size: self.font_size,
+            vertical: self.vertical,
+            stroke_fonts: std::mem::take(&mut self.stroke_fonts),
+            button: self.button,
+            clipboard: self.clipboard.take(),
             ..Rip::default()
         };
         s.set_scroll_region(0, s.rows() - 1);
@@ -951,157 +978,95 @@ impl Rip {
         self.plot(x, y, c);
     }
 
-    /// A line in the line style, three pixels wide when thick.
-    fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
-        let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
-        let (sx, sy) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 });
-        let steep = -dy > dx;
-        let (mut x, mut y, mut err) = (x0, y0, dx + dy);
-        let mut n = 0u32;
-        loop {
-            if self.line_style & (0x8000 >> (n % 16)) != 0 {
-                self.plot(x, y, self.color);
-                if self.thick {
-                    let (ox, oy) = if steep { (1, 0) } else { (0, 1) };
-                    self.plot(x - ox, y - oy, self.color);
-                    self.plot(x + ox, y + oy, self.color);
-                }
-            }
-            n += 1;
-            if x == x1 && y == y1 {
-                break;
-            }
-            let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
-                x += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                y += sy;
-            }
+    /// The current font, if it is a stroked font the user has.
+    fn stroke_font(&self) -> Option<Arc<StrokeFont>> {
+        self.stroke_fonts.get(self.font)?.clone()?
+    }
+
+    /// Text's height in the current font and size.
+    fn text_height(&self) -> i32 {
+        match (self.font, self.stroke_font()) {
+            (0, _) => 8 * self.font_size as i32,
+            (_, Some(f)) => font::scale(f.height(), self.font_size),
+            (n, None) => font::nominal(n, self.font_size),
         }
     }
 
-    fn polyline(&mut self, pts: &[(i32, i32)], closed: bool) {
-        for w in pts.windows(2) {
-            self.line(w[0].0, w[0].1, w[1].0, w[1].1);
-        }
-        if closed && pts.len() > 2 {
-            let (a, b) = (pts[pts.len() - 1], pts[0]);
-            self.line(a.0, a.1, b.0, b.1);
-        }
-    }
-
-    fn bar(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
-        for y in y0.min(y1)..=y0.max(y1) {
-            for x in x0.min(x1)..=x0.max(x1) {
-                self.fill_at(x, y);
-            }
+    /// Text's width in the current font and size.
+    fn text_width(&self, text: &[u8]) -> i32 {
+        match (self.font, self.stroke_font()) {
+            (0, _) => text.len() as i32 * 8 * self.font_size as i32,
+            (_, Some(f)) => f.width(text, self.font_size),
+            (n, None) => text.len() as i32 * font::nominal(n, self.font_size),
         }
     }
 
-    /// Fill a polygon (even-odd, by scan lines) with the fill pattern.
-    fn fill_polygon(&mut self, pts: &[(i32, i32)]) {
-        if pts.len() < 3 {
-            return;
-        }
-        let (top, bottom) = pts.iter().fold((i32::MAX, i32::MIN), |(t, b), &(_, y)| (t.min(y), b.max(y)));
-        for y in top..=bottom {
-            let yc = y as f64 + 0.5;
-            let mut xs: Vec<f64> = Vec::new();
-            for i in 0..pts.len() {
-                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
-                let (ay, by) = (a.1 as f64, b.1 as f64);
-                if (ay <= yc) != (by <= yc) {
-                    xs.push(a.0 as f64 + (yc - ay) / (by - ay) * (b.0 - a.0) as f64);
-                }
-            }
-            xs.sort_by(f64::total_cmp);
-            for pair in xs.chunks(2) {
-                if let [l, r] = pair {
-                    for x in l.round() as i32..=r.round() as i32 {
-                        self.fill_at(x, y);
-                    }
-                }
-            }
-        }
-    }
-
-    fn pie(&mut self, x: i32, y: i32, st: i32, end: i32, xr: f64, yr: f64) {
-        let mut pts = vec![(x, y)];
-        pts.extend(arc_points(x, y, st, end, xr, yr));
-        self.fill_polygon(&pts);
-        self.polyline(&pts, true);
-    }
-
-    /// Flood the area around (x, y) up to the border color with the fill
-    /// pattern.
-    fn flood(&mut self, x: i32, y: i32, border: u8) {
-        let v = self.view;
-        let (w, h) = ((v.x1 - v.x0 + 1) as i32, (v.y1 - v.y0 + 1) as i32);
-        if self.get(x, y).is_none_or(|c| c == border) {
-            return;
-        }
-        let mut seen = vec![false; (w * h) as usize];
-        let mut stack = vec![(x, y)];
-        while let Some((px, py)) = stack.pop() {
-            if px < 0 || py < 0 || px >= w || py >= h {
-                continue;
-            }
-            let i = (py * w + px) as usize;
-            if seen[i] || self.get(px, py) == Some(border) {
-                continue;
-            }
-            // Fill this run of the line, then look above and below it.
-            let mut l = px;
-            while l > 0 && !seen[(py * w + l - 1) as usize] && self.get(l - 1, py) != Some(border) {
-                l -= 1;
-            }
-            let mut r = px;
-            while r + 1 < w && !seen[(py * w + r + 1) as usize] && self.get(r + 1, py) != Some(border) {
-                r += 1;
-            }
-            for xx in l..=r {
-                seen[(py * w + xx) as usize] = true;
-                self.fill_at(xx, py);
-                stack.push((xx, py - 1));
-                stack.push((xx, py + 1));
-            }
-        }
-    }
-
-    /// Draw text at the drawing position in the 8x8 font, scaled by the
-    /// font size, leaving the background; moves the position past it.
+    /// Draw text at the drawing position in the current font, leaving the
+    /// background, and move the position past it. Vertical text reads
+    /// upwards from the position's row plus the text's length, as RIPterm
+    /// puts it.
     fn text(&mut self, text: &[u8]) {
-        let k = self.font_size as i32;
+        match (self.font, self.stroke_font()) {
+            (0, _) => self.bitmap_text(text, 8 * self.font_size as i32),
+            (_, Some(f)) => self.stroke_text(&f, text),
+            // Without the font's file: the 8x8 font at about its size, so
+            // a title is not three times too big.
+            (n, None) => self.bitmap_text(text, font::nominal(n, self.font_size)),
+        }
+    }
+
+    /// The 8x8 font, each character `h` pixels square.
+    fn bitmap_text(&mut self, text: &[u8], h: i32) {
+        // Glyph pixel `i` covers [i * h / 8, (i + 1) * h / 8).
+        let span = |i: i32| i * h / 8..(i + 1) * h / 8;
+        let (x0, y0) = self.pos;
+        let total = text.len() as i32 * h;
+        let mut at = if self.vertical { y0 + total } else { x0 };
         for &ch in text {
-            let (x0, y0) = self.pos;
             for gy in 0..8 {
                 let bits = FONT_8X8[ch as usize * 8 + gy as usize];
                 for gx in 0..8 {
                     if bits & (0x80 >> gx) == 0 {
                         continue;
                     }
-                    for sy in 0..k {
-                        for sx in 0..k {
-                            // Vertical text runs upwards, rotated.
-                            let (px, py) = if self.vertical {
-                                (x0 + gy * k + sy, y0 - gx * k - sx)
-                            } else {
-                                (x0 + gx * k + sx, y0 + gy * k + sy)
-                            };
+                    for sy in span(gy) {
+                        for sx in span(gx) {
+                            // Vertical text is turned a quarter left, its
+                            // baseline on the left.
+                            let (px, py) = if self.vertical { (x0 + sy - h, at - sx - 1) } else { (at + sx, y0 + sy) };
                             self.plot(px, py, self.color);
                         }
                     }
                 }
             }
-            if self.vertical {
-                self.pos.1 -= 8 * k;
-            } else {
-                self.pos.0 += 8 * k;
-            }
+            at += if self.vertical { -h } else { h };
         }
+        self.pos = if self.vertical { (x0 + total, y0) } else { (at, y0) };
+    }
+
+    /// A stroked font: each character's strokes as solid thin lines.
+    fn stroke_text(&mut self, f: &StrokeFont, text: &[u8]) {
+        let size = self.font_size;
+        let saved = (self.thick, self.line_style);
+        (self.thick, self.line_style) = (false, 0xFFFF);
+        let (x0, y0) = self.pos;
+        let total = f.width(text, size);
+        let mut at = if self.vertical { y0 + total } else { x0 };
+        for &ch in text {
+            let (ox, oy) = if self.vertical { (x0, at) } else { (at, y0) };
+            let mut pen = (ox, oy);
+            for stroke in f.strokes(ch, size) {
+                let (font::Stroke::Move(sx, sy) | font::Stroke::Line(sx, sy)) = stroke;
+                let to = if self.vertical { (ox + sy, oy - sx) } else { (ox + sx, oy + sy) };
+                if let font::Stroke::Line(..) = stroke {
+                    self.line(pen.0, pen.1, to.0, to.1);
+                }
+                pen = to;
+            }
+            at += if self.vertical { -f.advance(ch, size) } else { f.advance(ch, size) };
+        }
+        (self.thick, self.line_style) = saved;
+        self.pos = if self.vertical { (x0 + total, y0) } else { (at, y0) };
     }
 
     fn region(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, invert: bool, text: Vec<u8>) {
@@ -1146,9 +1111,10 @@ impl Rip {
             }
             None => {
                 let label = format!("Icon {}", name.to_ascii_uppercase());
-                let saved = (self.color, self.line_style, self.thick, self.font_size, self.vertical, self.xor);
-                (self.color, self.line_style, self.thick, self.font_size, self.vertical, self.xor) =
-                    (12, 0xCCCC, false, 1, false, false);
+                let saved =
+                    (self.color, self.line_style, self.thick, self.font, self.font_size, self.vertical, self.xor);
+                (self.color, self.line_style, self.thick, self.font, self.font_size, self.vertical, self.xor) =
+                    (12, 0xCCCC, false, 0, 1, false, false);
                 let width = 8 * label.len().max(13) as i32;
                 let (x1, y1) = (x + width + 24, y + 37);
                 self.polyline(&[(x, y), (x1, y), (x1, y1), (x, y1)], true);
@@ -1156,7 +1122,7 @@ impl Rip {
                     self.pos = (x + (x1 - x + 1 - 8 * text.len() as i32) / 2, y + dy);
                     self.text(text);
                 }
-                (self.color, self.line_style, self.thick, self.font_size, self.vertical, self.xor) = saved;
+                (self.color, self.line_style, self.thick, self.font, self.font_size, self.vertical, self.xor) = saved;
                 if clip {
                     self.copy_to_clipboard(x, y, x1, y1);
                 }
@@ -1210,15 +1176,14 @@ impl Rip {
         // The bevel: light along the top and left, dark along the others.
         if b > 0 {
             self.fill_color = st.bright;
-            self.fill_polygon(&[(x0 - b, y0 - b), (x1 + b, y0 - b), (x1, y0), (x0, y0), (x0, y1), (x0 - b, y1 + b)]);
+            self.fill_area(&[(x0 - b, y0 - b), (x1 + b, y0 - b), (x1, y0), (x0, y0), (x0, y1), (x0 - b, y1 + b)]);
             self.fill_color = st.dark;
-            self.fill_polygon(&[(x1 + b, y0 - b), (x1 + b, y1 + b), (x0 - b, y1 + b), (x0, y1), (x1, y1), (x1, y0)]);
+            self.fill_area(&[(x1 + b, y0 - b), (x1 + b, y1 + b), (x0 - b, y1 + b), (x0, y1), (x1, y1), (x1, y0)]);
         }
         self.fill_color = st.surface;
         self.bar(x0, y0, x1, y1);
         // The label, centered, with its shadow one pixel down and right.
-        let k = self.font_size as i32;
-        let (lw, lh) = (label.len() as i32 * 8 * k, 8 * k);
+        let (lw, lh) = (self.text_width(label), self.text_height());
         let (lx, ly) = (x0 + (x1 - x0 + 1 - lw) / 2, y0 + (y1 - y0 + 1 - lh) / 2);
         let vertical = std::mem::replace(&mut self.vertical, false);
         if st.dback != st.surface {
@@ -1237,19 +1202,6 @@ impl Rip {
             self.region(at(x0, v.x0), at(y0, v.y0), at(x1, v.x0), at(y1, v.y0), true, host_command(command));
         }
     }
-}
-
-/// Points along an elliptical arc from `st` to `end` degrees, counter-
-/// clockwise from three o'clock as in BGI.
-fn arc_points(cx: i32, cy: i32, st: i32, end: i32, xr: f64, yr: f64) -> Vec<(i32, i32)> {
-    let end = if end <= st { end + 360 } else { end };
-    let steps = ((end - st) as f64 * (xr.max(yr) / 20.0).max(1.0) / 3.0).ceil().clamp(4.0, 720.0) as usize;
-    (0..=steps)
-        .map(|i| {
-            let a = (st as f64 + (end - st) as f64 * i as f64 / steps as f64).to_radians();
-            ((cx as f64 + xr * a.cos()).round() as i32, (cy as f64 - yr * a.sin()).round() as i32)
-        })
-        .collect()
 }
 
 /// A host command's text, with `^M`-style control characters made real.
@@ -1412,9 +1364,9 @@ mod tests {
         // Too near the edge: not drawn.
         t.feed(b"!|1IHN0000000BAR\r\n");
         assert_eq!(px(&t, 636, 0), 0);
-        // A missing icon is a dashed red box.
+        // A missing icon is a dashed red box (a dash starts two pixels in).
         t.feed(b"!|*|1I0A0A00000NONE\r\n");
-        assert_eq!((px(&t, 10, 10), px(&t, 12, 10), px(&t, 10, 47)), (12, 0, 12));
+        assert_eq!((px(&t, 10, 10), px(&t, 12, 10), px(&t, 10, 12)), (0, 12, 12));
         // File queries.
         let _ = t.take_replies();
         t.feed(b"!|1F000000BAR.ICN|1F010000nope.icn|1F020000bar.icn\r\n");
@@ -1483,6 +1435,41 @@ mod tests {
         t.feed(b"!|1\x1b1000clicked $XY$\r\n");
         assert_eq!(t.rip_press(300, 200), Some(b"clicked 0300:0200".to_vec()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn circles_are_bgis_so_fills_stay_inside() {
+        // From dragon01.rip: an eye (a circle of radius 6), a black pixel the
+        // artist put just below it, then the eye filled red. BGI's circle is
+        // 4 high on the EGA, so the pixel is outside it and the fill stays in.
+        let t = term(b"!|c0F|CEY1606|c00|XEX1B|S010C|FEY160F\r\n");
+        assert_eq!(px(&t, 538, 42), 12);
+        assert_eq!((px(&t, 0, 0), px(&t, 538, 60)), (0, 0), "the fill escaped");
+        // Its pixels: 6 across and 4 down, as BGI's integer circle has them.
+        assert_eq!((px(&t, 544, 42), px(&t, 545, 42), px(&t, 538, 46), px(&t, 538, 47)), (15, 0, 15, 0));
+    }
+
+    #[test]
+    fn stroked_fonts_come_from_the_fonts_folder() {
+        let dir = std::env::temp_dir().join(format!("badterm-rip-fonts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Font 2 is Borland's LITT.CHR, found in any case.
+        std::fs::write(dir.join("litt.chr"), font::tests::sample_font()).unwrap();
+        let mut t = Terminal::new(COLS, ROWS, 0);
+        t.encoding = Encoding::Rip;
+        t.fonts_dir = Some(dir.clone());
+        t.start_emulation();
+        // 'A' is a caret 10 wide and 20 high (25 with the descender), 'B'
+        // a bar; at size 4 they are their own size, from (10, 10).
+        t.feed(b"!|Y020004|@0A0AAB\r\n");
+        assert_eq!((px(&t, 10, 35), px(&t, 15, 15), px(&t, 20, 35), px(&t, 15, 30)), (15, 15, 15, 0));
+        assert_eq!((px(&t, 22, 25), px(&t, 34, 25)), (15, 15));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Without the file, the 8x8 font at about the font's size (Small is
+        // 9 high at size 4), not four times the 8x8 font's.
+        let t = term(b"!|Y020004|@0A0AA\r\n");
+        let lit = |y0: usize, y1: usize| (y0..y1).any(|y| (0..60).any(|x| px(&t, x, y) != 0));
+        assert!(lit(10, 19) && !lit(19, 60));
     }
 
     #[test]

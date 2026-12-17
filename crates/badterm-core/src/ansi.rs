@@ -222,7 +222,8 @@ pub struct Terminal {
     rip: Option<Box<crate::rip::Rip>>,
     /// Where downloads go: RIP looks there for icons and scenes too.
     pub download_dir: Option<std::path::PathBuf>,
-    /// The user's fonts: SkyPix finds Amiga disk fonts there.
+    /// The user's fonts: SkyPix finds Amiga disk fonts there, and RIP
+    /// BGI's stroked fonts.
     pub fonts_dir: Option<std::path::PathBuf>,
     /// A RIP file transfer just started, and what came after it (the
     /// protocol's first bytes), for the session.
@@ -647,6 +648,7 @@ impl Terminal {
         let io = crate::rip::Io {
             cache: self.syncterm.cache_dir.as_deref(),
             downloads: self.download_dir.as_deref(),
+            fonts: self.fonts_dir.as_deref(),
             replies: &mut self.replies,
         };
         Some((rip, &mut self.screen, io))
@@ -693,6 +695,7 @@ impl Terminal {
         let mut io = crate::rip::Io {
             cache: self.syncterm.cache_dir.as_deref(),
             downloads: self.download_dir.as_deref(),
+            fonts: self.fonts_dir.as_deref(),
             replies: &mut self.replies,
         };
         // A line starts after CR or LF, and also wherever the cursor is
