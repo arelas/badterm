@@ -55,7 +55,7 @@ impl App {
         }
         if self.help_open || self.settings_open {
             let line = if self.help_open {
-                " Help \u{2502} Any key returns"
+                ui::help::STATUS
             } else {
                 " Settings \u{2502} Changes are saved as you make them \u{2502} Esc returns"
             };

@@ -20,13 +20,13 @@ const LEFT: [Group; 2] = [
         heading: "Calling",
         keys: &[
             ("@-D", "Dialing directory"),
-            ("@-N / T", "Call in new tab / next tab"),
+            ("@-N", "Call in a new tab"),
+            ("@-T", "Next tab (Shift: back)"),
             ("@-R", "Call again, or redial now"),
             ("@-L", "Send login (name, password)"),
             ("@-1..0", "Send a keyboard macro"),
             ("@-J", "Run or stop a script"),
             ("@-H", "Hang up"),
-            ("@-X", "Exit BadTerm"),
         ],
     },
     Group {
@@ -75,6 +75,10 @@ const RIGHT: [Group; 2] = [
     },
 ];
 
+/// What the status bar says under the page: as its own last line, the
+/// hotkeys work from it.
+pub const STATUS: &str = " Help \u{2502} The hotkeys work here; any other key returns";
+
 /// The key column's width; descriptions follow it, or a longer key (a Mac's
 /// "Shift-Cmd-C").
 const KEY_W: usize = 10;
@@ -86,7 +90,9 @@ pub fn draw(s: &mut Screen) {
     column(s, 2, &LEFT);
     column(s, 41, &RIGHT);
 
-    let footer = format!("{} Settings and colors   Any other key returns", crate::hotkeys::label("O"));
+    // (Exit is here, the columns being full; Settings is the first on the
+    // right.)
+    let footer = format!("{} Exit BadTerm   Any other key returns", crate::hotkeys::label("X"));
     key_line(s, 1, 24, COLS - 2, &footer, t.help_key, t.help);
 }
 
@@ -94,13 +100,6 @@ pub fn draw(s: &mut Screen) {
 /// moved to.
 fn key_label(key: &str) -> String {
     let is_action = |k: &str| crate::hotkeys::ALL.iter().any(|(usual, _)| *usual == k);
-    // "@-H / X": two of them.
-    if let Some((first, second)) = key.split_once(" / ")
-        && first.starts_with("@-")
-        && is_action(second)
-    {
-        return format!("{} / {}", key_label(first), crate::hotkeys::key(second));
-    }
     match key.strip_prefix("@-") {
         Some(k) if is_action(k) => crate::hotkeys::label(k),
         _ => key.replace('@', HOTKEY),
@@ -134,6 +133,17 @@ mod tests {
         draw(&mut s);
         let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(s.row(y))).collect();
         assert!(rows.iter().any(|r| r.contains(&format!("{HOTKEY}-O")) && r.contains("Settings")), "{rows:#?}");
+        // Every key named with what it is pressed with: a new tab and the
+        // next (and, with Shift, the one before) are two hotkeys, not a
+        // hotkey and a plain T, which would type a "t" to the BBS.
+        let row = |key: &str, what: &str| rows.iter().any(|r| r.contains(&format!("{key} ")) && r.contains(what));
+        let (n, t) = (crate::hotkeys::label("N"), crate::hotkeys::label("T"));
+        assert!(row(&n, "Call in a new tab") && row(&t, "Next tab (Shift: back)"), "{rows:#?}");
+        assert!(!rows.iter().any(|r| r.contains(" / T ")), "{rows:#?}");
+        // The page and the status bar under it say the same: the hotkeys
+        // work here, any other key returns.
+        assert!(rows[24].contains("Any other key returns") && STATUS.contains("any other key returns"), "{rows:#?}");
+        assert!(rows[24].contains(&crate::hotkeys::label("X")) && rows[24].contains("Exit"), "{rows:#?}");
         for (x, groups) in [(2, &LEFT[..]), (41, &RIGHT[..])] {
             // Inside the frame (rows 1 to 23, columns 0 to 79), and not
             // into the next column.
