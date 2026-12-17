@@ -1093,11 +1093,15 @@ impl Screen {
         }
         let (fg, bg, _) = cell.resolve_with(self.ice_colors, &self.look);
         let row = y % th;
-        let bits = if cell.flags & flags::UNDERLINE != 0 && row == th - 1 {
+        let mut bits = if cell.flags & flags::UNDERLINE != 0 && row == th - 1 {
             0xFF
         } else {
             (self.glyphs.unwrap_or(vga_glyph_row))(&self.look, self.look.font_for(cell), cell.ch, row, th)
         };
+        // A link's dotted line, as it is drawn.
+        if cell.link != 0 && row == th - 1 {
+            bits |= 0x88;
+        }
         if bits & (0x80 >> (x % tw)) != 0 { fg } else { bg }
     }
 

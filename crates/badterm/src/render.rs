@@ -475,6 +475,11 @@ impl Renderer {
                     if cell.flags & flags::UNDERLINE != 0 && gy == fh - 1 && !hide {
                         bits = 0x1FF;
                     }
+                    // A link (OSC 8): a dot every four pixels under it, in
+                    // the text's color, as SyncTERM marks one.
+                    if cell.link != 0 && !ui && gy == fh - 1 && !hide {
+                        bits |= if cw == 9 { 0x188 } else { 0x88 };
+                    }
                     // VGA-style underline cursor on the bottom two scan lines.
                     if cursor_here && gy >= cursor_from {
                         bits = if machine_cursor { !bits & 0x1FF } else { 0x1FF };
@@ -2182,6 +2187,26 @@ mod tests {
         };
         assert!(joined(0) && joined(25) && joined(18), "CP437, CP866 and CP850 join");
         assert!(!joined(42), "Topaz has a letter there");
+    }
+
+    /// A link's text is marked with a dotted line under it, the text's
+    /// color every four pixels of the cell's last row (as SyncTERM does).
+    #[test]
+    fn a_link_is_dotted_underneath() {
+        let mut link = Cell::new(b' ', Color::Pc(14), Color::Pc(1));
+        link.link = 1;
+        let row = [link, Cell::new(b' ', Color::Pc(14), Color::Pc(1))];
+        for cw in [8, 9] {
+            let mut r = Renderer::new(Font::vga_8x16(), 2, 1);
+            r.set_layout(Font::vga_8x16(), cw, 2, 1);
+            r.draw(&Frame { look_rows: 1, ..Frame::plain(vec![&row], None, false) }, true, false);
+            let (px, w) = (r.pixels(), r.native_width());
+            let (fg, bg) = (badterm_core::palette::VGA[14], badterm_core::palette::VGA[1]);
+            let last: Vec<bool> = px[15 * w..16 * w].iter().map(|&p| p == fg).collect();
+            let dots: Vec<bool> = (0..2 * cw).map(|x| x < cw && x % 4 == 0).collect();
+            assert_eq!(last, dots, "{cw} dots wide");
+            assert!(px[..15 * w].iter().all(|&p| p == bg));
+        }
     }
 
     #[test]
