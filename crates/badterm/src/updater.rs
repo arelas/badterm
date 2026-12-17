@@ -200,9 +200,36 @@ impl Next {
             command = Command::new(system32("cmd.exe"));
             hidden(command.raw_arg(relaunch_after(args, &exe)));
         }
+        #[cfg(target_os = "linux")]
+        leave_old_appimage(&mut command);
         if let Err(e) = command.spawn() {
             log::error!("starting {}: {e}", args[0]);
         }
+    }
+}
+
+/// An AppImage's runtime gives the program the folder it is mounted on as
+/// fd 1023, and the mount, with the runtime that serves it, lasts while that
+/// is open. The new BadTerm would have the old one's from this one, and keep
+/// the old AppImage mounted for as long as it ran: it starts without it.
+#[cfg(target_os = "linux")]
+fn leave_old_appimage(command: &mut Command) {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    const MOUNT_FD: i32 = 1023;
+    let Some(dir) = std::env::var_os("APPDIR").and_then(|d| std::fs::canonicalize(d).ok()) else { return };
+    let held = std::fs::read_link(format!("/proc/self/fd/{MOUNT_FD}"));
+    if !held.is_ok_and(|p| p.starts_with(&dir)) {
+        return;
+    }
+    // SAFETY: in the new process before it runs, this closes a descriptor
+    // that is open there (it is here, and the new one has the same), which
+    // nothing in it uses; close is safe to call there.
+    unsafe {
+        command.pre_exec(|| {
+            drop(std::os::fd::OwnedFd::from_raw_fd(MOUNT_FD));
+            Ok(())
+        });
     }
 }
 
@@ -554,6 +581,40 @@ pub fn line(version: &str, state: &State, can: bool) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An updated AppImage starts without the old one's mount (fd 1023, by
+    /// which the AppImage runtime keeps it mounted), so the old one goes when
+    /// the old BadTerm has closed. Run again as a child with 1023 open on a
+    /// folder, as the runtime leaves it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_new_appimage_leaves_the_old_mount() {
+        if std::env::var_os("BADTERM_MOUNT_FD").is_some() {
+            let sees = |leave: bool| {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", "if [ -e /proc/self/fd/1023 ]; then echo open; else echo closed; fi"]);
+                if leave {
+                    leave_old_appimage(&mut c);
+                }
+                String::from_utf8(c.output().unwrap().stdout).unwrap()
+            };
+            assert_eq!((sees(false), sees(true)), ("open\n".into(), "closed\n".into()));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("badterm-appdir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = "exec 1023<\"$APPDIR\"; exec \"$0\" updater::tests::the_new_appimage_leaves_the_old_mount --exact";
+        let out = Command::new("bash")
+            .args(["-c", child])
+            .arg(std::env::current_exe().unwrap())
+            .env("APPDIR", &dir)
+            .env("BADTERM_MOUNT_FD", "1")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    }
 
     /// Another BadTerm open: U on Windows says so rather than have the
     /// installer close it, and its waiting installer is not cleared away.
