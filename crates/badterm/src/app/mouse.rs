@@ -135,6 +135,10 @@ impl App {
             _ => return,
         };
         if state == ElementState::Released {
+            // A RIP button or mouse area sends its command now.
+            if button == MouseButton::Left && self.rip_let_go() {
+                return;
+            }
             // A button the BBS saw go down comes up for it too, wherever the
             // mouse is by now.
             if self.mouse_held == Some(code) {
@@ -326,32 +330,48 @@ impl App {
         (y + 1 == self.renderer.rows() && t < self.tabs.len()).then_some(t)
     }
 
-    /// Click a RIP mouse region under the mouse, if there is one.
-    fn rip_click(&mut self) -> bool {
-        if self.mouse_cell(false).is_none() {
-            return false;
-        }
-        let t = self.active;
-        let Some(session) = self.tabs.get_mut(t).map(|t| &mut t.session).filter(|s| s.state == State::Connected) else {
-            return false;
-        };
-        if session.term.rip().is_none() {
-            return false;
-        }
+    /// Where the mouse is on the RIP graphics of the call on screen, if it
+    /// is on them.
+    fn rip_point(&self) -> Option<(usize, usize)> {
+        self.mouse_cell(false)?;
+        let session = self.session()?;
+        session.term.rip()?;
         let (ox, oy, w, h) = self.view_rect;
         let (mx, my) = (self.mouse.0.max(0.0) as usize, self.mouse.1.max(0.0) as usize);
         let x = mx.saturating_sub(ox) * self.renderer.native_width() / w.max(1);
         let y = my.saturating_sub(oy) * self.renderer.native_height() / h.max(1);
         let rows = session.term.screen.rows();
-        let Some((gx, gy)) =
-            self.renderer.graphics_point(x, y, rows, badterm_core::rip::WIDTH, badterm_core::rip::HEIGHT)
-        else {
+        self.renderer.graphics_point(x, y, rows, badterm_core::rip::WIDTH, badterm_core::rip::HEIGHT)
+    }
+
+    /// The left button went down on a RIP button or mouse area, if there is
+    /// one under the mouse: it shows pressed, and sends its command when
+    /// the button comes up on it (see [`App::rip_let_go`]).
+    fn rip_click(&mut self) -> bool {
+        let Some((gx, gy)) = self.rip_point() else { return false };
+        let t = self.active;
+        let Some(session) = self.tabs.get_mut(t).map(|t| &mut t.session).filter(|s| s.state == State::Connected) else {
             return false;
         };
-        let sent = session.rip_press(gx, gy);
+        if !session.rip_down(gx, gy) {
+            return false;
+        }
+        self.rip_held = Some(self.tabs[t].id);
+        true
+    }
+
+    /// The left button came up after going down on a RIP button or mouse
+    /// area: it is drawn back, and sends its command if the mouse is still
+    /// on it. False if none was held.
+    fn rip_let_go(&mut self) -> bool {
+        let Some(id) = self.rip_held.take() else { return false };
+        let Some(t) = self.tab_of(id) else { return true };
+        let at = if t == self.active { self.rip_point() } else { None };
+        self.tabs[t].session.rip_up(at);
         // A question it raised shows now.
         self.session_events(t);
-        sent
+        self.request_redraw();
+        true
     }
 
     /// Click an IGS mouse zone, when the BBS is waiting for one.
@@ -386,6 +406,12 @@ impl App {
 
     pub(super) fn on_mouse_move(&mut self, x: f64, y: f64) {
         self.mouse = (x, y);
+        // Where it is on RIP's graphics, for the BBS's `$X$` and `$Y$`.
+        if let Some((gx, gy)) = self.rip_point()
+            && let Some(tab) = self.tab_mut()
+        {
+            tab.session.term.rip_pointer(gx, gy);
+        }
         if let Some(d) = &self.drag {
             let Some(cell) = self.mouse_cell(true) else { return };
             let rows: Vec<&[Cell]> = d.rows.iter().map(Vec::as_slice).collect();

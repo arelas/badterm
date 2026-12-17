@@ -180,6 +180,8 @@ pub struct MouseRegion {
     pub y1: usize,
     /// Show the area inverted while it is clicked.
     pub invert: bool,
+    /// How far round the area it is inverted too: a button's bevel.
+    pub edge: usize,
     /// Clicked, it first makes the text window full-screen and clear.
     pub clear: bool,
     /// A button's key: typed, it sends `text` (255: any key).
@@ -294,8 +296,15 @@ pub struct Rip {
     /// User text variables, the saved ones read in once.
     vars: std::collections::BTreeMap<String, String>,
     vars_loaded: bool,
-    /// Where the graphics were last clicked, for `$X$` and the like.
+    /// Where the graphics were clicked, while what the click sends is
+    /// filled in (`$X$` and the like); otherwise they say where the pointer
+    /// is.
     mouse: Option<(usize, usize)>,
+    /// The mouse pointer on the graphics, where it was last seen.
+    pointer: (usize, usize),
+    /// A click held down: on a mouse area (shown inverted while it is held,
+    /// if it inverts), or None inside for a query waiting for a click.
+    held: Option<Option<MouseRegion>>,
     /// A query to answer when the graphics are clicked outside buttons.
     deferred: Option<Vec<u8>>,
     /// A question for the user (taken by [`Rip::take_question`]), and what
@@ -404,6 +413,8 @@ impl Default for Rip {
             vars: Default::default(),
             vars_loaded: false,
             mouse: None,
+            pointer: (0, 0),
+            held: None,
             deferred: None,
             question: None,
             pending: None,
@@ -438,20 +449,96 @@ impl Rip {
         &self.regions
     }
 
-    /// A click on the canvas at (x, y): what it sends, with its text
-    /// variables filled in. A mouse region's command, or else a query
-    /// waiting for a click (`1 ESC`, modes 1 and 2). None if nothing, or if
-    /// the user must answer a question first (see [`Rip::take_question`]).
+    /// A click on the canvas at (x, y), down and up at once: what it
+    /// sends (see [`Rip::up`]).
     pub fn press(&mut self, s: &mut Screen, x: usize, y: usize, io: &mut Io) -> Option<Vec<u8>> {
-        self.mouse = Some((x, y));
-        if self.region_at(x, y).is_some_and(|r| r.clear) {
-            // The area asks for a full, clear text window before it sends.
-            self.text_window = (0, 0, COLS - 1, ROWS - 1);
-            s.set_scroll_region(0, s.rows() - 1);
-            self.action(s, "ETW");
+        if !self.down(x, y) {
+            return None;
         }
-        let text = self.click(x, y).or_else(|| self.deferred.clone())?;
-        self.expand_or_ask(s, text, io)
+        self.up(s, Some((x, y)), io)
+    }
+
+    /// The mouse button went down on the canvas at (x, y). A mouse area
+    /// there that inverts is shown inverted until it comes up, as in
+    /// RIPterm and SyncTERM. True if letting go can send something: an area
+    /// is there, or a query waits for a click (`1 ESC`, modes 1 and 2).
+    pub fn down(&mut self, x: usize, y: usize) -> bool {
+        self.let_go();
+        let area = self.region_at(x, y).cloned();
+        if area.is_none() && self.deferred.is_none() {
+            return false;
+        }
+        if let Some(r) = area.as_ref().filter(|r| r.invert) {
+            self.invert_area(r);
+        }
+        self.held = Some(area);
+        true
+    }
+
+    /// The mouse button came up, at (x, y) on the canvas or off it (None):
+    /// what the click sends, with its text variables filled in. A mouse
+    /// area's command, if it comes up on the area it went down on (sliding
+    /// off it is how to change your mind), or else the query waiting for a
+    /// click. None if nothing, or if the user must answer a question first
+    /// (see [`Rip::take_question`]).
+    pub fn up(&mut self, s: &mut Screen, at: Option<(usize, usize)>, io: &mut Io) -> Option<Vec<u8>> {
+        let area = self.let_go()?;
+        let (x, y) = at?;
+        let text = match area {
+            Some(r) if (r.x0..=r.x1).contains(&x) && (r.y0..=r.y1).contains(&y) => {
+                if r.clear {
+                    // The area asks for a full, clear text window before it
+                    // sends.
+                    self.text_window = (0, 0, COLS - 1, ROWS - 1);
+                    s.set_scroll_region(0, s.rows() - 1);
+                    self.action(s, "ETW");
+                }
+                r.text
+            }
+            Some(_) => return None,
+            None => self.deferred.clone()?,
+        };
+        self.mouse = Some((x, y));
+        let out = self.expand_or_ask(s, text, io);
+        self.mouse = None;
+        out
+    }
+
+    /// Where the mouse pointer is on the canvas, for `$X$`, `$Y$` and the
+    /// like.
+    pub fn pointer(&mut self, x: usize, y: usize) {
+        self.pointer = (x.min(WIDTH - 1), y.min(HEIGHT - 1));
+    }
+
+    /// A held click let go of: its area drawn back as it was.
+    fn let_go(&mut self) -> Option<Option<MouseRegion>> {
+        let held = self.held.take()?;
+        if let Some(r) = held.as_ref().filter(|r| r.invert) {
+            self.invert_area(r);
+        }
+        Some(held)
+    }
+
+    /// The mouse areas taken away (one held is drawn back first, and its
+    /// click does nothing).
+    fn kill_regions(&mut self) {
+        self.let_go();
+        self.regions.clear();
+    }
+
+    /// An area (and its button's bevel) in the opposite colors: each
+    /// palette entry n as 15 - n, as SyncTERM inverts it.
+    fn invert_area(&mut self, r: &MouseRegion) {
+        let (x0, y0) = (r.x0.saturating_sub(r.edge), r.y0.saturating_sub(r.edge));
+        let (x1, y1) = ((r.x1 + r.edge).min(WIDTH - 1), (r.y1 + r.edge).min(HEIGHT - 1));
+        for y in y0..=y1 {
+            for x in x0..=x1.max(x0) {
+                if x < WIDTH && y < HEIGHT {
+                    self.pixels[y * WIDTH + x] ^= 0x0F;
+                }
+            }
+        }
+        self.dirty = true;
     }
 
     pub fn has_question(&self) -> bool {
@@ -537,7 +624,11 @@ impl Rip {
             {
                 let name = String::from_utf8_lossy(&text[i + 1..i + 1 + len]).to_ascii_uppercase();
                 if crate::ripvars::is_name(&name) {
-                    let value = match crate::ripvars::builtin(&name, self.mouse) {
+                    // A click's own place and button while what it sends is
+                    // filled in; the pointer otherwise.
+                    let (x, y) = self.mouse.unwrap_or(self.pointer);
+                    let buttons = if self.mouse.is_some() || self.held.is_some() { 1 } else { 0 };
+                    let value = match crate::ripvars::builtin(&name, (x, y, buttons)) {
                         Some(v) => Some(v),
                         None if self.action(s, &name) => Some(String::new()),
                         None => self.vars.get(&name).cloned(),
@@ -571,7 +662,7 @@ impl Rip {
                 s.fill_rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, Cell { ch: b' ', link: 0, ..s.pen });
                 s.move_to(x0, y0);
             }
-            "MKILL" => self.regions.clear(),
+            "MKILL" => self.kill_regions(),
             // SyncTERM's six sounds, one after another on its effects
             // channel.
             "BEEP" | "BLIP" | "MUSIC" | "ALARM" | "PHASER" | "REVPHASER" => {
@@ -893,7 +984,7 @@ impl Rip {
                 let v = self.view;
                 self.region((x0 + v.x0, y0 + v.y0, x1 + v.x0, y1 + v.y0), clk == 1, clr == 1, text);
             }
-            (1, b'K') => self.regions.clear(),
+            (1, b'K') => self.kill_regions(),
             (1, b'T') => {
                 let (x0, y0, x1) = (a.i2(), a.i2(), a.i2());
                 self.text_block = Some(TextBlock { x0, x1, y: y0 });
@@ -1089,6 +1180,7 @@ impl Rip {
             stroke_fonts: std::mem::take(&mut self.stroke_fonts).map(|f| f.filter(Option::is_some)),
             button: self.button,
             clipboard: self.clipboard.take(),
+            pointer: self.pointer,
             ..Rip::default()
         };
         s.set_scroll_region(0, s.rows() - 1);
@@ -1228,7 +1320,7 @@ impl Rip {
             return log::debug!("RIP: more than {MAX_REGIONS} mouse areas");
         }
         let (x1, y1) = (x1.max(x0).min(WIDTH - 1), y1.max(y0).min(HEIGHT - 1));
-        self.regions.push(MouseRegion { x0, y0, x1, y1, invert, clear, hotkey: None, text });
+        self.regions.push(MouseRegion { x0, y0, x1, y1, invert, edge: 0, clear, hotkey: None, text });
     }
 
     fn copy_to_clipboard(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
@@ -1434,6 +1526,7 @@ impl Rip {
             self.region(area, invert, false, host_command(command));
             if let Some(r) = self.regions.last_mut() {
                 r.hotkey = (hotkey != 0).then_some(hotkey);
+                r.edge = if st.flags & button::BEVEL != 0 { st.bevel } else { 0 };
             }
         }
     }
@@ -1804,6 +1897,72 @@ mod tests {
         let t = term(b"!|Y020004|@0A0AA\r\n");
         let lit = |y0: usize, y1: usize| (y0..y1).any(|y| (0..60).any(|x| px(&t, x, y) != 0));
         assert!(lit(10, 19) && !lit(19, 60));
+    }
+
+    #[test]
+    fn a_held_click_shows_inverted_and_is_sent_when_let_go() {
+        // A white bar, and over it an area shown inverted while it is held
+        // (clk 1): (0, 0) to (10, 10).
+        let mut t = term(b"!|c0F|S010F|B00002S2S|1M0000000A0A1000000one^m\r\n");
+        let before = t.rip().unwrap().pixels().to_vec();
+        let inverted = |t: &Terminal, (x0, y0, x1, y1): (usize, usize, usize, usize)| {
+            let p = t.rip().unwrap().pixels();
+            (0..HEIGHT).all(|y| {
+                (0..WIDTH).all(|x| {
+                    let inside = (x0..=x1).contains(&x) && (y0..=y1).contains(&y);
+                    p[y * WIDTH + x] == if inside { before[y * WIDTH + x] ^ 0x0F } else { before[y * WIDTH + x] }
+                })
+            })
+        };
+        // Down: shown inverted, nothing sent yet.
+        assert!(t.rip_down(5, 5));
+        assert!(inverted(&t, (0, 0, 10, 10)), "not inverted while held");
+        assert!(t.take_replies().is_empty());
+        // Up on it: drawn back, and sent.
+        assert_eq!(t.rip_up(Some((6, 6))), Some(b"one\r".to_vec()));
+        assert_eq!(t.rip().unwrap().pixels(), &before[..]);
+        // Slid off it before letting go, or off the graphics: drawn back,
+        // and nothing is sent.
+        for off in [Some((200, 200)), None] {
+            assert!(t.rip_down(5, 5));
+            assert_eq!(t.rip_up(off), None);
+            assert_eq!(t.rip().unwrap().pixels(), &before[..]);
+        }
+        // Where there is nothing to click, nothing is held.
+        assert!(!t.rip_down(300, 300));
+        assert_eq!(t.rip_up(Some((300, 300))), None);
+        // A button that inverts (flag 2) is inverted with its bevel (2).
+        let mut t = term(
+            b"!|1B00000200EA020F000F080700000000000000|1U1E0A2S1E0000<>B<>two^m\r\n",
+        );
+        let before = t.rip().unwrap().pixels().to_vec();
+        assert!(t.rip_down(75, 30));
+        let p = t.rip().unwrap().pixels();
+        let flipped = |x: usize, y: usize| p[y * WIDTH + x] == before[y * WIDTH + x] ^ 0x0F;
+        assert!(flipped(48, 8) && flipped(102, 52) && flipped(75, 30) && !flipped(47, 8) && !flipped(103, 52));
+        assert_eq!(t.rip_up(Some((75, 30))), Some(b"two\r".to_vec()));
+        assert_eq!(t.rip().unwrap().pixels(), &before[..]);
+        // Areas taken away while one is held: it is drawn back first.
+        assert!(t.rip_down(75, 30));
+        t.feed(b"!|1K\r\n");
+        assert_eq!(t.rip().unwrap().pixels(), &before[..]);
+        assert_eq!(t.rip_up(Some((75, 30))), None);
+    }
+
+    #[test]
+    fn mouse_variables_say_where_the_pointer_is() {
+        let mut t = term(b"");
+        t.rip_pointer(320, 175);
+        t.feed(b"!|1\x1b0000Q3 $X$ $Y$ $XY$ $XYM$ $M$^M\r\n");
+        assert_eq!(t.take_replies(), b"Q3 0320 0175 0320:0175 0320:0175:000 000\r");
+        // What a click sends has the click's own place, the left button
+        // down.
+        t.feed(b"!|1M0000000A0A0000000at $XY$ $M$\r\n");
+        assert_eq!(t.rip_press(5, 6), Some(b"at 0005:0006 100".to_vec()));
+        // And after it, the pointer's again.
+        t.rip_pointer(7, 8);
+        t.feed(b"!|1\x1b0000$XYM$\r\n");
+        assert_eq!(t.take_replies(), b"0007:0008:000");
     }
 
     #[test]

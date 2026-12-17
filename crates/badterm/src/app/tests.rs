@@ -51,6 +51,11 @@ fn paths(home: &std::path::Path) -> Paths {
 impl Seat {
     /// In a call to a BBS that has said nothing yet.
     fn new(name: &str) -> Seat {
+        Seat::with(name, |_| {})
+    }
+
+    /// The same, its directory entry changed first.
+    fn with(name: &str, change: impl FnOnce(&mut Entry)) -> Seat {
         let home = std::env::temp_dir().join(format!("badterm-app-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
@@ -72,6 +77,7 @@ impl Seat {
         let door = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut entry = Entry::from_address(&format!("raw://{}", door.local_addr().unwrap())).unwrap();
         (entry.username, entry.password) = ("caller".into(), "secret".into());
+        change(&mut entry);
         app.open_call(entry, None, call::Slot::New);
         let bbs = door.accept().unwrap().0;
         bbs.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
@@ -433,6 +439,33 @@ fn only_clicks_on_its_screen_are_the_bbss() {
     s.down((5, 5));
     s.up((5, 25));
     assert_eq!(s.heard(), b"\x1b[<0;6;6M\x1b[<0;6;25m");
+}
+
+#[test]
+fn a_rip_area_is_shown_pressed_and_sends_when_let_go_on() {
+    let mut s = Seat::with("rip-click", |e| e.encoding = Encoding::Rip);
+    // A mouse area over the left half of the graphics, shown inverted while
+    // it is held.
+    s.says("!|1M0000008V9P1000000left^m\r\n");
+    let lit = |s: &Seat| s.app.tabs[s.app.active].session.term.rip().unwrap().pixels()[50 * 640 + 100];
+    assert_eq!(lit(&s), 0);
+    // Down on it: pressed, and nothing sent yet.
+    s.down((10, 5));
+    assert_eq!((lit(&s), s.heard()), (15, b"".to_vec()));
+    // Up on it: drawn back, and sent.
+    s.up((12, 6));
+    assert_eq!((lit(&s), s.heard()), (0, b"left\r".to_vec()));
+    // Slid off it before letting go: nothing.
+    s.down((10, 5));
+    s.up((70, 5));
+    assert_eq!((lit(&s), s.heard()), (0, b"".to_vec()));
+    // Where the pointer is, for the BBS's $X$ and $Y$: about an eighth of
+    // the way across and a fifth down.
+    s.point((10, 5));
+    s.says("!|1\x1b0000$X$ $Y$\r\n");
+    let heard = String::from_utf8(s.heard()).unwrap();
+    let at: Vec<usize> = heard.split(' ').map(|n| n.parse().unwrap()).collect();
+    assert!((60..110).contains(&at[0]) && (40..110).contains(&at[1]), "{heard}");
 }
 
 #[test]

@@ -768,13 +768,35 @@ impl Terminal {
         }
     }
 
-    /// A click on the RIP graphics at (x, y): what to send, if anything
-    /// (see [`crate::rip::Rip::press`]).
+    /// A click on the RIP graphics at (x, y), down and up at once: what to
+    /// send, if anything (see [`crate::rip::Rip::press`]).
     pub fn rip_press(&mut self, x: usize, y: usize) -> Option<Vec<u8>> {
         let (rip, screen, mut io) = self.rip_io()?;
         let out = rip.press(screen, x, y, &mut io);
         self.rip_events();
         out
+    }
+
+    /// The mouse button went down on the RIP graphics at (x, y): true if
+    /// there is something there to click (see [`crate::rip::Rip::down`]).
+    pub fn rip_down(&mut self, x: usize, y: usize) -> bool {
+        self.rip.as_deref_mut().is_some_and(|rip| rip.down(x, y))
+    }
+
+    /// The mouse button came up, at (x, y) on the RIP graphics or off them:
+    /// what to send, if anything (see [`crate::rip::Rip::up`]).
+    pub fn rip_up(&mut self, at: Option<(usize, usize)>) -> Option<Vec<u8>> {
+        let (rip, screen, mut io) = self.rip_io()?;
+        let out = rip.up(screen, at, &mut io);
+        self.rip_events();
+        out
+    }
+
+    /// Where the mouse pointer is on the RIP graphics.
+    pub fn rip_pointer(&mut self, x: usize, y: usize) {
+        if let Some(rip) = self.rip.as_deref_mut() {
+            rip.pointer(x, y);
+        }
     }
 
     /// A key typed, as the bytes for the BBS: with RIP, a button's hot key

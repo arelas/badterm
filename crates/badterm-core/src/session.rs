@@ -321,10 +321,17 @@ impl Session {
         }
     }
 
-    /// A click on the RIP graphics: send what it sends. False if it sends
-    /// nothing (now: a question for the user may come first).
-    pub fn rip_press(&mut self, x: usize, y: usize) -> bool {
-        let out = self.term.rip_press(x, y);
+    /// The mouse button went down on the RIP graphics: true if there is
+    /// something there to click, shown pressed until it comes up.
+    pub fn rip_down(&mut self, x: usize, y: usize) -> bool {
+        self.term.rip_down(x, y)
+    }
+
+    /// The mouse button came up, on the RIP graphics or off them (None):
+    /// send what the click sends. False if it sends nothing (now: a
+    /// question for the user may come first).
+    pub fn rip_up(&mut self, at: Option<(usize, usize)>) -> bool {
+        let out = self.term.rip_up(at);
         if let Some(text) = &out {
             self.send(text);
         }

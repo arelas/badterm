@@ -278,6 +278,9 @@ pub struct App {
     /// was last reported (cell and pixel), so moves within it aren't sent.
     mouse_held: Option<u8>,
     mouse_reported: Option<((usize, usize), (usize, usize))>,
+    /// The call (by its tab's id) whose RIP button or mouse area the left
+    /// button went down on: it sends its command when the button comes up.
+    rip_held: Option<u64>,
     settings: Settings,
     settings_file: SettingsFile,
     /// Plays ANSI music.
@@ -406,6 +409,7 @@ impl App {
             hover: None,
             mouse_held: None,
             mouse_reported: None,
+            rip_held: None,
             view_rect: (0, 0, 1, 1),
             shape: shape::WindowShape::default(),
             pace: pace::Pace::default(),
