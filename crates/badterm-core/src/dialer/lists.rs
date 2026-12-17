@@ -92,8 +92,15 @@ pub fn import(path: &Path) -> Result<Imported> {
             );
         }
         let format = Format::from_path(path).or_else(|| sniff(text));
+        // (In BadTerm's own, no group means none; icy_term's is another
+        // program's list, as a .toml.)
+        let mut ours = matches!(format, Some(Format::Toml | Format::Json));
         let entries = match format {
-            Some(Format::Toml) => from_toml(text, &mut left_out),
+            Some(Format::Toml) => {
+                let (entries, icy_term) = from_toml(text, &mut left_out);
+                ours &= !icy_term;
+                entries
+            }
             Some(Format::Json) => from_json(text)?,
             Some(Format::Csv) => from_csv(text)?,
             Some(Format::SyncTerm) => {
@@ -120,8 +127,7 @@ pub fn import(path: &Path) -> Result<Imported> {
             Some(Format::NetRunner) => unreachable!("NetRunner phone books are read before decoding"),
             None => bail!("{} is no list that BadTerm knows. It reads {KNOWN}", path.display()),
         };
-        // (In BadTerm's own, no group means none.)
-        (entries, matches!(format, Some(Format::Toml | Format::Json)))
+        (entries, ours)
     };
     let mut entries = finish_import(entries);
     if entries.is_empty() && left_out.is_empty() {
@@ -198,12 +204,12 @@ fn sniff(text: &str) -> Option<Format> {
     }
 }
 
-/// BadTerm's own, or icy_term's phone book.
-fn from_toml(text: &str, left_out: &mut LeftOut) -> Vec<Entry> {
+/// BadTerm's own, or icy_term's phone book (true).
+fn from_toml(text: &str, left_out: &mut LeftOut) -> (Vec<Entry>, bool) {
     let (mut table, _) = files::read_toml(text);
     match table.remove("addresses") {
-        Some(Value::Array(all)) => all.iter().filter_map(|a| from_icy_term(a.as_table()?, left_out)).collect(),
-        _ => Directory::from_table(table).entries,
+        Some(Value::Array(all)) => (all.iter().filter_map(|a| from_icy_term(a.as_table()?, left_out)).collect(), true),
+        _ => (Directory::from_table(table).entries, false),
     }
 }
 
@@ -833,7 +839,8 @@ mod tests {
             added: v[0].added,
             ..Entry::default()
         };
-        assert_eq!(v[0], crazy);
+        // Another program's list: its boards are a group, by its name.
+        assert_eq!(v[0], Entry { group: "phonebook".into(), ..crazy });
         assert_eq!((v[1].protocol, v[1].port, v[1].encoding), (Protocol::Raw, 6400, Encoding::Petscii));
         assert_eq!((v[2].protocol, v[2].port), (Protocol::Ssh, 22));
     }
