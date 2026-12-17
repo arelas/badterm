@@ -981,10 +981,11 @@ mod tests {
             "trailing ",
             "a\\b",
             "c:x",
-            "link/x",
             "1/2/3/4/5/6/7/8/9",
         ];
-        for name in bad {
+        // (Only where the link could be made: elsewhere it is a plain folder.)
+        let through_the_link = cfg!(unix).then_some("link/x");
+        for name in bad.into_iter().chain(through_the_link) {
             store(&mut st, &mut s, name, b"x");
             apc(&mut st, &mut s, &format!("SyncTERM:C;Append;{name};0;1;{}", BASE64.encode(b"x")));
         }

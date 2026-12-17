@@ -1551,15 +1551,20 @@ mod tests {
         // Slow is not stopped.
         let q = p.clone();
         p.take().clear();
+        // (Well inside the patience, however busy the machine: it takes some
+        // each time until it is told to stop.)
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = done.clone();
         let slow = thread::spawn(move || {
-            for _ in 0..8 {
-                thread::sleep(Pipe::STALLED / 3);
+            while !finished.load(std::sync::atomic::Ordering::Relaxed) {
+                thread::sleep(Pipe::STALLED / 5);
                 let mut w = q.take();
                 let n = w.len().min(5);
                 w.drain(..n);
             }
         });
         assert!(p.put(&[0.0; 40], 5));
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
         slow.join().unwrap();
         // Told it is gone, it doesn't wait at all.
         p.lose();
