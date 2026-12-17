@@ -85,7 +85,7 @@ impl LoginPrompt {
             label(s, x + 3, row, line, t.field_value.fg(), t.field_value.bg());
             row += 1;
         }
-        text(s, x + 3, row, W - 6, &truncate(&self.question, W - 6), t.window.fg(), t.window.bg());
+        text(s, x + 3, row, W - 6, &truncate(&self.question, W - 6), t.window_text.fg(), t.window_text.bg());
         let cursor = self.field.draw(s, x + 3, row + 1, W - 6, !self.echo, t.input.fg(), t.input.bg());
         row += 3;
         if self.can_remember {
@@ -101,7 +101,7 @@ impl LoginPrompt {
             );
             row += 1;
         }
-        label(s, x + 3, row, "Enter log in   Esc cancel", t.keys.fg(), t.keys.bg());
+        key_line(s, x + 3, row, W - 6, "Enter log in   Esc cancel", t.keys, t.window_text);
         cursor
     }
 }

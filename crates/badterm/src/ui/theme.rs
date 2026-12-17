@@ -132,6 +132,26 @@ impl<'de> Deserialize<'de> for Palette {
     }
 }
 
+/// The metal a scheme's windows are made of, from its light to its shadow,
+/// and the fire on them and that fire's rim: six of the 16 colors. Theme
+/// files write them as color names (see [`super::metal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Metal(pub [u8; 6]);
+
+impl Serialize for Metal {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.map(|c| COLOR_NAMES[(c & 15) as usize]).serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Metal {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Metal, D::Error> {
+        #[derive(Deserialize)]
+        struct Name(#[serde(with = "color_name")] u8);
+        Ok(Metal(<[Name; 6]>::deserialize(d)?.map(|n| n.0)))
+    }
+}
+
 macro_rules! theme {
     ($($field:ident: $name:literal),* $(,)?) => {
         /// The interface colors.
@@ -142,6 +162,10 @@ macro_rules! theme {
             /// Its own colors for the 16 VGA ones, if it has them.
             #[serde(skip_serializing_if = "Option::is_none")]
             pub palette: Option<Palette>,
+            /// What its windows and the logo over the directory are made
+            /// of, if not what its other colors suggest.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub metal: Option<Metal>,
         }
 
         impl Theme {
@@ -280,6 +304,7 @@ const fn unfilled(dark: u8, bright: u8) -> Theme {
         note: a(DARK_GRAY, BLACK),
         error: a(LIGHT_RED, BLACK),
         palette: None,
+        metal: None,
     }
 }
 
@@ -313,6 +338,7 @@ pub const SCHEMES: [(&str, Theme); 14] = [
             note: a(DARK_GRAY, BLACK),
             error: a(LIGHT_RED, BLACK),
             palette: None,
+            metal: None,
         },
     ),
     (
@@ -338,6 +364,7 @@ pub const SCHEMES: [(&str, Theme); 14] = [
             note: a(DARK_GRAY, BLACK),
             error: a(LIGHT_RED, BLACK),
             palette: None,
+            metal: None,
         },
     ),
     (
@@ -363,6 +390,7 @@ pub const SCHEMES: [(&str, Theme); 14] = [
             note: a(DARK_GRAY, BLUE),
             error: a(LIGHT_RED, BLUE),
             palette: None,
+            metal: Some(Metal([WHITE, LIGHT_CYAN, CYAN, DARK_GRAY, YELLOW, BROWN])),
         },
     ),
     (
@@ -388,6 +416,7 @@ pub const SCHEMES: [(&str, Theme); 14] = [
             note: a(DARK_GRAY, GRAY),
             error: a(RED, GRAY),
             palette: None,
+            metal: Some(Metal([WHITE, LIGHT_CYAN, CYAN, BLUE, YELLOW, BROWN])),
         },
     ),
     (
@@ -413,6 +442,7 @@ pub const SCHEMES: [(&str, Theme); 14] = [
             note: a(GREEN, BLACK),
             error: a(WHITE, BLACK),
             palette: None,
+            metal: None,
         },
     ),
     (
@@ -438,6 +468,7 @@ pub const SCHEMES: [(&str, Theme); 14] = [
             note: a(BROWN, BLACK),
             error: a(WHITE, BLACK),
             palette: None,
+            metal: None,
         },
     ),
     (
@@ -463,6 +494,7 @@ pub const SCHEMES: [(&str, Theme); 14] = [
             note: a(DARK_GRAY, BLACK),
             error: a(WHITE, BLACK),
             palette: None,
+            metal: None,
         },
     ),
     (
@@ -488,6 +520,7 @@ pub const SCHEMES: [(&str, Theme); 14] = [
             note: a(BLUE, CYAN),
             error: a(LIGHT_RED, CYAN),
             palette: None,
+            metal: Some(Metal([WHITE, LIGHT_CYAN, LIGHT_BLUE, BLUE, YELLOW, BROWN])),
         },
     ),
     (
@@ -513,6 +546,7 @@ pub const SCHEMES: [(&str, Theme); 14] = [
             note: a(LIGHT_RED, RED),
             error: a(YELLOW, RED),
             palette: None,
+            metal: None,
         },
     ),
     (
@@ -538,6 +572,7 @@ pub const SCHEMES: [(&str, Theme); 14] = [
             note: a(BLACK, MAGENTA),
             error: a(YELLOW, MAGENTA),
             palette: None,
+            metal: Some(Metal([LIGHT_CYAN, LIGHT_MAGENTA, LIGHT_BLUE, BLUE, YELLOW, BROWN])),
         },
     ),
     ("Dark blue", unfilled(BLUE, LIGHT_BLUE)),
@@ -565,6 +600,7 @@ pub const SCHEMES: [(&str, Theme); 14] = [
             note: a(DARK_GRAY, BLUE),
             error: a(LIGHT_RED, BLUE),
             palette: Some(BAD_CLUSTER),
+            metal: Some(Metal([LIGHT_CYAN, CYAN, GREEN, GREEN, YELLOW, BROWN])),
         },
     ),
     (
@@ -590,6 +626,7 @@ pub const SCHEMES: [(&str, Theme); 14] = [
             note: a(CYAN, BLUE),
             error: a(RED, BLUE),
             palette: Some(DRACULA),
+            metal: Some(Metal([LIGHT_CYAN, YELLOW, BROWN, GREEN, LIGHT_MAGENTA, BROWN])),
         },
     ),
 ];

@@ -469,7 +469,7 @@ impl FilePicker {
         frame(s, x, y, w, h, title, t.window.fg(), t.window.bg());
         label(s, x + 2, y + 1, &truncate(note, w - 4), t.window_text.fg(), t.window_text.bg());
         let cursor = self.draw(s, x + 2, y + 3, w - 4, h - 6);
-        label(s, x + 2, y + h - 2, &truncate(&self.keys(enter), w - 4), t.keys.fg(), t.keys.bg());
+        key_line(s, x + 2, y + h - 2, w - 4, &self.keys(enter), t.keys, t.window_text);
         cursor
     }
 

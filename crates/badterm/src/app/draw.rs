@@ -92,6 +92,7 @@ impl App {
     }
 
     pub(super) fn redraw(&mut self) {
+        ui::metal::set_time(self.started.elapsed().as_secs_f64());
         self.draw_status();
         self.dialer.news = self.update.as_ref().map(|(v, at)| updater::line(v, at, self.install.is_some()));
         let dialer_cursor =
@@ -131,13 +132,7 @@ impl App {
             }
         }
         let overlay = match self.tabs.get_mut(self.active) {
-            Some(tab)
-                if tab.login.is_some()
-                    || tab.save_prompt.is_some()
-                    || tab.upload_prompt.is_some()
-                    || tab.download_prompt.is_some()
-                    || tab.session.transfer().is_some() =>
-            {
+            Some(tab) if tab.has_dialog() => {
                 let sc = &tab.session.term.screen;
                 for y in 0..sc.rows() {
                     for (x, cell) in sc.row(y).iter().enumerate() {
@@ -145,6 +140,11 @@ impl App {
                             *c = *cell;
                         }
                     }
+                }
+                // The BBS goes dark behind it, unless it has graphics under
+                // its text, which this cannot reach.
+                if bbs_graphics(&tab.session).is_none() {
+                    ui::metal::dim(&mut self.overlay, &sc.look, sc.ice_colors);
                 }
                 if let Some(login) = &tab.login {
                     overlay_cursor = Some(login.draw(&mut self.overlay));
@@ -241,6 +241,11 @@ impl App {
                         *cell = *c;
                     }
                 }
+            }
+            if frame.graphics.is_none() {
+                let own = ui::theme::ui_look();
+                let look = if frame.look_rows > 0 { frame.look } else { &own };
+                ui::metal::dim(&mut sc, look, frame.ice);
             }
             let live: Vec<&str> = self
                 .tabs

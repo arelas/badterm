@@ -15,7 +15,7 @@ const W: usize = 64;
 
 /// Draw the progress window for an active transfer with `protocol`.
 pub fn draw_progress(s: &mut Screen, protocol: &str, p: &Progress) {
-    let (x, y, h) = ((s.cols() - W) / 2, 8, 9);
+    let (x, y, h) = ((s.cols() - W) / 2, 7, 11);
     let title = match p.direction {
         Direction::Download => format!("{protocol} Download"),
         Direction::Upload => format!("{protocol} Upload"),
@@ -24,7 +24,7 @@ pub fn draw_progress(s: &mut Screen, protocol: &str, p: &Progress) {
     frame(s, x, y, W, h, &title, t.window.fg(), t.window.bg());
     let inner = W - 6;
     let name = if p.file_name.is_empty() { "waiting for the other side..." } else { p.file_name.as_str() };
-    text(s, x + 3, y + 2, inner, &format!("File: {name}"), t.window.fg(), t.window.bg());
+    text(s, x + 3, y + 2, inner, &truncate(name, inner), t.field_value.fg(), t.field_value.bg());
 
     let fraction = match p.file_size {
         Some(size) if size > 0 => (p.file_bytes as f64 / size as f64).min(1.0),
@@ -32,12 +32,9 @@ pub fn draw_progress(s: &mut Screen, protocol: &str, p: &Progress) {
         None => 0.0,
     };
     let bar_w = inner - 6;
-    let filled = (fraction * bar_w as f64).round() as usize;
-    let mut bar = vec![0xB2; filled];
-    bar.resize(bar_w, 0xB0);
-    s.draw_text(x + 3, y + 3, &bar, t.field_value.fg(), t.field_value.bg());
+    metal::progress(s, x + 3, y + 4, bar_w, fraction, t.window.bg());
     if p.file_size.is_some() {
-        label(s, x + 3 + bar_w + 1, y + 3, &format!("{:>3}%", (fraction * 100.0) as u32), t.keys.fg(), t.keys.bg());
+        label(s, x + 3 + bar_w + 1, y + 4, &format!("{:>3}%", (fraction * 100.0) as u32), t.keys.fg(), t.keys.bg());
     }
 
     let rate = p.rate();
@@ -52,7 +49,7 @@ pub fn draw_progress(s: &mut Screen, protocol: &str, p: &Progress) {
             line.push_str(&format!("   ETA {}:{:02}", eta / 60, eta % 60));
         }
     }
-    text(s, x + 3, y + 4, inner, &line, t.window_text.fg(), t.window_text.bg());
+    text(s, x + 3, y + 5, inner, &line, t.window_text.fg(), t.window_text.bg());
 
     let mut files = format!("Files done: {}", p.files_done);
     if let Some(at) = p.resumed_at {
@@ -61,9 +58,9 @@ pub fn draw_progress(s: &mut Screen, protocol: &str, p: &Progress) {
     if p.files_queued > 0 {
         files.push_str(&format!("   queued: {}", p.files_queued));
     }
-    text(s, x + 3, y + 5, inner, &files, t.window_text.fg(), t.window_text.bg());
-    let hint = "Esc cancels";
-    label(s, x + (W - hint.len()) / 2, y + 7, hint, t.keys.fg(), t.keys.bg());
+    text(s, x + 3, y + 6, inner, &files, t.window_text.fg(), t.window_text.bg());
+    let hint = "Esc Cancel";
+    key_line(s, x + (W - hint.len()) / 2, y + 8, hint.len(), hint, t.keys, t.window_text);
 }
 
 /// The file transfer protocols, as offered.
@@ -171,7 +168,7 @@ impl UploadPrompt {
         } else {
             "Enter send  Space mark  \u{2190}\u{2192} protocol  Bksp up  Tab path  Esc cancel".to_string()
         };
-        label(s, x + 2, y + h - 2, &truncate(&keys, w - 4), t.keys.fg(), t.keys.bg());
+        key_line(s, x + 2, y + h - 2, w - 4, &keys, t.keys, t.window_text);
         cursor
     }
 }
@@ -257,7 +254,15 @@ impl DownloadPrompt {
             label(s, x + 2, y + 10, "Save as:", t.field_name.fg(), t.field_name.bg());
             cursor = Some(self.name.draw(s, x + 11, y + 10, w - 13, false, t.input.fg(), t.input.bg()));
         }
-        label(s, x + 2, y + 12, "\u{2191}\u{2193} protocol   Enter start   Esc cancel", t.keys.fg(), t.keys.bg());
+        key_line(
+            s,
+            x + 2,
+            y + 12,
+            w - 4,
+            "\u{2191}\u{2193} protocol   Enter start   Esc cancel",
+            t.keys,
+            t.window_text,
+        );
         cursor
     }
 }

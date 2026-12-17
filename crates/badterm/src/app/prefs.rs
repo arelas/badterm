@@ -151,6 +151,7 @@ impl App {
         self.load_bezel();
         crate::hotkeys::set(&self.settings.hotkeys);
         ui::theme::set_current(self.settings.colors);
+        ui::metal::set_art(self.settings.art);
         self.idle_screen = idle_screen();
         if self.settings.music == Music::Off {
             self.player.stop();

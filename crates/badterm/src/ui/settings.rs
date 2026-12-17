@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use badterm_core::screen::{Cell, Screen};
+use badterm_core::screen::Screen;
 
 use super::files::{FilePicker, PickerAction};
 use super::macro_edit::{EditAction, MacroEditor};
@@ -32,7 +32,7 @@ pub enum Action {
     Export(String),
 }
 
-const ITEMS: [&str; 31] = [
+const ITEMS: [&str; 32] = [
     "Phosphor mode",
     "Scanlines",
     "Character cells",
@@ -64,6 +64,7 @@ const ITEMS: [&str; 31] = [
     "Hotkeys...",
     "New entries' font",
     "New entries' screen",
+    "BadTerm's screens",
 ];
 const I_CRT: usize = 0;
 const I_SCANLINES: usize = 1;
@@ -93,6 +94,7 @@ const I_GLOW: usize = 27;
 const I_HOTKEYS: usize = 28;
 const I_ENTRY_FONT: usize = 29;
 const I_ENTRY_SCREEN: usize = 30;
+const I_ART: usize = 31;
 /// Items typed in, like the folders: Enter opens a prompt.
 const TEXT_ITEMS: [usize; 3] = [I_PORT, I_INIT, I_DIAL];
 /// Items that open something rather than having a value.
@@ -103,7 +105,7 @@ const TABS: [(&str, &[usize]); 5] = [
     ("Display", &[I_CRT, I_GLOW, I_SCANLINES, I_CURVATURE, I_NINE_DOT, I_ASPECT, I_SCALING, I_BEZEL]),
     ("General", &[I_SPLASH, I_MUSIC, I_BELL, I_REDIAL, I_UPDATES, I_ENTRY_FONT, I_ENTRY_SCREEN, I_MACROS, I_HOTKEYS]),
     ("Folders", &[I_FOLDER, I_FOLDER + 1, I_FOLDER + 2, I_FOLDER + 3, I_FOLDER + 4]),
-    ("Colors", &[I_SCHEME, I_COLORS, I_IMPORT, I_EXPORT]),
+    ("Colors", &[I_SCHEME, I_ART, I_COLORS, I_IMPORT, I_EXPORT]),
     ("Modem", &[I_PORT, I_SPEED, I_FLOW, I_INIT, I_DIAL]),
 ];
 
@@ -498,6 +500,11 @@ impl SettingsUi {
             }
             I_REDIAL => s.redial = !s.redial,
             I_SPLASH => s.splash = !s.splash,
+            I_ART => {
+                let all = metal::Art::ALL;
+                let i = all.iter().position(|&a| a == s.art).unwrap_or(0);
+                s.art = all[step(i, all.len())];
+            }
             I_UPDATES => s.check_updates = !s.check_updates,
             I_SCHEME => {
                 // The built-in schemes, then the user's themes; from custom
@@ -525,12 +532,11 @@ impl SettingsUi {
         update: Option<&str>,
     ) -> Option<(usize, usize)> {
         let t = theme::current();
-        s.fill_rect(0, 0, COLS, ROWS, Cell::new(b' ', t.help.fg(), t.help.bg()));
-        let title = format!(" BadTerm {} \u{2502} Settings", env!("CARGO_PKG_VERSION"));
-        text(s, 0, 0, COLS, &title, t.title_bar.fg(), t.title_bar.bg());
+        page(s, "Settings");
         let mut cursor = None;
         if matches!(self.mode, Mode::Pick(..)) {
             self.draw_menu(s, settings, own_crt, update);
+            metal::dim(s, &theme::ui_look(), true);
             let Mode::Pick(item, picker) = &mut self.mode else { unreachable!() };
             let (title, note, enter) = match *item {
                 I_IMPORT => ("Import a Theme", "A BadTerm theme file (.toml), from anywhere", "import"),
@@ -544,6 +550,7 @@ impl SettingsUi {
             Mode::Parts | Mode::Grid { .. } => self.draw_colors(s, settings),
             Mode::Prompt(item, field) => {
                 self.draw_menu(s, settings, own_crt, update);
+                metal::dim(s, &theme::ui_look(), true);
                 let (title, hint) = match *item {
                     I_IMPORT => ("Import a Theme", "A BadTerm theme file (.toml), from anywhere"),
                     I_PORT => ("Serial Port", "/dev/ttyUSB0, /dev/cu.usbmodem1101, COM3..."),
@@ -561,6 +568,7 @@ impl SettingsUi {
             Mode::Hotkeys(sel, waiting) => self.draw_hotkeys(s, *sel, *waiting),
             Mode::Message(msg) => {
                 self.draw_menu(s, settings, own_crt, update);
+                metal::dim(s, &theme::ui_look(), true);
                 let lines = wrap(msg, 60);
                 let w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) + 6;
                 let (x, y) = ((COLS - w) / 2, 10);
@@ -583,7 +591,7 @@ impl SettingsUi {
             }
             Mode::Message(_) => "Press any key",
         };
-        text(s, 1, 24, COLS - 2, help, t.help.fg(), t.help.bg());
+        key_line(s, 1, 24, COLS - 2, help, t.help_key, t.help);
         cursor
     }
 
@@ -612,20 +620,19 @@ impl SettingsUi {
 
     fn draw_menu(&self, s: &mut Screen, settings: &Settings, own_crt: Option<&str>, update: Option<&str>) {
         let t = theme::current();
-        let (w, h) = (72, 16);
-        let (x, y) = ((COLS - w) / 2, 3);
+        let (w, h) = (72, 18);
+        let (x, y) = ((COLS - w) / 2, 4);
         frame(s, x, y, w, h, "Settings", t.window.fg(), t.window.bg());
         // The tabs, along the top as in NetRunner.
-        let mut tx = x + 2;
+        let mut tx = x + 4;
         for (i, (name, _)) in TABS.iter().enumerate() {
             let a = if i == self.tab { t.selected } else { t.window_text };
             let label_text = format!(" {name} ");
-            text(s, tx, y + 1, label_text.len(), &label_text, a.fg(), a.bg());
-            tx += label_text.len() + 1;
+            text(s, tx, y + 2, label_text.len(), &label_text, a.fg(), a.bg());
+            tx += label_text.len() + 3;
         }
-        divider(s, x, y + 2, w, t.window.fg(), t.window.bg());
         for (pos, &item) in TABS[self.tab].1.iter().enumerate() {
-            let yy = y + 4 + pos;
+            let yy = y + 5 + pos;
             let focused = item == self.item;
             let name_attr = if focused { t.keys } else { t.field_name };
             text(s, x + 2, yy, 20, &format!("{:>19}", ITEMS[item]), name_attr.fg(), name_attr.bg());
@@ -673,6 +680,11 @@ impl SettingsUi {
                 ScaleMode::Fit => "As large as fits, keeping the shape".to_string(),
                 ScaleMode::Stretch => "Fills the window; the shape follows it".to_string(),
             },
+            (I_ART, ..) => match settings.art {
+                metal::Art::Alive => "The logo's metal and fire".to_string(),
+                metal::Art::Still => "The logo's metal and fire, standing still".to_string(),
+                metal::Art::Plain => "No fire and no logo: more rows for the directory".to_string(),
+            },
             (I_BEZEL, ..) => "Your own: a PNG with a see-through screen, in bezels/".to_string(),
             (I_SCHEME | I_IMPORT | I_EXPORT, ..) => {
                 "Themes are kept in the themes folder (badterm --paths)".to_string()
@@ -709,6 +721,7 @@ impl SettingsUi {
             I_FLOW => s.modem.flow.name().into(),
             I_INIT => s.modem.init.clone(),
             I_DIAL => s.modem.dial.clone(),
+            I_ART => s.art.name().into(),
             I_SPLASH => if s.splash { "On, 2 seconds" } else { "Off" }.into(),
             I_UPDATES => if s.check_updates { "On, once a day" } else { "Off" }.into(),
             I_SCHEME => self.scheme_name(&s.colors).unwrap_or("Custom").into(),

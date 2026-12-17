@@ -63,12 +63,32 @@ fn logo() -> &'static [Cell] {
     })
 }
 
-pub fn draw(s: &mut Screen) {
+/// The start screen: the logo, with the keys to go on with in its corner.
+pub fn start(s: &mut Screen) {
+    picture(s);
+    let key = crate::hotkeys::label;
+    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    for (y, k, what) in
+        [(15, "D", "Directory"), (17, "O", "Settings"), (18, "F", "ANSI art"), (19, "Z", "Help"), (21, "X", "Exit")]
+    {
+        let k = key(k);
+        label(s, TEXT_X, y, &k, vga(14), vga(0));
+        label(s, TEXT_X + 7, y, what, vga(if y == 15 { 15 } else { 7 }), vga(0));
+    }
+    label(s, TEXT_X, 23, &version, vga(8), vga(0));
+    label(s, TEXT_X, 24, "badterm.com", vga(3), vga(0));
+}
+
+fn picture(s: &mut Screen) {
     for (i, cell) in logo().iter().enumerate() {
         if let Some(c) = s.cell_mut(i % COLS, i / COLS) {
             *c = *cell;
         }
     }
+}
+
+pub fn draw(s: &mut Screen) {
+    picture(s);
     // The corner: what it is, which version, where from.
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let lines = [

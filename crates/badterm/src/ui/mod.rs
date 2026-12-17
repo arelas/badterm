@@ -7,6 +7,7 @@ pub mod files;
 pub mod help;
 pub mod login;
 pub mod macro_edit;
+pub mod metal;
 pub mod save;
 pub mod settings;
 pub mod splash;
@@ -45,7 +46,7 @@ pub fn message_box(s: &mut Screen, title: &str, msg: &str) {
     let t = theme::current();
     frame(s, x, y, w, h, title, t.window.fg(), t.window.bg());
     for (i, l) in lines.iter().enumerate() {
-        label(s, x + 3, y + 2 + i, l, t.window.fg(), t.window.bg());
+        label(s, x + 3, y + 2 + i, l, t.window_text.fg(), t.window_text.bg());
     }
 }
 
@@ -67,7 +68,7 @@ pub fn confirm_box(s: &mut Screen, title: &str, msg: &str, choices: &[(&str, &st
     let (fg, bg) = (t.window.fg(), t.window.bg());
     frame(s, x, y, w, h, title, fg, bg);
     for (i, l) in lines.iter().enumerate() {
-        label(s, x + (w - l.chars().count()) / 2, y + 2 + i, l, fg, bg);
+        label(s, x + (w - l.chars().count()) / 2, y + 2 + i, l, t.window_text.fg(), bg);
     }
     let row_y = if lines.is_empty() { y + 2 } else { y + 3 + lines.len() };
     let mut cx = x + (w - row_len) / 2;
@@ -77,40 +78,46 @@ pub fn confirm_box(s: &mut Screen, title: &str, msg: &str, choices: &[(&str, &st
         }
         label(s, cx, row_y, key, t.keys.fg(), bg);
         cx += key.chars().count() + 1;
-        label(s, cx, row_y, what, fg, bg);
+        label(s, cx, row_y, what, t.field_value.fg(), bg);
         cx += what.chars().count();
     }
 }
 
-/// Draw a double-line box with a filled interior and an optional title.
+/// Draw a window with a bare inside and an optional title (see [`metal`]).
 pub fn frame(s: &mut Screen, x: usize, y: usize, w: usize, h: usize, title: &str, fg: Color, bg: Color) {
-    s.fill_rect(x, y, w, h, Cell::new(b' ', fg, bg));
-    let put = |s: &mut Screen, xx, yy, ch| s.draw_text(xx, yy, &[ch], fg, bg);
-    for xx in x + 1..x + w - 1 {
-        put(s, xx, y, 0xCD);
-        put(s, xx, y + h - 1, 0xCD);
-    }
-    for yy in y + 1..y + h - 1 {
-        put(s, x, yy, 0xBA);
-        put(s, x + w - 1, yy, 0xBA);
-    }
-    put(s, x, y, 0xC9);
-    put(s, x + w - 1, y, 0xBB);
-    put(s, x, y + h - 1, 0xC8);
-    put(s, x + w - 1, y + h - 1, 0xBC);
-    if !title.is_empty() {
-        let t = format!(" {title} ");
-        let tx = x + (w.saturating_sub(t.chars().count())) / 2;
-        label(s, tx, y, &t, theme::current().window_title.fg(), bg);
+    metal::window(s, x, y, w, h, title, Cell::new(b' ', fg, bg));
+}
+
+/// Start a page of BadTerm's own: bare, for its windows to stand on. Without
+/// the art, a bar along the top says what it is.
+pub fn page(s: &mut Screen, title: &str) {
+    let t = theme::current();
+    let (cols, rows) = (s.cols(), s.rows());
+    s.fill_rect(0, 0, cols, rows, Cell::new(b' ', t.help.fg(), t.help.bg()));
+    if metal::art() == metal::Art::Plain {
+        let title = format!(" BadTerm {} \u{2502} {title}", env!("CARGO_PKG_VERSION"));
+        text(s, 0, 0, cols, &title, t.title_bar.fg(), t.title_bar.bg());
     }
 }
 
-/// Draw a horizontal divider across a frame at row `y` (╟───╢).
-pub fn divider(s: &mut Screen, x: usize, y: usize, w: usize, fg: Color, bg: Color) {
-    let mut line = vec![0xC4; w];
-    line[0] = 0xC7;
-    line[w - 1] = 0xB6;
-    s.draw_text(x, y, &line, fg, bg);
+/// Keys and what they do, in one line: "Enter Dial  Ins Add" has the keys in
+/// `key`'s colors and the words after them in `words`'s. Two spaces or more
+/// part one from the next; a part that starts with a small letter or a
+/// bracket, or with "Press", "Type" or "Any", is only words.
+pub fn key_line(s: &mut Screen, x: usize, y: usize, width: usize, line: &str, key: theme::Attr, words: theme::Attr) {
+    text(s, x, y, width, &truncate(line, width), words.fg(), words.bg());
+    let mut at = 0;
+    for part in line.split("  ") {
+        let lead = part.len() - part.trim_start().len();
+        let first = part.trim_start().split(' ').next().unwrap_or("");
+        let n = first.chars().count();
+        let only_words = first.starts_with(|c: char| c.is_lowercase() || c == '(')
+            || ["Press", "Type", "Any", "Same"].contains(&first);
+        if !first.is_empty() && !only_words && at + lead + n <= width {
+            label(s, x + at + lead, y, first, key.fg(), words.bg());
+        }
+        at += part.chars().count() + 2;
+    }
 }
 
 /// A single-line text input.
@@ -284,6 +291,24 @@ mod tests {
             assert_eq!(tidy, "~/Downloads/BadTerm");
         }
         assert_eq!(tidy_path_in(&home.join("s").join("login.rhai"), &home.join("s")), "login.rhai");
+    }
+
+    #[test]
+    fn key_lines_color_the_keys() {
+        let t = theme::current();
+        let mut s = Screen::new(80, 1, 0);
+        let line = "Enter Dial  \u{2191}\u{2193} Choose a part   Any other key returns  (one file)  Esc Close";
+        key_line(&mut s, 1, 0, 78, line, t.help_key, t.help);
+        // (The arrows are control characters, which the text of a row leaves out.)
+        assert_eq!(Screen::row_text(s.row(0)).trim(), line.replace(['\u{2191}', '\u{2193}'], " "));
+        let keys: String =
+            s.row(0).iter().map(|c| if c.fg == t.help_key.fg() && c.ch != b' ' { '^' } else { ' ' }).collect();
+        let words: Vec<usize> =
+            keys.char_indices().filter(|(i, c)| *c == '^' && !keys[..*i].ends_with('^')).map(|(i, _)| i).collect();
+        let at = |w: &str| 1 + line.chars().position(|c| w.starts_with(c)).unwrap_or(0);
+        assert_eq!(words, [1, at("\u{2191}"), 1 + line.chars().count() - "Esc Close".len()], "{keys}");
+        // One that is cut off is cut as text, not in the middle of a color.
+        key_line(&mut s, 0, 0, 14, line, t.help_key, t.help);
     }
 
     #[test]

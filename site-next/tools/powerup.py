@@ -280,7 +280,7 @@ def shadow(cv, mask):
 
 
 
-def ki(cv, mask, rng, keep_clear, side=3.6, down=2.0, base=5.0, sky=1.0, min_blob=0):
+def ki(cv, mask, rng, keep_clear, side=3.6, down=2.0, base=5.0, sky=1.0, min_blob=0, crown=None):
     """The Super Saiyan aura: ki, not fire. White-hot against the word, white
     worked over gold, a gold body, and a rim of gold dark-shaded over brown,
     a glow and not a burn (a dark rim reads as fire). The body is solid
@@ -289,7 +289,10 @@ def ki(cv, mask, rng, keep_clear, side=3.6, down=2.0, base=5.0, sky=1.0, min_blo
     above TERM, each with hollow sides that draw it to a point. The bands
     follow the outline, so every tongue is the same nest of colours, smaller
     as it rises. White over gold needs a bright (iCE) background, as the piece
-    is flagged."""
+    is flagged.
+
+    `crown` is the outline to use in place of that beat, a height for each
+    column: header.py's moves."""
     d, dy = distance(mask)
     out = outside(mask)
     xs = np.arange(W)
@@ -305,6 +308,8 @@ def ki(cv, mask, rng, keep_clear, side=3.6, down=2.0, base=5.0, sky=1.0, min_blo
         beat.append(cx)
         cx += rng.uniform(4.4, 5.6)
         k += 1
+    if crown is not None:
+        spikes = crown
     up = base + spikes                                          # one size all round: BAD has no sky to spare
     # where the two words come close (the crotch under A, by the D) the ki is
     # pinched between them: thinner there, or it piles up into a slab

@@ -9,6 +9,7 @@ pub use badterm_core::modem::ModemConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::crt::{CrtMode, Curvature, Glow, Scanlines};
+use crate::ui::metal::Art;
 use crate::ui::theme::Theme;
 
 /// Which sound to play (Alt-M): ANSI music, and SyncTERM's audio.
@@ -208,6 +209,8 @@ pub struct Settings {
     pub macros: Vec<String>,
     /// Where files go and where pickers start; unset ones are the defaults.
     pub folders: Folders,
+    /// How BadTerm's own screens are drawn.
+    pub art: Art,
     /// Show the splash screen at start.
     pub splash: bool,
     /// Ask the project's server for a newer version, as BadTerm starts and
@@ -263,6 +266,7 @@ impl Default for Settings {
             bezel: String::new(),
             macros: vec![String::new(); crate::macros::COUNT],
             folders: Folders::default(),
+            art: Art::Alive,
             splash: true,
             check_updates: true,
             modem: ModemConfig::default(),
@@ -318,6 +322,7 @@ mod tests {
             bezel: "Beige".into(),
             macros: vec!["{user}^M".into(); 10],
             folders: Folders { downloads: Some("/tmp/dl".into()), ..Folders::default() },
+            art: Art::Plain,
             splash: false,
             check_updates: false,
             modem: ModemConfig { device: "/dev/ttyUSB0".into(), init: "AT&F".into(), ..ModemConfig::default() },

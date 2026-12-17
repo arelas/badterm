@@ -170,13 +170,11 @@ pub fn draw_picker_titled(
 ) -> Option<(usize, usize)> {
     let t = theme::current();
     let cols = s.cols();
-    s.fill_rect(0, 0, cols, s.rows(), Cell::new(b' ', t.help.fg(), t.help.bg()));
-    let title = format!(" BadTerm {} \u{2502} {title}", env!("CARGO_PKG_VERSION"));
-    text(s, 0, 0, cols, &title, t.title_bar.fg(), t.title_bar.bg());
-    frame(s, 2, 2, cols - 4, 21, "Choose a file", t.window.fg(), t.window.bg());
+    page(s, title);
+    frame(s, 2, 2, cols - 4, 21, title, t.window.fg(), t.window.bg());
     let cursor = picker.draw(s, 4, 3, cols - 8, 18);
     let help = format!("{enter}   Bksp up   Tab type a path   Esc cancel");
-    text(s, 1, 24, cols - 2, &help, t.help.fg(), t.help.bg());
+    key_line(s, 1, 24, cols - 2, &help, t.help_key, t.help);
     cursor
 }
 

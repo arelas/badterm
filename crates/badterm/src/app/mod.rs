@@ -247,6 +247,11 @@ pub struct App {
     shape: shape::WindowShape,
     /// When the next frame is drawn.
     pace: pace::Pace,
+    /// BadTerm's own screens move: since when, when next, and whether the
+    /// window has the keyboard (they rest when it doesn't).
+    started: Instant,
+    next_picture: Instant,
+    focused: bool,
     /// The window needs the whole picture, not only what changed in it.
     present_all: bool,
     /// The rows that changed in the last frame: a window with two buffers
@@ -288,6 +293,7 @@ impl App {
         let settings = Settings::load(&paths.settings);
         crate::hotkeys::set(&settings.hotkeys);
         ui::theme::set_current(settings.colors);
+        ui::metal::set_art(settings.art);
         let secrets: Rc<dyn Store> = Rc::new(Keychain);
         let mut dialer = DialerUi::new(paths.files.clone(), secrets.clone());
         dialer.scripts_dir = paths.scripts.clone();
@@ -339,6 +345,9 @@ impl App {
             view_rect: (0, 0, 1, 1),
             shape: shape::WindowShape::default(),
             pace: pace::Pace::default(),
+            started: Instant::now(),
+            next_picture: Instant::now(),
+            focused: true,
             present_all: true,
             last_changed: Vec::new(),
             settings,
@@ -409,6 +418,19 @@ impl App {
     /// monitor can show one ([`pace`]).
     fn request_redraw(&self) {
         self.pace.want();
+    }
+
+    /// Whether something of BadTerm's own that moves is on the screen.
+    fn moving(&self) -> bool {
+        let dialog = self.tabs.get(self.active).is_some_and(Tab::has_dialog);
+        ui::metal::art() == ui::metal::Art::Alive
+            && self.focused
+            && (self.dialer_open
+                || self.settings_open
+                || self.help_open
+                || self.confirm_exit
+                || self.art_picker.is_some()
+                || dialog)
     }
 
     /// How fast the monitor the window is on can show frames.
@@ -619,7 +641,12 @@ impl ApplicationHandler<UserEvent> for App {
                 ElementState::Pressed => self.on_key(event_loop, &event),
                 ElementState::Released => self.key_up(&event),
             },
-            WindowEvent::Focused(false) => self.keys_up(),
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if !focused {
+                    self.keys_up();
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => self.on_mouse_move(position.x, position.y),
             WindowEvent::MouseInput { state, button, .. } => self.on_mouse_button(button, state),
             WindowEvent::MouseWheel { delta, .. } => {
@@ -736,6 +763,13 @@ impl ApplicationHandler<UserEvent> for App {
             // What a script waits for may have come in any of the above.
             self.feed_script(t);
         }
+        if self.moving() {
+            if now >= self.next_picture {
+                self.next_picture = now + Duration::from_secs(1) / ui::metal::FPS;
+                self.request_redraw();
+            }
+            wake = wake.min(self.next_picture);
+        }
         if let Some(at) = self.pace.due() {
             match &self.gfx {
                 Some(g) if at <= Instant::now() => g.window.request_redraw(),
@@ -800,11 +834,15 @@ fn macro_index(code: KeyCode) -> Option<usize> {
     DIGITS.iter().position(|&d| d == code)
 }
 
-/// The screen shown with no session and the dialer closed: blank, with a
-/// hint in the middle (the status bar repeats it).
+/// The screen shown with no session and the dialer closed: the logo, and the
+/// keys to go on with. Without the art, the same in a few lines.
 pub(crate) fn idle_screen() -> Screen {
     let t = ui::theme::current();
     let mut s = Screen::new(COLS, ROWS, 0);
+    if ui::metal::art() != ui::metal::Art::Plain {
+        ui::splash::start(&mut s);
+        return s;
+    }
     s.fill_rect(0, 0, COLS, ROWS, Cell::new(b' ', t.help.fg(), t.help.bg()));
     // Like a terminal program's start-up banner, at the top left.
     let version = format!(

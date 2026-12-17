@@ -1,7 +1,7 @@
 //! The help screen (Alt-Z, as in Telix): every key on one page, grouped by
 //! what it is for. Any key closes it.
 
-use badterm_core::screen::{Cell, Screen};
+use badterm_core::screen::Screen;
 
 use super::*;
 
@@ -79,16 +79,13 @@ const KEY_W: usize = 10;
 
 pub fn draw(s: &mut Screen) {
     let t = theme::current();
-    s.fill_rect(0, 0, COLS, ROWS, Cell::new(b' ', t.help.fg(), t.help.bg()));
-    let title = format!(" BadTerm {} \u{2502} Help", env!("CARGO_PKG_VERSION"));
-    text(s, 0, 0, COLS, &title, t.title_bar.fg(), t.title_bar.bg());
-
+    page(s, "Help");
     frame(s, 0, 1, COLS, ROWS - 2, "Keys", t.window.fg(), t.window.bg());
     column(s, 2, &LEFT);
     column(s, 41, &RIGHT);
 
     let footer = format!("{} Settings and colors   Any other key returns", crate::hotkeys::label("O"));
-    label(s, 1, 24, &footer, t.help_key.fg(), t.help_key.bg());
+    key_line(s, 1, 24, COLS - 2, &footer, t.help_key, t.help);
 }
 
 /// A key as it is now: `@-D` is the directory's hotkey, wherever it was

@@ -19,8 +19,17 @@ use crate::secrets::{self, Store};
 pub const COLS: usize = 80;
 pub const ROWS: usize = 25;
 
-const LIST_TOP: usize = 4;
-const LIST_ROWS: usize = 17;
+/// The list's window: the row its top edge (and the column headings) is on,
+/// under the header or, without it, the title bar; and the one its foot is.
+fn list_window() -> (usize, usize) {
+    (if metal::art() == metal::Art::Plain { 1 } else { metal::HEADER_ROWS }, 21)
+}
+
+/// How many entries show at once.
+fn list_rows() -> usize {
+    let (top, foot) = list_window();
+    foot - top - 1
+}
 
 pub enum Action {
     None,
@@ -384,8 +393,8 @@ impl DialerUi {
             Mode::List => match key {
                 Key::Up => self.selected = self.selected.saturating_sub(1),
                 Key::Down if n > 0 => self.selected = (self.selected + 1).min(n - 1),
-                Key::PageUp => self.selected = self.selected.saturating_sub(LIST_ROWS),
-                Key::PageDown if n > 0 => self.selected = (self.selected + LIST_ROWS).min(n - 1),
+                Key::PageUp => self.selected = self.selected.saturating_sub(list_rows()),
+                Key::PageDown if n > 0 => self.selected = (self.selected + list_rows()).min(n - 1),
                 Key::Home => self.selected = 0,
                 Key::End => self.selected = n.saturating_sub(1),
                 Key::Enter if any => return Action::Connect(i),
@@ -694,8 +703,8 @@ impl DialerUi {
             }
             Key::Up => self.selected = self.selected.saturating_sub(1),
             Key::Down if n > 0 => self.selected = (self.selected + 1).min(n - 1),
-            Key::PageUp => self.selected = self.selected.saturating_sub(LIST_ROWS),
-            Key::PageDown if n > 0 => self.selected = (self.selected + LIST_ROWS).min(n - 1),
+            Key::PageUp => self.selected = self.selected.saturating_sub(list_rows()),
+            Key::PageDown if n > 0 => self.selected = (self.selected + list_rows()).min(n - 1),
             _ => {
                 let before = self.filter.value.clone();
                 self.filter.handle_key(key, mods);
@@ -761,41 +770,64 @@ impl DialerUi {
             self.group = None;
         }
         let t = theme::current();
-        s.fill_rect(0, 0, COLS, ROWS, Cell::new(b' ', t.help.fg(), t.help.bg()));
-        let title = format!(" BadTerm {} \u{2502} Dialing Directory", env!("CARGO_PKG_VERSION"));
-        text(s, 0, 0, COLS, &title, t.title_bar.fg(), t.title_bar.bg());
+        page(s, "Dialing Directory");
         let view = dir.view_group(&self.filter.value, self.group.as_deref());
-        let entries = |n: usize| if n == 1 { "entry" } else { "entries" };
-        let count = if let Some(g) = &self.group {
-            format!("{}: {} of {} {} ", truncate(g, 20), view.len(), dir.entries.len(), entries(dir.entries.len()))
-        } else if view.len() == dir.entries.len() {
-            format!("{} {} ", dir.entries.len(), entries(dir.entries.len()))
+        let total = dir.entries.len();
+        let entries = if total == 1 { "entry" } else { "entries" };
+        let count = if view.len() == total { total.to_string() } else { format!("{} of {total}", view.len()) };
+        if metal::art() == metal::Art::Plain {
+            let group = self.group.as_ref().map(|g| format!("{}: ", truncate(g, 20))).unwrap_or_default();
+            let line = format!("{group}{count} {entries} ");
+            let x = COLS - line.chars().count();
+            label(s, x, 0, &line, t.title_bar.fg(), t.title_bar.bg());
         } else {
-            format!("{} of {} {} ", view.len(), dir.entries.len(), entries(dir.entries.len()))
-        };
-        label(s, COLS - count.len(), 0, &count, t.title_bar.fg(), t.title_bar.bg());
-
-        frame(s, 0, 1, COLS, 21, "", t.border.fg(), t.border.bg());
-        s.fill_rect(1, LIST_TOP, COLS - 2, LIST_ROWS, Cell::new(b' ', t.entries.fg(), t.entries.bg()));
-        let header = format!(" {:<30} {:<30} {:<7} {:>5}", "Name", "Address", "Type", "Calls");
-        text(s, 1, 2, COLS - 2, &header, t.headings.fg(), t.headings.bg());
-        divider(s, 0, 3, COLS, t.border.fg(), t.border.bg());
+            // The wordmark, and in the dark it leaves at the right which
+            // BadTerm this is and what is listed.
+            metal::header(s);
+            let group = self.group.as_ref().map(|g| truncate(g, 10)).unwrap_or_default();
+            let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+            metal::on_header(s, 1, &version, true, false);
+            metal::on_header(s, 2, "badterm.com", false, false);
+            metal::on_header(s, 5, &group, false, false);
+            metal::on_header(s, 6, &count, true, false);
+            metal::on_header(s, 7, entries, false, true);
+        }
+        let (edge, foot) = list_window();
+        let (list_top, list_rows) = (edge + 1, list_rows());
+        s.fill_rect(1, list_top, COLS - 2, list_rows, Cell::new(b' ', t.entries.fg(), t.entries.bg()));
+        metal::edge(s, 0, edge, COLS, foot - edge + 1, 2);
+        for (x, name) in [(4, " Name "), (33, " Address "), (61, " Type "), (69, " Calls ")] {
+            let ink = metal::readable(t.headings.bg(), &[t.field_value.fg(), t.headings.fg()]);
+            label(s, x, edge, name, ink, t.headings.bg());
+        }
         let (list_fg, list_bg) = (t.entries.fg(), t.entries.bg());
+        // Names in the brighter of the list's color and the information
+        // line's, addresses in the other, if that can be read here at all.
+        let shine = |a: theme::Attr| metal::light(a.fg());
+        let ground = metal::light(list_bg);
+        let (bright, quiet) = match (shine(t.entries), shine(t.info)) {
+            (_, info) if info.abs_diff(ground) < 60 => (t.entries, t.entries),
+            (own, info) if info > own => (t.info, t.entries),
+            _ => (t.entries, t.info),
+        };
 
         let n = view.len();
         self.selected = self.selected.min(n.saturating_sub(1));
         if self.selected < self.top {
             self.top = self.selected;
-        } else if self.selected >= self.top + LIST_ROWS {
-            self.top = self.selected + 1 - LIST_ROWS;
+        } else if self.selected >= self.top + list_rows {
+            self.top = self.selected + 1 - list_rows;
         }
+        // Where there are no entries, the cold of the metal rises off its foot.
+        let free = list_rows.saturating_sub(n.max(3) + 1).min(4);
+        metal::embers(s, 1, COLS - 2, foot - 1, free, list_bg);
         if n == 0 && !dir.entries.is_empty() {
-            text(s, 2, LIST_TOP + 1, COLS - 4, "Nothing matches. Esc clears the search.", list_fg, list_bg);
+            text(s, 2, list_top + 1, COLS - 4, "Nothing matches. Esc clears the search.", list_fg, list_bg);
         } else if n == 0 {
             text(
                 s,
                 2,
-                LIST_TOP + 1,
+                list_top + 1,
                 COLS - 4,
                 "No entries yet. Press Ins to add a BBS, Q to quick-connect,",
                 list_fg,
@@ -804,7 +836,7 @@ impl DialerUi {
             text(
                 s,
                 2,
-                LIST_TOP + 2,
+                list_top + 2,
                 COLS - 4,
                 "or I to import a directory (SyncTERM, NetRunner, EtherTerm, CSV...).",
                 list_fg,
@@ -812,27 +844,32 @@ impl DialerUi {
             );
         }
         for (row, (pos, e)) in
-            view.iter().map(|&i| &dir.entries[i]).enumerate().skip(self.top).take(LIST_ROWS).enumerate()
+            view.iter().map(|&i| &dir.entries[i]).enumerate().skip(self.top).take(list_rows).enumerate()
         {
+            let (y, on) = (list_top + row, pos == self.selected);
+            let a = if on { t.selected } else { t.entries };
+            let (name, addr) = if on { (a, a) } else { (bright, quiet) };
+            let bg = a.bg();
+            s.fill_rect(1, y, COLS - 2, 1, Cell::new(b' ', a.fg(), bg));
+            if on {
+                metal::chosen(s, 1, y, COLS - 2, bg);
+            }
             // Pinned entries are marked with a diamond.
-            let line = format!(
-                "{}{:<30} {:<30} {:<7} {:>5}",
-                if e.pinned { '\u{2666}' } else { ' ' },
-                truncate(&e.name, 30),
-                truncate(&e.address(), 30),
-                e.protocol.name(),
-                e.calls
-            );
-            let a = if pos == self.selected { t.selected } else { t.entries };
-            let (fg, bg) = (a.fg(), a.bg());
-            text(s, 1, LIST_TOP + row, COLS - 2, &line, fg, bg);
+            if e.pinned {
+                label(s, 3, y, "\u{2666}", t.keys.fg(), bg);
+            }
+            label(s, 5, y, &truncate(&e.name, 28), name.fg(), bg);
+            label(s, 34, y, &truncate(&e.address(), 27), addr.fg(), bg);
+            label(s, 62, y, e.protocol.name(), a.fg(), bg);
+            let calls = e.calls.to_string();
+            label(s, 75 - calls.len().min(5), y, &calls, a.fg(), bg);
         }
         // Scroll indicators.
         if self.top > 0 {
-            label(s, COLS - 1, LIST_TOP, "\u{25B2}", t.headings.fg(), t.border.bg());
+            label(s, COLS - 1, list_top, "\u{25B2}", t.headings.fg(), t.border.bg());
         }
-        if self.top + LIST_ROWS < n {
-            label(s, COLS - 1, LIST_TOP + LIST_ROWS - 1, "\u{25BC}", t.headings.fg(), t.border.bg());
+        if self.top + list_rows < n {
+            label(s, COLS - 1, foot - 1, "\u{25BC}", t.headings.fg(), t.border.bg());
         }
 
         if let Some(e) = view.get(self.selected).map(|&i| &dir.entries[i]) {
@@ -866,9 +903,13 @@ impl DialerUi {
         } else {
             let keys =
                 format!("S Sort ({})  G Group  Q Quick connect  I Import  X Export  O Settings", dir.sort.name());
-            text(s, 1, 24, COLS - 2, &keys, t.help.fg(), t.help.bg());
+            key_line(s, 1, 24, COLS - 2, &keys, t.help_key, t.help);
         }
 
+        // What the keys go to now stands in front of it all.
+        if !matches!(self.mode, Mode::List) {
+            metal::dim(s, &theme::ui_look(), true);
+        }
         match &mut self.mode {
             Mode::List => cursor,
             Mode::Edit(form) => {
@@ -1178,8 +1219,9 @@ mod tests {
         let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(s.row(y))).collect();
         let row = rows.iter().find(|r| r.contains("New tab")).expect("the choices");
         assert!(row.contains("Hang up and dial") && row.contains("Stay connected"), "{row}");
-        // The box's right border is on screen.
-        assert!(rows.iter().any(|r| r.trim_end().ends_with('\u{2557}')), "{rows:#?}");
+        // The window's right edge is on the screen too.
+        let after = row.split("Stay connected").nth(1).unwrap_or("");
+        assert!(after.contains(['\u{2588}', '\u{2593}', '\u{2592}', '\u{2591}']), "{rows:#?}");
     }
 
     #[test]

@@ -61,6 +61,15 @@ pub(super) struct Tab {
 }
 
 impl Tab {
+    /// Whether a dialog or a transfer is in front of the call.
+    pub fn has_dialog(&self) -> bool {
+        self.login.is_some()
+            || self.save_prompt.is_some()
+            || self.upload_prompt.is_some()
+            || self.download_prompt.is_some()
+            || self.session.transfer().is_some()
+    }
+
     pub(super) fn new(session: Session, id: u64, index: Option<usize>) -> Tab {
         let title = format!("BadTerm \u{2014} {}", session.entry.name);
         Tab {
