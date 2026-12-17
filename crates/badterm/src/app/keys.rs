@@ -507,6 +507,8 @@ impl App {
                 let bytes = input::encode(key, mods, session.term.encoding, session.term.codepage());
                 if !bytes.is_empty() {
                     session.term.interrupt();
+                    // A RIP button's hot key sends the button's command.
+                    let bytes = session.term.rip_hotkey(&bytes).unwrap_or(bytes);
                     session.send(&bytes);
                 }
             }

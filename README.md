@@ -93,10 +93,11 @@ fonts and colors of a host terminal.
   come with BadTerm: copy their `.CHR` files (`TRIP.CHR`, `LITT.CHR` and
   the rest, from any Borland compiler) into the `fonts` folder
   (`badterm --paths`); without them, that text is drawn in the 8x8 font at
-  about their size, and a title an artist filled in may fill wrongly. RIP
-  support is partial: buttons are drawn in one style (no icon, chisel or
-  sunken buttons, no hot keys), the text window has no right edge, and
-  RIPterm's own icons are not built in. BadTerm answers the BBS's RIP
+  about their size, and a title an artist filled in may fill wrongly. Buttons
+  are drawn in their styles (bevelled, chiselled, sunken, recessed, icon
+  and clipboard buttons, the label where the style puts it), and a
+  button's hot key, typed, sends its command. RIP support is partial: the
+  text window has no right edge, and RIPterm's own icons are not built in. BadTerm answers the BBS's RIP
   query (`ESC [ !`), so the BBS knows to send them. Icons and scene
   files are kept in the BBS's folder of its file cache (or found in the
   downloads), and the BBS can ask whether you have them. RIP's own file

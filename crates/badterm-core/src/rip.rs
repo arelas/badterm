@@ -182,6 +182,8 @@ pub struct MouseRegion {
     pub invert: bool,
     /// Clicked, it first makes the text window full-screen and clear.
     pub clear: bool,
+    /// A button's key: typed, it sends `text` (255: any key).
+    pub hotkey: Option<u8>,
     pub text: Vec<u8>,
 }
 
@@ -206,16 +208,45 @@ fn folder_size(dir: &Path) -> u64 {
         .sum()
 }
 
+/// `1B`: how buttons are drawn.
 #[derive(Clone, Copy, Debug, Default)]
 struct ButtonStyle {
     width: usize,
     height: usize,
+    /// Where the label goes: 0 above, 1 left, 2 in the middle, 3 right,
+    /// 4 below.
+    orientation: usize,
+    flags: usize,
     bevel: usize,
+    /// The label, its shadow, the light and dark edges, the surface.
     dfore: u8,
     dback: u8,
     bright: u8,
     dark: u8,
     surface: u8,
+    flags2: usize,
+    /// The hot key's underline or highlight; the corners of the edges.
+    underline: u8,
+    corner: u8,
+}
+
+/// RIP_BUTTON_STYLE's flags.
+mod button {
+    pub const CLIPBOARD: usize = 1;
+    pub const INVERT: usize = 2;
+    pub const CHISEL: usize = 8;
+    pub const RECESS: usize = 16;
+    pub const SHADOW: usize = 32;
+    pub const ICON: usize = 128;
+    pub const PLAIN: usize = 256;
+    pub const BEVEL: usize = 512;
+    pub const MOUSE: usize = 1024;
+    pub const UNDERLINE: usize = 2048;
+    pub const SUNKEN: usize = 32768;
+    // The second flags.
+    pub const HIGHLIGHT: usize = 2;
+    pub const LEFT: usize = 8;
+    pub const RIGHT: usize = 16;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -275,6 +306,8 @@ pub struct Rip {
     pub bell: bool,
     /// `ESC [ 1 !` turns RIP off (lines are text), `ESC [ 2 !` back on.
     pub enabled: bool,
+    /// Buttons' hot keys work (`$HKEYON$`, `$HKEYOFF$`).
+    hotkeys: bool,
     /// The byte before this one: a Ctrl-A or Ctrl-B after a backslash is
     /// not a RIP line's start.
     last: u8,
@@ -374,6 +407,7 @@ impl Default for Rip {
             pending: None,
             bell: false,
             enabled: true,
+            hotkeys: true,
             last: 0,
             block: None,
             text_window: (0, 0, COLS - 1, ROWS - 1),
@@ -536,13 +570,14 @@ impl Rip {
             }
             "MKILL" => self.regions.clear(),
             "BEEP" | "BLIP" | "MUSIC" | "ALARM" | "PHASER" | "REVPHASER" => self.bell = true,
+            "HKEYON" | "HKEYOFF" => self.hotkeys = name == "HKEYON",
             "CON" => s.cursor_visible = true,
             "COFF" => s.cursor_visible = false,
             // The rest (saving screens, the status bar, keyboard modes...)
             // do nothing here, but aren't the user's.
             "SAVEALL" | "RESTOREALL" | "SAVE" | "RESTORE" | "SMF" | "RMF" | "DTW" | "STW" | "RTW" | "SCB" | "RCB"
-            | "PCB" | "SBARON" | "SBAROFF" | "VT102ON" | "VT102OFF" | "DWAYON" | "DWAYOFF" | "HKEYON" | "HKEYOFF"
-            | "TABON" | "TABOFF" | "OFF" => {}
+            | "PCB" | "SBARON" | "SBAROFF" | "VT102ON" | "VT102OFF" | "DWAYON" | "DWAYOFF" | "TABON" | "TABOFF"
+            | "OFF" => {}
             n if n.starts_with("SAVE") || n.starts_with("RESTORE") || n.starts_with("APP") => {}
             _ => return false,
         }
@@ -842,27 +877,35 @@ impl Rip {
                 self.copy_rows(x0, y0, x1, y1, dest);
             }
             (1, b'B') => {
+                let (width, height, orientation, flags, bevel) = (a.n2(), a.n2(), a.n2(), a.n4(), a.n2());
+                let mut color = || a.n2() as u8 & 15;
+                let (dfore, dback, bright, dark, surface) = (color(), color(), color(), color(), color());
+                // The radio group is not used.
+                a.skip(2);
+                let flags2 = a.n2();
+                let mut color = || a.n2() as u8 & 15;
+                let (underline, corner) = (color(), color());
                 self.button = ButtonStyle {
-                    width: a.n2(),
-                    height: a.n2(),
-                    bevel: {
-                        // The orientation and flags (icons, hot keys,
-                        // radio groups) are not used.
-                        a.skip(6);
-                        a.n2()
-                    },
-                    dfore: a.n2() as u8 & 15,
-                    dback: a.n2() as u8 & 15,
-                    bright: a.n2() as u8 & 15,
-                    dark: a.n2() as u8 & 15,
-                    surface: a.n2() as u8 & 15,
+                    width,
+                    height,
+                    orientation,
+                    flags,
+                    bevel,
+                    dfore,
+                    dback,
+                    bright,
+                    dark,
+                    surface,
+                    flags2,
+                    underline,
+                    corner,
                 };
             }
             (1, b'U') => {
-                let (x0, y0, x1, y1, _hotkey, _flags) = (a.i2(), a.i2(), a.i2(), a.i2(), a.n2(), a.n1());
+                let (x0, y0, x1, y1, hotkey, _flags) = (a.i2(), a.i2(), a.i2(), a.i2(), a.n2(), a.n1());
                 a.skip(1);
                 let text = a.rest().to_vec();
-                self.draw_button(x0, y0, x1, y1, &text);
+                self.draw_button((x0, y0, x1, y1), hotkey.min(255) as u8, &text, io);
             }
             (1, b'I') => {
                 let (x, y, mode, clip) = (a.i2(), a.i2(), a.n2(), a.n1() == 1);
@@ -1123,7 +1166,7 @@ impl Rip {
             return log::debug!("RIP: more than {MAX_REGIONS} mouse areas");
         }
         let (x1, y1) = (x1.max(x0).min(WIDTH - 1), y1.max(y0).min(HEIGHT - 1));
-        self.regions.push(MouseRegion { x0, y0, x1, y1, invert, clear, text });
+        self.regions.push(MouseRegion { x0, y0, x1, y1, invert, clear, hotkey: None, text });
     }
 
     fn copy_to_clipboard(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
@@ -1210,51 +1253,226 @@ impl Rip {
         self.clipboard = clipboard;
     }
 
-    /// `1U`: a button in the current style, with a mouse region when it has
-    /// a host command. Its text is `icon<>label<>command`.
-    fn draw_button(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, text: &[u8]) {
+    /// `1U`: a button in the current style (see [`ButtonStyle`]), with a
+    /// mouse area when it has a host command. Its text is
+    /// `icon<>label<>command`. Drawn as icy_engine and SyncTERM draw them.
+    fn draw_button(&mut self, (x0, y0, x1, y1): (i32, i32, i32, i32), hotkey: u8, text: &[u8], io: &Io) {
         let st = self.button;
+        let mut parts = split_on(text, b"<>");
+        let (icon_name, label, command) =
+            (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+        let icon = if st.flags & button::ICON != 0 {
+            file_name(icon_name)
+                .map(|n| if n.contains('.') { n } else { format!("{n}.ICN") })
+                .and_then(|n| io.find(&n))
+                .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= MAX_FILE))
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|d| decode_icon(&d))
+        } else {
+            None
+        };
+        let clip = if st.flags & button::CLIPBOARD != 0 {
+            // A clipboard button with nothing on the clipboard is not drawn.
+            let Some(clip) = self.clipboard.clone() else { return };
+            Some(clip)
+        } else {
+            None
+        };
+        // A size from the style; else the corner given; else the picture's.
+        let picture = icon.as_ref().or(clip.as_ref()).map(|(w, h, _)| (*w as i32, *h as i32));
         let (x1, y1) = if st.width > 0 && st.height > 0 {
             (x0 + st.width as i32 - 1, y0 + st.height as i32 - 1)
         } else {
-            (x1, y1)
+            let (w, h) = picture.unwrap_or((st.width as i32, st.height as i32));
+            (if x1 != 0 { x1 } else { x0 + w - 1 }, if y1 != 0 { y1 } else { y0 + h - 1 })
         };
-        let mut parts = split_on(text, b"<>");
-        let (_icon, label, command) =
-            (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
-        let saved = (self.fill, self.fill_color, self.color, self.line_style, self.thick, self.xor);
-        (self.fill, self.line_style, self.thick, self.xor) = (FILL_PATTERNS[1], 0xFFFF, false, false);
-        let b = st.bevel as i32;
+        let (width, height) = (x1 - x0 + 1, y1 - y0 + 1);
+        let saved = (self.fill, self.fill_color, self.color, self.line_style, self.thick, self.xor, self.vertical);
+        (self.fill, self.line_style, self.thick, self.xor, self.vertical) =
+            (FILL_PATTERNS[1], 0xFFFF, false, false, false);
+        let (br, dk, cc) = (st.bright, st.dark, st.corner);
         // The bevel: light along the top and left, dark along the others.
-        if b > 0 {
-            self.fill_color = st.bright;
-            self.fill_area(&[(x0 - b, y0 - b), (x1 + b, y0 - b), (x1, y0), (x0, y0), (x0, y1), (x0 - b, y1 + b)]);
-            self.fill_color = st.dark;
-            self.fill_area(&[(x1 + b, y0 - b), (x1 + b, y1 + b), (x0 - b, y1 + b), (x0, y1), (x1, y1), (x1, y0)]);
+        if st.flags & button::BEVEL != 0 {
+            for i in 1..=st.bevel as i32 {
+                self.edge((x0 - i, y0 - i, x1 + i, y1 + i), br, dk, cc);
+            }
         }
         self.fill_color = st.surface;
         self.bar(x0, y0, x1, y1);
-        // The label, centered, with its shadow one pixel down and right.
-        let (lw, lh) = (self.text_width(label), self.text_height());
-        let (lx, ly) = (x0 + (x1 - x0 + 1 - lw) / 2, y0 + (y1 - y0 + 1 - lh) / 2);
-        let vertical = std::mem::replace(&mut self.vertical, false);
-        if st.dback != st.surface {
-            self.color = st.dback;
-            self.pos = (lx + 1, ly + 1);
-            self.text(label);
+        if let Some((w, h, px)) = icon.or(clip) {
+            self.stamp(x0, y0, 0, w, h, &px);
         }
-        self.color = st.dfore;
-        self.pos = (lx, ly);
-        self.text(label);
-        self.vertical = vertical;
-        (self.fill, self.fill_color, self.color, self.line_style, self.thick, self.xor) = saved;
+        if st.flags & button::SUNKEN != 0 {
+            self.edge((x0, y0, x1, y1), dk, br, cc);
+        }
+        if st.flags & button::CHISEL != 0 {
+            let (xi, yi) = chisel_inset(height);
+            let (l, t, r, b) = (x0 + xi, y0 + yi, x1 - xi, y1 - yi);
+            for (a, b2, c) in [
+                ((l, t), (r, t), dk),
+                ((l, t), (l, b), dk),
+                ((l + 1, b - 1), (r - 1, b - 1), dk),
+                ((r - 1, t + 2), (r - 1, b - 1), dk),
+                ((l + 1, t + 1), (r, t + 1), br),
+                ((l + 1, t + 1), (l + 1, b), br),
+                ((l + 1, b), (r, b), br),
+                ((r, t + 1), (r, b), br),
+            ] {
+                self.color = c;
+                self.line(a.0, a.1, b2.0, b2.1);
+            }
+        }
+        // A recess round the whole button, its bevel included.
+        if st.flags & button::RECESS != 0 {
+            let e = if st.flags & button::BEVEL != 0 { st.bevel as i32 } else { 0 } + 2;
+            let (l, t, r, b) = (x0 - e, y0 - e, x1 + e, y1 + e);
+            self.edge((l, t, r, b), dk, br, cc);
+            self.color = 0;
+            self.polyline(&[(l + 1, t + 1), (r - 1, t + 1), (r - 1, b - 1), (l + 1, b - 1)], true);
+        }
+        if !label.is_empty() {
+            let (lw, lh) = (self.text_width(label), self.text_height());
+            let across = |w: i32| {
+                if st.flags2 & button::LEFT != 0 {
+                    x0
+                } else if st.flags2 & button::RIGHT != 0 {
+                    x0 + w - lw
+                } else {
+                    x0 + (w - lw) / 2
+                }
+            };
+            let pictured = st.flags & (button::CLIPBOARD | button::ICON) != 0;
+            let (tx, ty) = match st.orientation {
+                0 => (across(width), y0 - lh - 2),
+                1 => (x0 - lw - 2, y0 + (height - lh) / 2),
+                3 => (x0 + width + 2, y0 + (height - lh) / 2),
+                4 => (across(width), y0 + height + if pictured { 4 } else { 2 }),
+                _ => {
+                    // Centred on the capitals, not the whole cell.
+                    let (top, metric) = self.label_metrics();
+                    let mut y = y0 + (height - metric) / 2 + 1;
+                    let plain = st.flags & button::PLAIN != 0;
+                    if st.flags & button::ICON != 0
+                        || plain && st.flags & button::MOUSE == 0
+                        || plain && self.font == 0 && height <= 10
+                    {
+                        y -= 1;
+                    }
+                    (x0 + (width - lw) / 2, y - top)
+                }
+            };
+            self.button_label(label, (tx, ty), hotkey);
+        }
+        (self.fill, self.fill_color, self.color, self.line_style, self.thick, self.xor, self.vertical) = saved;
         if !command.is_empty() {
             let v = self.view;
             let at = |p: i32, o: usize| (p + o as i32).max(0) as usize;
             let area = (at(x0, v.x0), at(y0, v.y0), at(x1, v.x0), at(y1, v.y0));
-            self.region(area, true, false, host_command(command));
+            let invert = st.flags & button::INVERT != 0;
+            self.region(area, invert, false, host_command(command));
+            if let Some(r) = self.regions.last_mut() {
+                r.hotkey = (hotkey != 0).then_some(hotkey);
+            }
         }
     }
+
+    /// A rectangle's edges: `light` along the top and left, `dark` along
+    /// the others, the corners in `corner`.
+    fn edge(&mut self, (l, t, r, b): (i32, i32, i32, i32), light: u8, dark: u8, corner: u8) {
+        for ((ax, ay), (bx, by), c) in
+            [((l, t), (r, t), light), ((l, t), (l, b), light), ((r, b), (r, t), dark), ((r, b), (l, b), dark)]
+        {
+            self.color = c;
+            self.line(ax, ay, bx, by);
+        }
+        for (x, y) in [(l, t), (r, t), (l, b), (r, b)] {
+            self.plot(x, y, corner);
+        }
+    }
+
+    /// The label's top and height for centring: the capitals', as RIPterm
+    /// centres them.
+    fn label_metrics(&self) -> (i32, i32) {
+        match (self.font, self.stroke_font()) {
+            (0, _) => (0, 7 * self.font_size as i32),
+            (_, Some(f)) => {
+                let s = self.font_size;
+                let height = font::scale(f.height(), s);
+                let top = height - font::scale(f.capital_height(), s);
+                let base = height - font::scale(f.base_height(), s);
+                (top, base - top + 1)
+            }
+            (n, None) => (0, font::nominal(n, self.font_size)),
+        }
+    }
+
+    /// A button's label in its colors: its shadow, if the style has one,
+    /// and its hot key underlined or highlighted.
+    fn button_label(&mut self, label: &[u8], (tx, ty): (i32, i32), hotkey: u8) {
+        let st = self.button;
+        if st.flags & button::SHADOW != 0 {
+            self.color = st.dback;
+            self.pos = (tx + 1, ty + 1);
+            self.text(label);
+        }
+        self.color = st.dfore;
+        self.pos = (tx, ty);
+        self.text(label);
+        let marked = st.flags & button::UNDERLINE != 0 || st.flags2 & button::HIGHLIGHT != 0;
+        let at = label.iter().position(|c| c.eq_ignore_ascii_case(&hotkey));
+        let (Some(i), true) = (at.filter(|_| hotkey != 0 && hotkey != 255), marked) else { return };
+        let (before, key) = (self.text_width(&label[..i]), &label[i..=i]);
+        if st.flags2 & button::HIGHLIGHT != 0 {
+            self.color = st.underline;
+            self.pos = (tx + before, ty);
+            self.text(key);
+        }
+        if st.flags & button::UNDERLINE != 0 {
+            let kw = self.text_width(key);
+            let y = match self.stroke_font().filter(|_| self.font != 0) {
+                Some(f) => ty + font::scale(f.height(), self.font_size) + 2,
+                None => ty + self.text_height() + 1,
+            };
+            if st.flags & button::SHADOW != 0 {
+                self.color = st.dark;
+                self.line(tx + before + 1, y + 1, tx + before + kw - 1, y + 1);
+            }
+            self.color = st.underline;
+            self.line(tx + before, y, tx + before + kw - 2, y);
+        }
+    }
+
+    /// A key the user typed, when RIP hot keys are on: what to send in its
+    /// place, if it is a button's hot key (the button's command, its
+    /// variables filled in).
+    pub fn hotkey(&mut self, s: &mut Screen, key: u8, io: &mut Io) -> Option<Vec<u8>> {
+        if !self.hotkeys || key == 0 {
+            return None;
+        }
+        let text = self
+            .regions
+            .iter()
+            .find(|r| r.hotkey.is_some_and(|h| h == 255 || h.eq_ignore_ascii_case(&key)))?
+            .text
+            .clone();
+        // Taken: nothing is sent yet if the user must answer a question.
+        Some(self.expand_or_ask(s, text, io).unwrap_or_default())
+    }
+}
+
+/// How far a chiselled button's groove is inside its edge, by its height.
+fn chisel_inset(height: i32) -> (i32, i32) {
+    const BY_HEIGHT: [(i32, (i32, i32)); 8] = [
+        (12, (1, 1)),
+        (25, (3, 2)),
+        (40, (4, 3)),
+        (75, (6, 5)),
+        (150, (7, 5)),
+        (200, (8, 6)),
+        (250, (10, 7)),
+        (300, (11, 8)),
+    ];
+    BY_HEIGHT.iter().find(|(below, _)| height < *below).map_or((13, 9), |(_, inset)| *inset)
 }
 
 /// A host command's text, with `^M`-style control characters made real.
@@ -1384,7 +1602,8 @@ mod tests {
 
     #[test]
     fn buttons_and_mouse_regions() {
-        let t = term(b"!|1B000000000002000F0F0807000000000000|1U0A0A1E140000<>OK<>yes^M\r\n");
+        // Bevelled (flag 512), 2 wide.
+        let t = term(b"!|1B00000000E802000F0F0807000000000000|1U0A0A1E140000<>OK<>yes^M\r\n");
         let rip = t.rip().unwrap();
         assert_eq!(rip.click(15, 15), Some(b"yes\r".to_vec()));
         assert_eq!(rip.click(100, 100), None);
@@ -1549,6 +1768,28 @@ mod tests {
             let (x, y) = t.screen.cursor();
             assert!(x < COLS && y < ROWS, "{:?}", String::from_utf8_lossy(w));
         }
+    }
+
+    #[test]
+    fn button_styles_and_hot_keys() {
+        // Sunken, its hot key underlined in red, inverted when clicked, the
+        // label below: "Yes", hot key Y, sending "yes".
+        let mut t = term(b"!|1B0000040QV6000F000F080700000C00|1U0A0A1E142H00<>Yes<>yes^M\r\n");
+        // Dark along the top, light along the bottom, black corners.
+        assert_eq!((px(&t, 20, 10), px(&t, 20, 40), px(&t, 10, 10), px(&t, 20, 20)), (8, 15, 0, 7));
+        // The label two pixels below, centred; Y underlined under it.
+        assert!((18..42).any(|x| px(&t, x, 43) == 15));
+        assert_eq!((px(&t, 20, 52), px(&t, 30, 52)), (12, 0));
+        assert!(t.rip().unwrap().regions()[0].invert);
+        // Typing y sends the button's command, any other key itself.
+        assert_eq!(t.rip_hotkey(b"y"), Some(b"yes\r".to_vec()));
+        assert_eq!(t.rip_hotkey(b"q"), None);
+        // Not when the BBS turns hot keys off.
+        t.feed(b"!|1\x1b0000$HKEYOFF$\r\n");
+        assert_eq!(t.rip_hotkey(b"y"), None);
+        // A plain style draws no bevel, however wide it says.
+        let t = term(b"!|1B00000000000A000F0F0807000000000000|1U0A0A1E140000<>OK<>yes^M\r\n");
+        assert_eq!((px(&t, 9, 12), px(&t, 11, 19)), (0, 7));
     }
 
     #[test]

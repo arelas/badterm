@@ -130,6 +130,23 @@ impl StrokeFont {
     }
 
     /// The font's height at its own size.
+    /// How high a capital (an E) reaches above the origin, and how far its
+    /// bottom is from it: buttons centre their labels on these.
+    pub fn capital_height(&self) -> i32 {
+        self.e_extent().map_or(40, |(_, top)| top.abs())
+    }
+
+    pub fn base_height(&self) -> i32 {
+        self.e_extent().map_or(0, |(bottom, _)| bottom.abs())
+    }
+
+    fn e_extent(&self) -> Option<(i32, i32)> {
+        let ys = self.glyph(b'E')?.strokes.iter().map(|s| match *s {
+            Stroke::Move(_, y) | Stroke::Line(_, y) => y,
+        });
+        ys.fold(None, |m, y| Some(m.map_or((y, y), |(lo, hi): (i32, i32)| (lo.min(y), hi.max(y)))))
+    }
+
     pub fn height(&self) -> i32 {
         self.org_to_cap.abs() + self.org_to_dec.abs()
     }

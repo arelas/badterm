@@ -686,6 +686,17 @@ impl Terminal {
         out
     }
 
+    /// A key typed, as the bytes for the BBS: with RIP, a button's hot key
+    /// sends the button's command in its place (see
+    /// [`crate::rip::Rip::hotkey`]).
+    pub fn rip_hotkey(&mut self, typed: &[u8]) -> Option<Vec<u8>> {
+        let [key] = typed else { return None };
+        let (rip, screen, mut io) = self.rip_io()?;
+        let out = rip.hotkey(screen, *key, &mut io);
+        self.rip_events();
+        out
+    }
+
     /// The answer to a [`TermEvent::RipQuestion`] (None: cancelled); what
     /// it lets be sent is in the replies.
     pub fn rip_answer(&mut self, answer: Option<String>) {
