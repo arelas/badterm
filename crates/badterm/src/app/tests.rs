@@ -274,6 +274,23 @@ fn the_status_bar_ends_at_whole_words() {
     assert!(line.contains('\u{2502}') && line.ends_with("\u{2502} https://example.org/"), "{line}");
 }
 
+/// During a transfer the bar says how to cancel it, on a 40-column screen
+/// too: the words go first, then the BBS's name.
+#[test]
+fn the_transfer_bar_keeps_esc_on_narrow_screens() {
+    let mut s = Seat::with("narrow-transfer", |e| e.name = "Forty columns".into());
+    s.file_coming();
+    let tab = &s.app.tabs[0];
+    let wide = draw::call_status(tab, None, None, 1, 80).0;
+    assert_eq!(wide, " Forty columns \u{2502} Kermit transfer in progress \u{2502} Esc cancels");
+    for room in [24, 32, 40, 50, 60] {
+        let (line, _) = draw::call_status(tab, None, None, 1, room);
+        assert!(line.chars().count() <= room && line.contains("Kermit"), "{room}: {line}");
+        assert!(line.ends_with(" \u{2502} Esc cancels"), "{room}: {line}");
+    }
+    assert_eq!(draw::call_status(tab, None, None, 1, 40).0, " Forty columns \u{2502} Kermit \u{2502} Esc cancels");
+}
+
 /// A transfer that passed files over says why first, then which (a notice
 /// is read a page at a time), and what did go.
 #[test]

@@ -489,8 +489,16 @@ fn call_line(tab: &Tab, notice: Option<String>, hover: Option<String>, calls: us
     }
     let e = &session.entry;
     if let Some(t) = session.transfer() {
-        let line =
-            format!(" {} \u{2502} {} transfer in progress \u{2502} Esc cancels", truncate(&e.name, 30), t.name());
+        // Narrow, the words go first, then the name; how to cancel stays.
+        let (proto, bar, esc) = (t.name(), " \u{2502} ", "Esc cancels");
+        let named = |what: &str| {
+            let left = room.saturating_sub(1 + 2 * bar.chars().count() + what.chars().count() + esc.len());
+            (left >= 8).then(|| format!(" {}{bar}{what}{bar}{esc}", truncate(&e.name, left.min(30))))
+        };
+        let line = named(&format!("{proto} transfer in progress"))
+            .or_else(|| named(proto))
+            .or_else(|| Some(format!(" {proto} transfer{bar}{esc}")).filter(|l| l.chars().count() <= room))
+            .unwrap_or_else(|| format!(" {proto}{bar}{esc}"));
         return (line, false);
     }
     if let Some(l) = &tab.login {
