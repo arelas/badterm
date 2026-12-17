@@ -1,5 +1,7 @@
 //! Drawing: the status bar, and each frame from whatever is on screen.
 
+use std::ops::Range;
+
 use super::*;
 use crate::hotkeys::{key, label as hk};
 
@@ -274,76 +276,110 @@ impl App {
             self.renderer.flash(text_rows);
         }
 
+        // Auto: fullscreen and maximized windows fill the screen; a
+        // normal window keeps whole-number scaling.
+        let fill = gfx.window.fullscreen().is_some() || gfx.window.is_maximized();
+        let scaling = match self.settings.scaling {
+            ScaleMode::Auto if fill => Scaling::Fill,
+            ScaleMode::Auto | ScaleMode::Integer => Scaling::Integer,
+            ScaleMode::Fit => Scaling::Fill,
+            ScaleMode::Stretch => Scaling::Stretch,
+        };
+        // A forced shape for the text area (4:3: 640x400, or
+        // 720x400, as on a CRT); the status bar comes along.
+        let pixel_aspect = match self.settings.aspect.ratio() {
+            Some(ratio) => {
+                let text_h = (self.renderer.native_height() * text_rows / frame.rows.len()) as f64;
+                self.renderer.native_width() as f64 / text_h / ratio
+            }
+            None => 1.0,
+        };
+        let (ww, wh) = (w.get() as usize, h.get() as usize);
+        // The shape the window would have no borders at: the
+        // bezel's, or the picture's.
+        let (nw, nh) = (self.renderer.native_width() as f64, self.renderer.native_height() as f64);
+        let want = match &self.bezel {
+            Some(b) => b.shape(),
+            None => nw / (nh * pixel_aspect),
+        };
+        self.shape.want(want, self.settings.scaling == ScaleMode::Fit && !fill);
+        if let Some(b) = &self.bezel
+            && self.bezel_frame.as_ref().is_none_or(|(size, _)| *size != (ww, wh))
+        {
+            self.bezel_frame = Some(((ww, wh), b.render(ww, wh)));
+            self.bezel_no += 1;
+        }
+        let display = Display {
+            scaling,
+            pixel_aspect,
+            crt,
+            glow: self.settings.glow,
+            scanlines: self.settings.scanlines,
+            curvature: self.settings.curvature,
+        };
+        let shown = match self.bezel_frame.as_ref().filter(|_| self.bezel.is_some()) {
+            Some((_, frame)) => {
+                // The picture fills the monitor's screen, as on a
+                // real one, whatever the pixel shape.
+                let (sw, sh) = (frame.screen.2.max(1) as f64, frame.screen.3.max(1) as f64);
+                let display = Display { scaling: Scaling::Fill, pixel_aspect: sh / sw * nw / nh, ..display };
+                self.renderer.show(ww, wh, frame.screen, &display, Some((&frame.pixels, self.bezel_no)))
+            }
+            None => self.renderer.show(ww, wh, (0, 0, ww, wh), &display, None),
+        };
+        self.view_rect = shown.rect;
+        // The same picture as before: the window has it already.
+        if shown.changed.is_empty() && !self.present_all {
+            return;
+        }
+        // Should this fail, the next frame is presented whole.
+        let all = std::mem::replace(&mut self.present_all, true);
         if let Err(e) = gfx.surface.resize(w, h) {
             return log::error!("resizing surface: {e}");
         }
-        match gfx.surface.buffer_mut() {
-            Ok(mut buf) => {
-                // Auto: fullscreen and maximized windows fill the screen; a
-                // normal window keeps whole-number scaling.
-                let fill = gfx.window.fullscreen().is_some() || gfx.window.is_maximized();
-                let scaling = match self.settings.scaling {
-                    ScaleMode::Auto if fill => Scaling::Fill,
-                    ScaleMode::Auto | ScaleMode::Integer => Scaling::Integer,
-                    ScaleMode::Fit => Scaling::Fill,
-                    ScaleMode::Stretch => Scaling::Stretch,
-                };
-                // A forced shape for the text area (4:3: 640x400, or
-                // 720x400, as on a CRT); the status bar comes along.
-                let pixel_aspect = match self.settings.aspect.ratio() {
-                    Some(ratio) => {
-                        let text_h = (self.renderer.native_height() * text_rows / frame.rows.len()) as f64;
-                        self.renderer.native_width() as f64 / text_h / ratio
-                    }
-                    None => 1.0,
-                };
-                let (ww, wh) = (w.get() as usize, h.get() as usize);
-                // The shape the window would have no borders at: the
-                // bezel's, or the picture's.
-                let want = match &self.bezel {
-                    Some(b) => b.shape(),
-                    None => {
-                        let (nw, nh) = (self.renderer.native_width() as f64, self.renderer.native_height() as f64);
-                        nw / (nh * pixel_aspect)
-                    }
-                };
-                self.shape.want(want, self.settings.scaling == ScaleMode::Fit && !fill);
-                if let Some(b) = &self.bezel
-                    && self.bezel_frame.as_ref().is_none_or(|(size, _)| *size != (ww, wh))
-                {
-                    self.bezel_frame = Some(((ww, wh), b.render(ww, wh)));
-                }
-                match self.bezel_frame.as_ref().filter(|_| self.bezel.is_some()) {
-                    Some((_, frame)) => {
-                        // The picture fills the monitor's screen, as on a
-                        // real one, whatever the pixel shape.
-                        let (sw, sh) = (frame.screen.2.max(1) as f64, frame.screen.3.max(1) as f64);
-                        let (nw, nh) = (self.renderer.native_width() as f64, self.renderer.native_height() as f64);
-                        let (scanlines, curvature) = (self.settings.scanlines, self.settings.curvature);
-                        let display = Display {
-                            glow: self.settings.glow,
-                            scaling: Scaling::Fill,
-                            pixel_aspect: sh / sw * nw / nh,
-                            crt,
-                            scanlines,
-                            curvature,
-                        };
-                        self.view_rect = self.renderer.blit_in(&mut buf, ww, wh, frame.screen, &display);
-                        bezel::composite(&mut buf, &frame.pixels);
-                    }
-                    None => {
-                        let (scanlines, curvature) = (self.settings.scanlines, self.settings.curvature);
-                        let glow = self.settings.glow;
-                        let display = Display { scaling, pixel_aspect, crt, glow, scanlines, curvature };
-                        self.view_rect = self.renderer.blit(&mut buf, ww, wh, &display);
-                    }
-                }
-                if let Err(e) = buf.present() {
-                    log::error!("presenting frame: {e}");
-                }
-            }
-            Err(e) => log::error!("getting frame buffer: {e}"),
+        let mut buf = match gfx.surface.buffer_mut() {
+            Ok(buf) => buf,
+            Err(e) => return log::error!("getting frame buffer: {e}"),
+        };
+        let before = std::mem::replace(&mut self.last_changed, shown.changed);
+        let rows = rows_to_copy(buf.age(), all, wh, &self.last_changed, &before);
+        let picture = self.renderer.picture();
+        for r in &rows {
+            let at = r.start * ww..r.end * ww;
+            buf[at.clone()].copy_from_slice(&picture[at]);
         }
+        let damage: Vec<softbuffer::Rect> = rows
+            .iter()
+            .filter_map(|r| {
+                let height = NonZeroU32::new(r.len() as u32)?;
+                Some(softbuffer::Rect { x: 0, y: r.start as u32, width: w, height })
+            })
+            .collect();
+        match buf.present_with_damage(&damage) {
+            Ok(()) => self.present_all = false,
+            Err(e) => log::error!("presenting frame: {e}"),
+        }
+    }
+}
+
+/// The rows a window's buffer lacks. `age` is how many frames ago it was
+/// shown (0 when it holds nothing), `changed` the rows that changed since
+/// the last frame, and `before` those that changed in it.
+fn rows_to_copy(
+    age: u8,
+    all: bool,
+    height: usize,
+    changed: &[Range<usize>],
+    before: &[Range<usize>],
+) -> Vec<Range<usize>> {
+    match age {
+        1 if !all => changed.to_vec(),
+        2 if !all => {
+            let mut rows = [changed, before].concat();
+            rows.sort_by_key(|r| r.start);
+            crate::render::grow(&rows, 0, height)
+        }
+        _ => std::iter::once(0..height).collect(),
     }
 }
 
@@ -468,4 +504,34 @@ fn bbs_graphics(session: &Session) -> Option<crate::render::Graphics<'_>> {
         height: badterm_core::rip::HEIGHT,
         palette: rip.palette(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Windows with one, two and no kept buffers all show the picture,
+    /// whatever changes and whenever the whole of it is asked for.
+    #[test]
+    fn every_kind_of_buffer_ends_up_with_the_picture() {
+        for buffers in [1usize, 2, 3] {
+            let mut bufs = vec![(vec![0u32; 50], 0u8); buffers];
+            let mut picture = vec![0u32; 50];
+            let mut before = Vec::new();
+            for frame in 1..60u32 {
+                let a = (frame * 7 % 45) as usize;
+                let changed = Vec::from([a..a + 2, 48..49]);
+                changed.iter().flat_map(|r| r.clone()).for_each(|y| picture[y] = frame);
+                let (buf, age) = &mut bufs[frame as usize % buffers];
+                let rows = rows_to_copy(*age, frame == 30, 50, &changed, &before);
+                assert!(rows.windows(2).all(|p| p[0].end <= p[1].start), "{rows:?} in order, apart");
+                rows.iter().flat_map(|r| r.clone()).for_each(|y| buf[y] = picture[y]);
+                assert_eq!(*buf, picture, "{buffers} buffers, frame {frame}");
+                for (i, (_, age)) in bufs.iter_mut().enumerate() {
+                    *age = if i == frame as usize % buffers { 1 } else { *age + u8::from(*age > 0) };
+                }
+                before = changed;
+            }
+        }
+    }
 }

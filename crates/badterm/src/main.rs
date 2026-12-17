@@ -21,6 +21,8 @@ mod keycodes;
 mod macos_urls;
 mod macros;
 mod png;
+#[cfg(test)]
+mod reference;
 mod render;
 mod secrets;
 mod selection;

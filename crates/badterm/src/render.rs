@@ -2,6 +2,10 @@
 //! native-resolution frame, then scales it into the window buffer, with an
 //! optional CRT look (see [`crate::crt`]).
 
+use std::iter::once;
+use std::ops::Range;
+use std::slice::from_ref;
+
 use badterm_core::screen::{Cell, Color, Look, Tiles, flags};
 
 use crate::crt::{Crt, CrtMode, Curvature, Glow, Scanlines};
@@ -324,11 +328,46 @@ pub struct Renderer {
     rows: usize,
     native: Vec<u32>,
     crt: Crt,
+    scaler: Scaler,
+    /// What [`Renderer::show`] last drew: the window's whole picture, the
+    /// native frame it is of, and what it was drawn for.
+    picture: Vec<u32>,
+    shown: Vec<u32>,
+    shown_for: Option<Layout>,
+}
+
+/// All that places and colors a picture in a window, besides the frame.
+#[derive(Clone, Copy, PartialEq)]
+struct Layout {
+    window: (usize, usize),
+    area: (usize, usize, usize, usize),
+    native: (usize, usize),
+    display: Display,
+    bezel: Option<u64>,
+}
+
+/// What [`Renderer::show`] did.
+pub struct Shown {
+    /// Where the picture is in the window: (x, y, w, h).
+    pub rect: (usize, usize, usize, usize),
+    /// The window's rows that differ from the last time, in order.
+    pub changed: Vec<Range<usize>>,
 }
 
 impl Renderer {
     pub fn new(font: Font, cols: usize, rows: usize) -> Renderer {
-        let mut r = Renderer { font, cell_w: 8, cols: 0, rows: 0, native: Vec::new(), crt: Crt::default() };
+        let mut r = Renderer {
+            font,
+            cell_w: 8,
+            cols: 0,
+            rows: 0,
+            native: Vec::new(),
+            crt: Crt::default(),
+            scaler: Scaler::default(),
+            picture: Vec::new(),
+            shown: Vec::new(),
+            shown_for: None,
+        };
         r.set_layout(font, 8, cols, rows);
         r
     }
@@ -497,6 +536,21 @@ impl Renderer {
         area: (usize, usize, usize, usize),
         display: &Display,
     ) -> (usize, usize, usize, usize) {
+        self.shown_for = None;
+        let rect = self.place(width, height, area, display);
+        self.prepare(rect, display, from_ref(&(0..self.native_height())));
+        self.paint(out, width, rect, display, None, from_ref(&(0..height)));
+        rect
+    }
+
+    /// Where the picture goes in the `area` of a window: (x, y, w, h).
+    fn place(
+        &self,
+        width: usize,
+        height: usize,
+        area: (usize, usize, usize, usize),
+        display: &Display,
+    ) -> (usize, usize, usize, usize) {
         let (ax, ay) = (area.0.min(width - 1), area.1.min(height - 1));
         let (aw, ah) = (area.2.clamp(1, width - ax), area.3.clamp(1, height - ay));
         let (nw, nh) = (self.native_width(), self.native_height());
@@ -513,136 +567,296 @@ impl Renderer {
                 ((nh as f64 * scale * pa).round() as usize).clamp(1, ah),
             ),
         };
-        let ox = ax + (aw - dw) / 2;
-        let oy = ay + (ah - dh) / 2;
-        // Black around the picture; the picture covers the rest.
-        out[..oy * width].fill(0);
-        out[(oy + dh) * width..].fill(0);
-        for y in oy..oy + dh {
-            let row = &mut out[y * width..(y + 1) * width];
-            row[..ox].fill(0);
-            row[ox + dw..].fill(0);
-        }
-        if display.crt == CrtMode::Off {
-            scale_into(&self.native, nw, nh, out, width, (ox, oy, dw, dh));
-        } else {
-            self.crt.present(
-                display.crt,
-                display.glow,
-                display.scanlines,
-                display.curvature,
-                &self.native,
-                nw,
-                nh,
-                out,
-                width,
-                (ox, oy, dw, dh),
-            );
-        }
-        (ox, oy, dw, dh)
+        (ax + (aw - dw) / 2, ay + (ah - dh) / 2, dw, dh)
     }
-}
 
-/// Scale a `nw` x `nh` image into the `rect` of `out` (`stride` pixels per
-/// row). Upscaling uses sharp bilinear, which is exact at whole multiples;
-/// shrinking a too-small window uses nearest-neighbour.
-pub fn scale_into(
-    src: &[u32],
-    nw: usize,
-    nh: usize,
-    out: &mut [u32],
-    stride: usize,
-    rect: (usize, usize, usize, usize),
-) {
-    let (ox, oy, dw, dh) = rect;
-    if dw == 0 || dh == 0 || nw == 0 || nh == 0 {
-        return;
+    /// Ready the scaling and the CRT's light for a picture at `rect`, where
+    /// only the native rows `dirty` differ from the last time.
+    fn prepare(&mut self, rect: (usize, usize, usize, usize), display: &Display, dirty: &[Range<usize>]) {
+        let (nw, nh) = (self.native_width(), self.native_height());
+        self.scaler.set(nw, nh, rect.2, rect.3);
+        if display.crt != CrtMode::Off {
+            self.crt.light(display, &self.native, nw, nh, dirty);
+            self.crt.bend(display, &self.scaler, nw, nh, (rect.2, rect.3), dirty);
+        }
     }
-    let region = &mut out[oy * stride..(oy + dh - 1) * stride + ox + dw];
-    if dw >= nw && dh >= nh {
-        let xs = taps(nw, dw);
-        let ys = taps(nh, dh);
-        par_rows(region, stride, dh, dw, |first, band, rows| {
-            // A row lying wholly within the same frame row as the one
-            // before it is a copy of it.
-            let mut prev: Option<(usize, usize)> = None;
-            for r in 0..rows {
-                let (sy, wy) = ys[first + r];
-                let at = r * stride + ox;
-                if wy == 256
-                    && let Some((psy, pat)) = prev
-                    && psy == sy
-                {
-                    band.copy_within(pat..pat + dw, at);
-                    continue;
+
+    /// Paint the `rows` of a window (`width` pixels to a row of `out`):
+    /// black, the picture at `rect`, and the bezel over it.
+    fn paint(
+        &self,
+        out: &mut [u32],
+        width: usize,
+        rect: (usize, usize, usize, usize),
+        display: &Display,
+        bezel: Option<&[u32]>,
+        rows: &[Range<usize>],
+    ) {
+        let (ox, oy, dw, dh) = rect;
+        let (nw, crt_on) = (self.native_width(), display.crt != CrtMode::Off);
+        let src: &[u32] = if crt_on { self.crt.lit() } else { &self.native };
+        par_rows(out, width, rows, |band, rows| {
+            let mut wide = Wide::new(dw);
+            for (y, row) in rows.zip(band.chunks_mut(width)) {
+                if y < oy || y >= oy + dh {
+                    row.fill(0);
+                } else {
+                    row[..ox].fill(0);
+                    row[ox + dw..].fill(0);
+                    let dst = &mut row[ox..ox + dw];
+                    if !crt_on || !self.crt.curved() {
+                        self.scaler.row(src, nw, y - oy, &mut wide, dst);
+                    }
+                    if crt_on {
+                        self.crt.shade_row(y - oy, dst);
+                    }
                 }
-                let row0 = &src[sy * nw..][..nw];
-                let row1 = &src[(sy + 1).min(nh - 1) * nw..][..nw];
-                let dst = &mut band[at..at + dw];
-                for (d, &(sx, wx)) in dst.iter_mut().zip(&xs) {
-                    let x1 = (sx + 1).min(nw - 1);
-                    *d = if wy == 256 {
-                        if wx == 256 { row0[sx] } else { mix(row0[sx], row0[x1], wx) }
-                    } else {
-                        let top = if wx == 256 { row0[sx] } else { mix(row0[sx], row0[x1], wx) };
-                        let bottom = if wx == 256 { row1[sx] } else { mix(row1[sx], row1[x1], wx) };
-                        mix(top, bottom, wy)
-                    };
+                if let Some(b) = bezel.and_then(|b| b.get(y * width..(y + 1) * width)) {
+                    blend_over(row, b);
                 }
-                prev = (wy == 256).then_some((sy, at));
             }
         });
-        return;
     }
-    let xmap: Vec<usize> = (0..dw).map(|dx| dx * nw / dw).collect();
-    par_rows(region, stride, dh, dw, |first, band, rows| {
-        for r in 0..rows {
-            let row = &src[((first + r) * nh / dh) * nw..][..nw];
-            let dst = &mut band[r * stride + ox..][..dw];
-            for (d, &sx) in dst.iter_mut().zip(&xmap) {
-                *d = row[sx];
+
+    /// Draw the frame for a window `width` x `height`, in its `area` (the
+    /// bezel's screen, if there is one; the bezel's pixels come with a
+    /// number that changes when they do). Only what differs from the last
+    /// call is drawn again: the picture is kept, in [`Renderer::picture`].
+    pub fn show(
+        &mut self,
+        width: usize,
+        height: usize,
+        area: (usize, usize, usize, usize),
+        display: &Display,
+        bezel: Option<(&[u32], u64)>,
+    ) -> Shown {
+        let rect = self.place(width, height, area, display);
+        let (nw, nh) = (self.native_width(), self.native_height());
+        let layout = Layout {
+            window: (width, height),
+            area,
+            native: (nw, nh),
+            display: *display,
+            bezel: bezel.map(|(_, id)| id),
+        };
+        let fresh = self.shown_for != Some(layout) || self.shown.len() != self.native.len();
+        let (dirty, changed): (Vec<_>, Vec<_>) = if fresh {
+            self.picture.clear();
+            self.picture.resize(width * height, 0);
+            self.shown_for = Some(layout);
+            (once(0..nh).collect(), once(0..height).collect())
+        } else {
+            let dirty = changed_rows(&self.shown, &self.native, nw);
+            if dirty.is_empty() {
+                return Shown { rect, changed: Vec::new() };
+            }
+            // The light of a row falls on its neighbours; the glass bends
+            // rows of the picture over several of the window's.
+            let spread = if display.crt == CrtMode::Off { 0 } else { crate::crt::spread(display.glow) };
+            let lit = grow(&dirty, spread, nh);
+            let changed = if display.crt != CrtMode::Off && display.curvature != crate::crt::Curvature::Off {
+                self.crt.rows_showing(&self.scaler.rows_showing(&lit))
+            } else {
+                self.scaler.rows_showing(&lit)
+            };
+            (dirty, changed.into_iter().map(|r| r.start + rect.1..r.end + rect.1).collect())
+        };
+        self.shown.clone_from(&self.native);
+        self.prepare(rect, display, &dirty);
+        let mut picture = std::mem::take(&mut self.picture);
+        self.paint(&mut picture, width, rect, display, bezel.map(|(b, _)| b), &changed);
+        self.picture = picture;
+        Shown { rect, changed }
+    }
+
+    /// The window's picture, as [`Renderer::show`] left it.
+    pub fn picture(&self) -> &[u32] {
+        &self.picture
+    }
+}
+
+/// The rows (`width` pixels each) in which two images differ. Rows a few
+/// apart count as one run.
+fn changed_rows(a: &[u32], b: &[u32], width: usize) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for (y, (a, b)) in a.chunks(width.max(1)).zip(b.chunks(width.max(1))).enumerate() {
+        if a != b {
+            match out.last_mut() {
+                Some(r) if y < r.end + 4 => r.end = y + 1,
+                _ => out.push(y..y + 1),
             }
         }
+    }
+    out
+}
+
+/// Each run of rows made `by` longer at both ends, within `0..len`, and
+/// runs that then meet joined.
+pub fn grow(runs: &[Range<usize>], by: usize, len: usize) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for r in runs {
+        let r = r.start.saturating_sub(by)..(r.end + by).min(len);
+        match out.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+/// How a `src` image is scaled to a size: upscaling uses sharp bilinear,
+/// which is exact at whole multiples; shrinking for a too-small window uses
+/// nearest-neighbour.
+#[derive(Default)]
+pub struct Scaler {
+    size: (usize, usize, usize, usize),
+    /// For each output column and row, the first source pixel it covers and
+    /// that pixel's share of it ([`taps`]).
+    xs: Vec<(usize, u32)>,
+    ys: Vec<(usize, u32)>,
+}
+
+/// Two rows of the source at the output's width, kept while they are needed
+/// (most output rows show the same ones as the row before).
+pub struct Wide {
+    rows: [Vec<u32>; 2],
+    of: [usize; 2],
+}
+
+impl Wide {
+    pub fn new(width: usize) -> Wide {
+        Wide { rows: [vec![0; width], vec![0; width]], of: [usize::MAX; 2] }
+    }
+}
+
+impl Scaler {
+    pub fn set(&mut self, nw: usize, nh: usize, dw: usize, dh: usize) {
+        if self.size == (nw, nh, dw, dh) {
+            return;
+        }
+        self.size = (nw, nh, dw, dh);
+        if dw >= nw && dh >= nh {
+            (self.xs, self.ys) = (taps(nw, dw), taps(nh, dh));
+        } else {
+            self.xs = (0..dw).map(|x| (x * nw / dw, 256)).collect();
+            self.ys = (0..dh).map(|y| (y * nh / dh, 256)).collect();
+        }
+    }
+
+    /// Row `y` of the output.
+    pub fn row(&self, src: &[u32], nw: usize, y: usize, wide: &mut Wide, dst: &mut [u32]) {
+        let (sy, wy) = self.ys[y];
+        if wy == 256 {
+            let i = self.widen(src, nw, sy, usize::MAX, wide);
+            return dst.copy_from_slice(&wide.rows[i]);
+        }
+        let below = (sy + 1).min(self.size.1 - 1);
+        let a = self.widen(src, nw, sy, below, wide);
+        let b = self.widen(src, nw, below, sy, wide);
+        for ((d, &a), &b) in dst.iter_mut().zip(&wide.rows[a]).zip(&wide.rows[b]) {
+            *d = mix(a, b, wy);
+        }
+    }
+
+    /// Have source row `sy` at the output's width, not in place of row
+    /// `keep`; which of the two it is.
+    fn widen(&self, src: &[u32], nw: usize, sy: usize, keep: usize, wide: &mut Wide) -> usize {
+        if let Some(i) = wide.of.iter().position(|&r| r == sy) {
+            return i;
+        }
+        let i = usize::from(wide.of[0] == keep);
+        let row = &src[sy * nw..][..nw];
+        for (d, &(sx, wx)) in wide.rows[i].iter_mut().zip(&self.xs) {
+            *d = if wx == 256 { row[sx] } else { mix(row[sx], row[(sx + 1).min(nw - 1)], wx) };
+        }
+        wide.of[i] = sy;
+        i
+    }
+
+    /// The output rows that show any of the source's `rows`.
+    pub fn rows_showing(&self, rows: &[Range<usize>]) -> Vec<Range<usize>> {
+        let last = self.size.1.saturating_sub(1);
+        runs(self.ys.iter().map(|&(sy, wy)| {
+            let below = if wy == 256 { sy } else { (sy + 1).min(last) };
+            rows.iter().any(|r| r.contains(&sy) || r.contains(&below))
+        }))
+    }
+}
+
+/// The runs of `true`.
+pub fn runs(on: impl Iterator<Item = bool>) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for (i, _) in on.enumerate().filter(|(_, on)| *on) {
+        match out.last_mut() {
+            Some(r) if r.end == i => r.end = i + 1,
+            _ => out.push(i..i + 1),
+        }
+    }
+    out
+}
+
+/// Run `f` over the `rows` of `out` (`stride` pixels each), shared among a
+/// few cores when there is enough to do: a core for each million pixels,
+/// and never more than four, as the rest of the computer needs some too.
+/// `f` gets a band of whole rows, and which rows they are.
+pub fn par_rows(out: &mut [u32], stride: usize, rows: &[Range<usize>], f: impl Fn(&mut [u32], Range<usize>) + Sync) {
+    static CORES: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4));
+    let total: usize = rows.iter().map(|r| r.len()).sum();
+    let bands = (total * stride).div_ceil(1_000_000).clamp(1, *CORES);
+    let per = total.div_ceil(bands).max(1);
+    // The rows as pieces of `out`, dealt to bands of `per` rows.
+    let mut work: Vec<Vec<(&mut [u32], Range<usize>)>> = vec![Vec::new()];
+    let (mut rest, mut at, mut room) = (out, 0, per);
+    for r in rows {
+        let mut start = r.start;
+        while start < r.end {
+            if room == 0 {
+                work.push(Vec::new());
+                room = per;
+            }
+            let end = r.end.min(start + room);
+            let (_, tail) = rest.split_at_mut((start - at) * stride);
+            let (piece, tail) = tail.split_at_mut((end - start) * stride);
+            work.last_mut().expect("never empty").push((piece, start..end));
+            room -= end - start;
+            (rest, at, start) = (tail, end, end);
+        }
+    }
+    let run = |band: Vec<(&mut [u32], Range<usize>)>| band.into_iter().for_each(|(piece, rows)| f(piece, rows));
+    let mut work = work.into_iter();
+    let first = work.next();
+    std::thread::scope(|scope| {
+        for band in work {
+            scope.spawn(|| run(band));
+        }
+        first.into_iter().for_each(run);
     });
 }
 
-/// Run `f` over bands of the `rows` rows of `region` (`stride` apart), on
-/// as many threads as there are cores when there is enough to do. `f` gets
-/// the band's first row, the band (its rows `stride` apart), and how many
-/// rows it has.
-pub fn par_rows(
-    region: &mut [u32],
-    stride: usize,
-    rows: usize,
-    width: usize,
-    f: impl Fn(usize, &mut [u32], usize) + Sync,
-) {
-    static CORES: std::sync::LazyLock<usize> =
-        std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(8));
-    // Below a quarter of a megapixel, threads cost more than they save.
-    let bands = if rows * width < 250_000 { 1 } else { (*CORES).min(rows) };
-    if bands <= 1 {
-        return f(0, region, rows);
+/// Blend `over` (0xAARRGGBB) onto the pixels of `out`.
+pub fn blend_over(out: &mut [u32], over: &[u32]) {
+    for (o, &b) in out.iter_mut().zip(over) {
+        let a = b >> 24;
+        if a == 0 {
+            continue;
+        }
+        if a == 255 {
+            *o = b & 0xFF_FFFF;
+            continue;
+        }
+        let mix = |shift: u32| {
+            let (f, s) = ((b >> shift) & 0xFF, (*o >> shift) & 0xFF);
+            ((f * a + s * (255 - a)) / 255) << shift
+        };
+        *o = mix(16) | mix(8) | mix(0);
     }
-    let per = rows.div_ceil(bands);
-    std::thread::scope(|scope| {
-        let f = &f;
-        let mut chunks = region.chunks_mut(per * stride).enumerate();
-        let first = chunks.next();
-        for (i, band) in chunks {
-            let n = per.min(rows - i * per);
-            scope.spawn(move || f(i * per, band, n));
-        }
-        if let Some((_, band)) = first {
-            f(0, band, per.min(rows));
-        }
-    });
 }
 
 /// For each of `dst` output pixels covering `src` frame pixels (`dst` >=
 /// `src`): the first frame pixel it covers, and that pixel's share of it in
 /// 256ths (256 when it lies entirely within one frame pixel).
-fn taps(src: usize, dst: usize) -> Vec<(usize, u32)> {
+pub(crate) fn taps(src: usize, dst: usize) -> Vec<(usize, u32)> {
     (0..dst)
         .map(|d| {
             // The output pixel spans [d, d + 1) * src / dst in frame pixels;
@@ -657,11 +871,10 @@ fn taps(src: usize, dst: usize) -> Vec<(usize, u32)> {
 
 /// Blend two 0RGB pixels: `w`/256 of `a`, the rest `b`.
 pub fn mix(a: u32, b: u32, w: u32) -> u32 {
-    let ch = |shift: u32| {
-        let (ca, cb) = ((a >> shift) & 0xFF, (b >> shift) & 0xFF);
-        ((ca * w + cb * (256 - w)) / 256) << shift
-    };
-    ch(16) | ch(8) | ch(0)
+    // Red and blue at once, then green: each has room for its product.
+    let rb = ((a & 0xFF00FF) * w + (b & 0xFF00FF) * (256 - w)) >> 8;
+    let g = (((a >> 8) & 0xFF) * w + ((b >> 8) & 0xFF) * (256 - w)) & 0xFF00;
+    rb & 0xFF00FF | g
 }
 
 #[cfg(test)]
@@ -1026,6 +1239,68 @@ mod tests {
                 per(draw),
                 per(blit)
             );
+        }
+    }
+
+    /// What a recording costs to show, in processor time, at big window
+    /// sizes: every packet drawn whole, as it comes.
+    /// `BADTERM_REC=board.rec cargo test --release -p badterm cost_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn cost_bench() {
+        use crate::crt::{CrtMode, Glow};
+        use std::time::{Duration, Instant};
+        // User and system time of the whole process, threads and all.
+        let cpu = || -> Duration {
+            let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+            let f: Vec<&str> = stat.rsplit(')').next().unwrap().split_whitespace().collect();
+            Duration::from_millis((f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()) * 10)
+        };
+        let data = std::fs::read(std::env::var("BADTERM_REC").expect("set BADTERM_REC")).unwrap();
+        let (mut chunks, mut at) = (Vec::new(), 0);
+        while at + 8 <= data.len() {
+            let ms = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+            let n = u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()) as usize;
+            chunks.push((ms, &data[at + 8..at + 8 + n]));
+            at += 8 + n;
+        }
+        let secs = chunks.last().unwrap().0 as f64 / 1000.0;
+        for (w, h) in [(1920, 1080), (3024, 1890), (5120, 2880)] {
+            for (label, crt) in [("plain", CrtMode::Off), ("phosphor", CrtMode::Color)] {
+                let mut t = Terminal::new(80, 25, 1000);
+                let mut r = Renderer::new(Font::vga_8x16(), 80, 26);
+                let mut out = vec![0u32; w * h];
+                let display = Display { scaling: Scaling::Fill, crt, glow: Glow::Light, ..Display::default() };
+                let (c0, t0, mut worst, mut n) = (cpu(), Instant::now(), Duration::ZERO, 0);
+                for (_, c) in &chunks {
+                    t.feed(c);
+                    let status = vec![Cell::default(); 80];
+                    let mut rows: Vec<&[Cell]> = (0..25).map(|y| t.screen.row(y)).collect();
+                    rows.push(&status);
+                    let f0 = Instant::now();
+                    r.draw(
+                        &Frame { look: &t.screen.look, look_rows: 25, ..Frame::plain(rows, None, true) },
+                        true,
+                        true,
+                    );
+                    let shown = r.show(w, h, (0, 0, w, h), &display, None);
+                    for rows in &shown.changed {
+                        let at = rows.start * w..rows.end * w;
+                        out[at.clone()].copy_from_slice(&r.picture()[at]);
+                    }
+                    worst = worst.max(f0.elapsed());
+                    n += 1;
+                }
+                let (c, wall) = ((cpu() - c0).as_secs_f64(), t0.elapsed().as_secs_f64());
+                println!(
+                    "{w}x{h} {label}: {n} draws in {secs:.0} s; {:.0}% of a core, {:.1} ms a draw (worst {:.0}), the drawing thread busy {:.0}%",
+                    c / secs * 100.0,
+                    wall * 1000.0 / n as f64,
+                    worst.as_secs_f64() * 1000.0,
+                    wall / secs * 100.0
+                );
+            }
         }
     }
 
@@ -1603,6 +1878,148 @@ mod tests {
             data.extend_from_slice(&[(px >> 16) as u8, (px >> 8) as u8, px as u8]);
         }
         std::fs::write(dir.join("fullscreen.ppm"), data).unwrap();
+    }
+
+    /// A frame of colored letters, changed a little more each time.
+    struct Show(u64);
+
+    impl Show {
+        fn rnd(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as usize % n
+        }
+
+        fn cell(&mut self) -> Cell {
+            Cell::new(self.rnd(256) as u8, Color::Pc(self.rnd(16) as u8), Color::Pc(self.rnd(16) as u8))
+        }
+    }
+
+    /// Every way a picture can be shown, at sizes from too small to big:
+    /// whole, it is what the plain drawing makes; and after changes here and
+    /// there, the picture kept is the same as one drawn whole, with every
+    /// row that differs said to.
+    #[test]
+    fn only_changed_rows_are_drawn_and_nothing_is_missed() {
+        use crate::reference;
+        let mut rng = Show(7);
+        let (cols, rows) = (80, 26);
+        let bezel: Vec<u32> =
+            (0..700 * 900).map(|i: u32| if i.is_multiple_of(3) { 0 } else { i.wrapping_mul(2_654_435_761) }).collect();
+        let mut partial = 0;
+        for (n, &(w, h)) in [(1280, 832), (1500, 1000), (700, 900), (600, 300), (1693, 1411)].iter().enumerate() {
+            for crt in [CrtMode::Off, CrtMode::Color, CrtMode::Amber] {
+                for (glow, scanlines, curvature) in [
+                    (Glow::Off, Scanlines::Off, Curvature::Off),
+                    (Glow::Light, Scanlines::Medium, Curvature::Off),
+                    (Glow::Strong, Scanlines::Strong, Curvature::Medium),
+                ] {
+                    if crt == CrtMode::Off && glow != Glow::Off {
+                        continue;
+                    }
+                    let scaling = [Scaling::Integer, Scaling::Fill, Scaling::Stretch][rng.rnd(3)];
+                    let display = Display { scaling, pixel_aspect: 1.2, crt, glow, scanlines, curvature };
+                    // A bezel, at the one size it is for.
+                    let over = (n == 2).then_some((&bezel[..], 1));
+                    let area = if n == 2 { (50, 60, 600, 700) } else { (0, 0, w, h) };
+                    let mut r = Renderer::new(Font::vga_8x16(), cols, rows);
+                    let mut grid = vec![vec![Cell::default(); cols]; rows];
+                    grid.iter_mut().flatten().for_each(|c| *c = rng.cell());
+                    let mut last: Vec<u32> = Vec::new();
+                    for step in 0..7 {
+                        // Nothing, a cell, two rows, or a lot.
+                        for _ in 0..[0, 0, 1, 2, 1, 40, 400][step] {
+                            let (x, y) = (rng.rnd(cols), rng.rnd(rows));
+                            grid[y][x] = rng.cell();
+                        }
+                        r.draw(&Frame::plain(grid.iter().map(|r| &r[..]).collect(), None, true), true, true);
+                        let shown = r.show(w, h, area, &display, over);
+                        // Drawn whole, the old way.
+                        let (ox, oy, dw, dh) = shown.rect;
+                        let mut want = vec![0; w * h];
+                        let (nw, nh) = (r.native_width(), r.native_height());
+                        if crt == CrtMode::Off {
+                            reference::scale_into(&r.native, nw, nh, &mut want, w, (ox, oy, dw, dh));
+                        } else {
+                            reference::Crt::default()
+                                .present(crt, glow, scanlines, curvature, &r.native, nw, nh, &mut want, w, shown.rect);
+                        }
+                        if let Some((b, _)) = over {
+                            blend_over(&mut want, b);
+                        }
+                        let what = format!("{w}x{h} {crt:?} {glow:?} {curvature:?} step {step}");
+                        assert!(r.picture() == &want[..], "{what}: the picture");
+                        for y in (0..h).filter(|_| step > 0) {
+                            let same = last[y * w..][..w] == want[y * w..][..w];
+                            assert!(same || shown.changed.iter().any(|r| r.contains(&y)), "{what}: row {y} unsaid");
+                        }
+                        let said: usize = shown.changed.iter().map(|r| r.len()).sum();
+                        match step {
+                            0 => assert_eq!(said, h, "{what}"),
+                            1 => assert_eq!(said, 0, "{what}: nothing changed"),
+                            2 if said < h / 4 => partial += 1,
+                            _ => {}
+                        }
+                        last = want;
+                    }
+                }
+            }
+        }
+        assert_eq!(partial, 5 * 7, "one cell is a small part of the window");
+    }
+
+    /// A setting changed with nothing new on screen: all of it is drawn
+    /// again, as a window opened with that setting has it.
+    #[test]
+    fn a_changed_setting_draws_it_all_again() {
+        let (w, h) = (900, 700);
+        let mut rng = Show(3);
+        let grid: Vec<Vec<Cell>> = (0..26).map(|_| (0..80).map(|_| rng.cell()).collect()).collect();
+        let bezels = [vec![0x80FF_0000u32; w * h], vec![0x8000_FF00u32; w * h]];
+        let plain = Display { scaling: Scaling::Fill, ..Display::default() };
+        let crt = Display { crt: CrtMode::Color, ..plain };
+        let looks: [(Display, Option<usize>); 9] = [
+            (plain, None),
+            (plain, Some(0)),
+            (plain, Some(1)),
+            (crt, Some(1)),
+            (Display { crt: CrtMode::Green, ..crt }, None),
+            (Display { glow: Glow::Strong, ..crt }, None),
+            (Display { curvature: Curvature::Strong, ..crt }, None),
+            (Display { scanlines: Scanlines::Off, ..crt }, None),
+            (Display { pixel_aspect: 1.2, ..plain }, None),
+        ];
+        let show = |r: &mut Renderer, (display, bezel): &(Display, Option<usize>)| {
+            r.draw(&Frame::plain(grid.iter().map(|r| &r[..]).collect(), None, true), true, true);
+            let over = bezel.map(|b| (&bezels[b][..], b as u64));
+            r.show(w, h, (0, 0, w, h), display, over).changed
+        };
+        let mut kept = Renderer::new(Font::vga_8x16(), 80, 26);
+        for (i, look) in looks.iter().enumerate() {
+            assert_eq!(show(&mut kept, look), once(0..h).collect::<Vec<_>>(), "look {i}");
+            assert!(show(&mut kept, look).is_empty(), "look {i} again");
+            let mut new = Renderer::new(Font::vga_8x16(), 80, 26);
+            show(&mut new, look);
+            assert!(kept.picture() == new.picture(), "look {i}");
+        }
+    }
+
+    #[test]
+    fn rows_are_shared_out_whole() {
+        // More than one band's worth, in pieces with gaps.
+        let (w, h) = (2000, 3000);
+        let rows = [3..4, 10..1200, 1300..1301, 1500..2999];
+        let mut out = vec![0u32; w * h];
+        par_rows(&mut out, w, &rows, |piece, rows| {
+            assert_eq!(piece.len(), rows.len() * w);
+            for (y, row) in rows.zip(piece.chunks_mut(w)) {
+                row.iter_mut().for_each(|p| *p += y as u32 + 1);
+            }
+        });
+        for (y, row) in out.chunks(w).enumerate() {
+            let want = if rows.iter().any(|r| r.contains(&y)) { y as u32 + 1 } else { 0 };
+            assert!(row.iter().all(|&p| p == want), "row {y}");
+        }
+        par_rows(&mut out, w, &[], |_, _| panic!("no rows"));
     }
 
     #[test]

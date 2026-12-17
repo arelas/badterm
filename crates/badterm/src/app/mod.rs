@@ -42,6 +42,7 @@ mod call;
 mod draw;
 mod keys;
 mod mouse;
+mod pace;
 mod prefs;
 mod script;
 mod shape;
@@ -205,6 +206,8 @@ pub struct App {
     bezel: Option<Bezel>,
     bezel_name: String,
     bezel_frame: Option<((usize, usize), bezel::Rendered)>,
+    /// Goes up with each drawing of a bezel.
+    bezel_no: u64,
     /// Whether this run has checked for updates.
     update_checked: bool,
     /// Where the settings and help screens are drawn.
@@ -232,6 +235,13 @@ pub struct App {
     view_rect: (usize, usize, usize, usize),
     /// "Fit, keep shape": the window follows the picture's shape.
     shape: shape::WindowShape,
+    /// When the next frame is drawn.
+    pace: pace::Pace,
+    /// The window needs the whole picture, not only what changed in it.
+    present_all: bool,
+    /// The rows that changed in the last frame: a window with two buffers
+    /// has the frame before it in the other one.
+    last_changed: Vec<std::ops::Range<usize>>,
     secrets: Rc<dyn Store>,
     /// False once the keychain has failed; passwords then stay in the file.
     keychain_ok: bool,
@@ -302,6 +312,7 @@ impl App {
             bezel: None,
             bezel_name: String::new(),
             bezel_frame: None,
+            bezel_no: 0,
             update_checked: false,
             page_screen: Screen::new(settings_ui::COLS, settings_ui::ROWS, 0),
             status: Screen::new(COLS, 1, 0),
@@ -315,6 +326,9 @@ impl App {
             mouse_reported: None,
             view_rect: (0, 0, 1, 1),
             shape: shape::WindowShape::default(),
+            pace: pace::Pace::default(),
+            present_all: true,
+            last_changed: Vec::new(),
             settings,
             player: Player::default(),
             secrets,
@@ -374,13 +388,21 @@ impl App {
         let context = softbuffer::Context::new(window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
         let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
         self.gfx = Some(Gfx { window, surface, _context: context });
+        self.note_monitor();
+        self.request_redraw();
         Ok(())
     }
 
+    /// What is on screen may have changed: a frame is drawn as soon as the
+    /// monitor can show one ([`pace`]).
     fn request_redraw(&self) {
-        if let Some(g) = &self.gfx {
-            g.window.request_redraw();
-        }
+        self.pace.want();
+    }
+
+    /// How fast the monitor the window is on can show frames.
+    fn note_monitor(&mut self) {
+        let rate = self.gfx.as_ref().and_then(|g| g.window.current_monitor()).and_then(|m| m.refresh_rate_millihertz());
+        self.pace.monitor(rate);
     }
 
     fn set_title(&self, title: &str) {
@@ -542,13 +564,33 @@ impl ApplicationHandler<UserEvent> for App {
                     event_loop.exit();
                 }
             }
-            WindowEvent::Moved(_) => self.note_window_size(),
+            WindowEvent::Moved(_) => {
+                self.note_window_size();
+                self.note_monitor();
+            }
             WindowEvent::Resized(size) => {
                 self.shape.resized(size);
                 self.note_window_size();
+                self.note_monitor();
+                // At once: while a window is being resized, some systems
+                // wait for nothing else.
                 self.request_redraw();
+                if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
+                }
             }
-            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::RedrawRequested => {
+                // Not asked for here, so by the system: it lost the picture.
+                self.present_all |= !self.pace.wanted();
+                let start = Instant::now();
+                self.pace.begin();
+                self.redraw();
+                self.pace.drew(start, Instant::now());
+            }
+            WindowEvent::Occluded(covered) => {
+                self.present_all |= !covered;
+                self.pace.covered(covered);
+            }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::KeyboardInput { event, .. } => match event.state {
                 ElementState::Pressed => self.on_key(event_loop, &event),
@@ -610,6 +652,10 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redial_now(t);
                 }
             }
+            // The blinking phase; and the whole picture, should the system
+            // have lost a part and said so just as a frame was due. (A Mac
+            // keeps it.)
+            self.present_all |= cfg!(not(target_os = "macos"));
             self.request_redraw();
         }
         // Baud rate emulation shows text a few characters at a time.
@@ -665,6 +711,13 @@ impl ApplicationHandler<UserEvent> for App {
             }
             // What a script waits for may have come in any of the above.
             self.feed_script(t);
+        }
+        if let Some(at) = self.pace.due() {
+            match &self.gfx {
+                Some(g) if at <= Instant::now() => g.window.request_redraw(),
+                Some(_) => wake = wake.min(at),
+                None => {}
+            }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }
