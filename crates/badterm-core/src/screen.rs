@@ -780,18 +780,15 @@ impl Screen {
         self.scrollback.push_back(line);
     }
 
-    /// Scroll the region up `n` lines. Lines leaving the top of the screen
-    /// go to scrollback, also from a region above a status line (a chat or a
-    /// message reader); a region lower down is a window, whose lines would
-    /// read badly out of their place.
+    /// Scroll the region up `n` lines. The lines leaving its top go to the
+    /// scrollback, whatever row it starts on, as in CTerm: a chat or a
+    /// message reader under a title keeps its history too.
     pub fn scroll_up(&mut self, n: usize) {
         let (top, bottom) = (self.scroll_top, self.scroll_bottom);
         let n = n.min(bottom - top + 1);
-        if top == 0 {
-            for y in 0..n {
-                let line = self.row(y).to_vec();
-                self.push_scrollback(line);
-            }
+        for y in top..top + n {
+            let line = self.row(y).to_vec();
+            self.push_scrollback(line);
         }
         let c = self.cols;
         self.cells.copy_within((top + n) * c..(bottom + 1) * c, top * c);
@@ -1228,13 +1225,19 @@ mod tests {
         assert_eq!(s.scrollback_len(), 7);
         assert_eq!(Screen::row_text(s.scrollback_line(0)), "0");
         assert_eq!(text(&s, 4), "stat");
-        // A window lower down keeps nothing.
+        // A region under a title keeps its lines as well (as CTerm does).
         s.clear_scrollback();
+        s.draw_text(0, 0, b"head", DEFAULT_FG, DEFAULT_BG);
         s.set_scroll_region(1, 3);
-        for _ in 0..5 {
+        s.move_to(0, 3);
+        for i in 0..5u8 {
+            s.carriage_return();
             s.line_feed();
+            s.put(b'a' + i);
         }
-        assert_eq!(s.scrollback_len(), 0);
+        assert_eq!(s.scrollback_len(), 5);
+        assert_eq!(Screen::row_text(s.scrollback_line(3)), "a");
+        assert_eq!((text(&s, 0), text(&s, 3)), ("head".to_string(), "e".to_string()));
     }
 
     /// A tab with no stop left on the line goes on to the next one, as in
