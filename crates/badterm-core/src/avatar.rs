@@ -262,6 +262,9 @@ mod tests {
         // Fill an area, then scroll it up a line.
         let t = term(b"\x16\x08\x02\x02\x16\x0d\x07#\x02\x03\x16\x0a\x01\x02\x02\x03\x04");
         assert_eq!((line(&t, 1), line(&t, 2)), (" ###".into(), "".into()));
+        // A stray ESC before a command does not swallow it.
+        let t = term(b"\x1b\x16\x01\x1eX");
+        assert_eq!((line(&t, 0).as_str(), t.screen.row(0)[0].fg), ("X", Color::Pc(14)));
         // A pattern repeat goes on inserting.
         let t = term(b"ABC\x16\x08\x01\x01\x16\x09\x16\x19\x01-\x02Z");
         assert_eq!(line(&t, 0), "--ZABC");

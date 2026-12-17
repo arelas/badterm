@@ -614,7 +614,7 @@ impl Terminal {
                 0x1B => self.state = State::Escape,
                 0x00..=0x1F => {
                     self.state = State::Ground;
-                    self.ground(b);
+                    self.byte(b);
                 }
                 _ => self.state = State::Ground,
             },
@@ -929,8 +929,9 @@ impl Terminal {
                 self.string_kind = State::IgnoreString;
             }
             0x20..=0x2F => self.state = State::EscIntermediate,
-            // A control after ESC breaks it off and is done, as in CTerm.
-            0x00..=0x1A | 0x1C..=0x1F => self.ground(b),
+            // A control after ESC breaks it off and is read as it would have
+            // been (by Avatar too), as in CTerm.
+            0x00..=0x1A | 0x1C..=0x1F => self.byte(b),
             b'7' => self.screen.save_cursor(),
             b'8' => self.screen.restore_cursor(true),
             b'c' => {
