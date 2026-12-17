@@ -1066,7 +1066,8 @@ impl Terminal {
             "10" | "11" if rest == "?" => {
                 let c = self.screen.look.rgb(if code == "10" { DEFAULT_FG } else { DEFAULT_BG });
                 let (r, g, b) = (c >> 16, (c >> 8) & 0xFF, c & 0xFF);
-                let reply = format!("\x1b]{code};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\");
+                // Two hex digits a channel, as CTerm answers (and OSC 4).
+                let reply = format!("\x1b]{code};rgb:{r:02x}/{g:02x}/{b:02x}\x1b\\");
                 self.replies.extend_from_slice(reply.as_bytes());
             }
             _ => log::debug!("unhandled OSC {code}"),
@@ -1470,9 +1471,10 @@ impl Terminal {
 
     /// The DEC private modes kept here, and which are set (the mouse's, and
     /// they alone, are in [`crate::mouse`]).
-    fn dec_modes(&self) -> [(u32, bool); 9] {
+    fn dec_modes(&self) -> [(u32, bool); 10] {
         let (s, l) = (&self.screen, &self.screen.look);
         [
+            (6, s.origin),
             (7, s.autowrap),
             (25, s.cursor_visible),
             (31, l.bright_font),
@@ -1826,7 +1828,7 @@ mod tests {
         assert_eq!(ask(&mut t, b"\x1b_SyncTERM:VER\x1b\\"), ver);
         assert_eq!(
             ask(&mut t, b"\x1b]10;?\x07\x1b]11;?\x1b\\"),
-            "\x1b]10;rgb:aaaa/aaaa/aaaa\x1b\\\x1b]11;rgb:0000/0000/0000\x1b\\"
+            "\x1b]10;rgb:aa/aa/aa\x1b\\\x1b]11;rgb:00/00/00\x1b\\"
         );
     }
 
@@ -2656,6 +2658,9 @@ mod tests {
         assert_eq!(asked(b"\x1b[?2004$p"), "\x1b[?2004;2$y");
         assert_eq!(asked(b"\x1b[?2004h\x1b[?2004$p"), "\x1b[?2004;1$y");
         assert_eq!(asked(b"\x1b[?7$p\x1b[?1049$p"), "\x1b[?7;1$y\x1b[?1049;0$y");
+        // Origin mode, as CTerm answers it (and its report of the modes set).
+        assert_eq!(asked(b"\x1b[?6$p\x1b[?6h\x1b[?6$p"), "\x1b[?6;2$y\x1b[?6;1$y");
+        assert_eq!(asked(b"\x1b[=2n"), "\x1b[=2;6;7;25;2004;1000n");
     }
 
     #[test]
