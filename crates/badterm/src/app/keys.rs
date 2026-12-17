@@ -141,8 +141,12 @@ impl App {
         }
         let Some(key) = input::translate(press, mods) else { return };
         // A letter with Alt (or Cmd) that is no hotkey does nothing: typed
-        // without it, it would choose something on a menu.
+        // without it, it would choose something on a menu. In DoorWay mode
+        // it is the letter key's scan code, as SyncTERM sends it.
         if matches!(key, Key::Char(_)) && (mods.logo || OS != Os::Mac && mods.alt) {
+            if !mods.logo && OS != Os::Mac && self.front() == Front::Terminal {
+                self.doorway_alt(press);
+            }
             return;
         }
         self.front_key(key, mods);
@@ -729,7 +733,8 @@ impl App {
             Key::Insert if mods.shift => self.paste(Which::Clipboard),
             _ => {
                 let session = &mut tab.session;
-                let bytes = input::encode(key, mods, session.term.encoding, session.term.codepage());
+                let asked = input::Asked::of(&session.term);
+                let bytes = input::encode(key, mods, session.term.encoding, session.term.codepage(), asked);
                 if !bytes.is_empty() {
                     session.term.interrupt();
                     // A RIP button's hot key sends the button's command.
@@ -737,6 +742,17 @@ impl App {
                     session.send(&bytes);
                 }
             }
+        }
+    }
+
+    /// A letter with Alt in DoorWay mode: NUL and the key's scan code.
+    fn doorway_alt(&mut self, press: &Press) {
+        let Some(code) = press.code().and_then(input::alt_letter_scan_code) else { return };
+        let Some(tab) = self.tab_mut() else { return };
+        let session = &mut tab.session;
+        if session.state == State::Connected && tab.scroll == 0 && session.term.keys.doorway() {
+            session.term.interrupt();
+            session.send(&[0, code]);
         }
     }
 

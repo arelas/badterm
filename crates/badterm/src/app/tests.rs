@@ -196,6 +196,80 @@ fn a_letter_with_alt_is_no_letter() {
     assert_eq!(s.heard(), b"q\x11");
 }
 
+/// DoorWay mode (`CSI = 255 h`): the keys that type nothing, and letters
+/// with Alt that are no hotkey, go as NUL and the PC's scan code, as SyncTERM
+/// sends them (on a Mac, Option types and Cmd is BadTerm's).
+#[test]
+fn doorway_mode_sends_scan_codes() {
+    let mut s = Seat::new("doorway");
+    s.key(NONE, named(NamedKey::F1, KeyCode::F1));
+    s.key(HOT, ch('q'));
+    assert_eq!(s.heard(), b"\x1b[11~");
+    s.says("\x1b[=255h");
+    s.key(NONE, named(NamedKey::F1, KeyCode::F1));
+    s.key(NONE, named(NamedKey::ArrowUp, KeyCode::ArrowUp));
+    s.key(HOT, ch('q'));
+    s.key(NONE, ch('q'));
+    let alt_q: &[u8] = if cfg!(target_os = "macos") { b"" } else { b"\x00\x10" };
+    assert_eq!(s.heard(), [b"\x00\x3b\x00\x48".as_slice(), alt_q, b"q"].concat());
+    s.says("\x1b[=255l");
+    s.key(HOT, ch('q'));
+    s.key(NONE, named(NamedKey::ArrowUp, KeyCode::ArrowUp));
+    assert_eq!(s.heard(), b"\x1b[A");
+}
+
+/// README: "The fire moves only while the window has the keyboard". In
+/// the background it stands still, however often the window is drawn, and
+/// goes on from where it stood.
+#[test]
+fn the_fire_stands_still_in_the_background() {
+    let mut s = Seat::new("fire");
+    s.app.dialer_open = true;
+    let t0 = Instant::now();
+    let at = |app: &mut App, secs: f64| app.fire_time(t0 + Duration::from_secs_f64(secs));
+    let start = at(&mut s.app, 0.0);
+    assert!((at(&mut s.app, 1.0) - start - 1.0).abs() < 1e-6, "it burns while the window has the keyboard");
+    s.app.focused = false;
+    let still = at(&mut s.app, 1.25);
+    assert_eq!((at(&mut s.app, 2.0), at(&mut s.app, 30.0)), (still, still));
+    s.app.focused = true;
+    assert_eq!(at(&mut s.app, 31.0), still);
+    assert!((at(&mut s.app, 32.0) - still - 1.0).abs() < 1e-6, "and goes on from there");
+    // Nor does it burn with only the call on screen.
+    s.app.dialer_open = false;
+    let now = at(&mut s.app, 33.0);
+    assert_eq!(at(&mut s.app, 40.0), now);
+}
+
+/// Copy a report: its first line says where the sound goes, or that it has
+/// not been opened yet.
+#[test]
+fn a_report_says_where_the_sound_is() {
+    let s = Seat::new("report");
+    let report = s.app.report();
+    let first = report.lines().next().unwrap();
+    assert!(first.ends_with("sound: not opened yet (nothing has played)"), "{first}");
+}
+
+/// The status bar on a 40-column screen, or with nine tabs' chips: whole
+/// key hints, and a notice whole on a line of its own.
+#[test]
+fn the_status_bar_ends_at_whole_words() {
+    let s = Seat::new("status");
+    let tab = &s.app.tabs[0];
+    let (line, _) = draw::call_status(tab, None, 1, 40);
+    assert!(line.chars().count() <= 40, "{line}");
+    let hints = line.rsplit('\u{2502}').next().unwrap();
+    assert!(hints.ends_with(" Dir") || hints.ends_with(" Hangup") || hints.ends_with(" Upload"), "{line}");
+    let (line, _) = draw::call_status(tab, None, 1, 80);
+    assert!(line.ends_with(" Exit"), "{line}");
+    let full = "9 calls are open, the most there can be";
+    let (line, _) = draw::call_status(tab, Some(full.into()), 9, 43);
+    assert_eq!(line, format!(" {full}"));
+    let (line, _) = draw::call_status(tab, Some("Copied".into()), 1, 80);
+    assert!(line.contains('\u{2502}') && line.ends_with("\u{2502} Copied"), "{line}");
+}
+
 #[test]
 fn a_key_held_as_the_window_came_up_is_not_typed() {
     let mut held = keys::HeldBefore::default();

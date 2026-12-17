@@ -47,7 +47,7 @@ impl App {
         if let Some(v) =
             self.art.as_ref().filter(|_| !self.help_open && !self.settings_open && self.art_picker.is_none())
         {
-            return ui::text(s, 0, 0, cols, &v.status(), fg, bg);
+            return ui::text(s, 0, 0, cols, &ui::fit_words(&v.status(), cols), fg, bg);
         }
         if self.art_picker.is_some() && !self.help_open && !self.settings_open {
             let what = if self.picking_script { " Run a Script" } else { " View ANSI Art" };
@@ -59,7 +59,7 @@ impl App {
             } else {
                 " Settings \u{2502} Changes are saved as you make them \u{2502} Esc returns"
             };
-            return ui::text(s, 0, 0, cols, line, fg, bg);
+            return ui::text(s, 0, 0, cols, &ui::fit_words(line, cols), fg, bg);
         }
         let notice = self.notice.as_ref().filter(|(_, until)| Instant::now() < *until).map(|(m, _)| m.clone());
         if self.dialer_open {
@@ -68,12 +68,13 @@ impl App {
                 false => self.dialer.status_help().to_string(),
             });
             ui::spots_in(1, ROWS, &help);
-            return ui::text(s, 0, 0, cols, &format!(" {help}"), fg, bg);
+            return ui::text(s, 0, 0, cols, &ui::fit_words(&format!(" {help}"), cols), fg, bg);
         }
         let Some(tab) = self.tabs.get(self.active) else {
             let help =
                 notice.unwrap_or_else(|| format!("{} Dialing directory  {} Help  {} Exit", hk("D"), hk("Z"), hk("X")));
-            return ui::text(s, 0, 0, cols, &format!(" Not connected \u{2502} {help}"), fg, bg);
+            let line = format!(" Not connected \u{2502} {help}");
+            return ui::text(s, 0, 0, cols, &ui::fit_words(&line, cols), fg, bg);
         };
         let notice = notice.or_else(|| self.hover.clone());
         // With more than one call, a chip for each comes first.
@@ -88,13 +89,15 @@ impl App {
             ui::text(s, x, 0, 1, "\u{2502}", fg, bg);
             x += 1;
         }
-        let (line, alt) = call_status(tab, notice, self.tabs.len(), cols.saturating_sub(x));
+        let room = cols.saturating_sub(x);
+        let (line, alt) = call_status(tab, notice, self.tabs.len(), room);
         let a = if alt { theme.status_alt } else { theme.status };
-        ui::text(s, x, 0, cols.saturating_sub(x), &line, a.fg(), a.bg());
+        ui::text(s, x, 0, room, &line, a.fg(), a.bg());
     }
 
     pub(super) fn redraw(&mut self) {
-        ui::metal::set_time(self.started.elapsed().as_secs_f64());
+        let fire = self.fire_time(Instant::now());
+        ui::metal::set_time(fire);
         // What can be clicked is noted as it is drawn; what is drawn behind
         // something else is not for clicking.
         ui::take_spots();
@@ -370,7 +373,14 @@ impl App {
             Some(b) => b.shape(),
             None => nw / (nh * pixel_aspect),
         };
-        self.shape.want(want, self.settings.scaling == ScaleMode::Fit && !fill);
+        // BadTerm's own screens over a call leave the window the call's shape.
+        let own_screen = splash
+            || self.help_open
+            || self.settings_open
+            || self.art_picker.is_some()
+            || (self.dialer_open && self.art.is_none());
+        let over_call = own_screen && self.tabs.get(self.active).is_some();
+        self.shape.want(want, self.settings.scaling == ScaleMode::Fit && !fill, over_call);
         if let Some(b) = &self.bezel
             && self.bezel_frame.as_ref().is_none_or(|(size, _)| *size != (ww, wh))
         {
@@ -451,30 +461,26 @@ fn rows_to_copy(
     }
 }
 
-/// The first of these lines that fits in `cols` cells, or the last.
-fn fitting(lines: Vec<String>, cols: usize) -> String {
-    let n = lines.len();
-    lines
-        .into_iter()
-        .enumerate()
-        .find(|(i, l)| l.chars().count() <= cols || i + 1 == n)
-        .map(|(_, l)| l)
-        .unwrap_or_default()
+/// The status bar for a call, in `room` columns: the line, and whether it's
+/// in the scrollback's colors. `calls` is how many are open, for which keys
+/// it suggests. It ends at a whole word: as many whole key hints as fit, and
+/// a notice with no room beside the call's name and time has the line to
+/// itself.
+pub(super) fn call_status(tab: &Tab, notice: Option<String>, calls: usize, room: usize) -> (String, bool) {
+    let (line, alt) = call_line(tab, notice, calls, room);
+    (ui::fit_words(&line, room), alt)
 }
 
-/// The status bar for a call: the line, and whether it's in the scrollback's
-/// colors. `calls` is how many are open, for which keys it suggests; `cols`
-/// how wide it is (a 40-column screen has room for less).
-pub(super) fn call_status(tab: &Tab, notice: Option<String>, calls: usize, cols: usize) -> (String, bool) {
+/// [`call_status`]'s line, before it is fitted.
+fn call_line(tab: &Tab, notice: Option<String>, calls: usize, room: usize) -> (String, bool) {
     let session = &tab.session;
     let screen = &session.term.screen;
     if tab.scroll > 0 {
         let where_ = format!(" SCROLLBACK {}/{}", tab.scroll, screen.scrollback_len());
-        let lines = vec![
-            format!("{where_}  \u{2191}\u{2193} PgUp PgDn Home  Any other key returns"),
-            format!("{where_}  Any other key returns"),
-        ];
-        return (fitting(lines, cols), true);
+        // Narrow, the keys go and the way back stays.
+        let long = format!("{where_}  \u{2191}\u{2193} PgUp PgDn Home  Any other key returns");
+        let line = if long.chars().count() <= room { long } else { format!("{where_}  Any other key returns") };
+        return (line, true);
     }
     let e = &session.entry;
     if let Some(t) = session.transfer() {
@@ -514,13 +520,11 @@ pub(super) fn call_status(tab: &Tab, notice: Option<String>, calls: usize, cols:
                 None => format!(" Disconnected: {} \u{2502} {} Call again", plain_error(err), hk("R")),
             },
             None => {
-                format!(
-                    " Disconnected \u{2502} {HOTKEY}: {} Call again  {} Directory  {} Clear  {} Back",
-                    key("R"),
-                    key("D"),
-                    key("H"),
-                    key("B")
-                )
+                let lead = " Disconnected \u{2502}";
+                let keys = [(key("R"), "Call again"), (key("D"), "Directory"), (key("H"), "Clear"), (key("B"), "Back")];
+                let hints =
+                    ui::fit_hints(&format!("{HOTKEY}:"), &keys, "  ", room.saturating_sub(lead.chars().count() + 1));
+                format!("{lead} {hints}").trim_end_matches([' ', '\u{2502}']).to_string()
             }
         },
         State::Connected => {
@@ -538,37 +542,48 @@ pub(super) fn call_status(tab: &Tab, notice: Option<String>, calls: usize, cols:
             if e.baud > 0 {
                 flags.push_str(&format!(" {}bps", e.baud));
             }
-            let help = notice.is_none();
-            let right = notice.unwrap_or_else(|| {
-                if calls > 1 {
-                    format!("{HOTKEY}: {} Next tab {} Dir {} Hangup {} Help", key("T"), key("D"), key("H"), key("Z"))
-                } else {
-                    format!(
-                        "{HOTKEY}: {} Dir {} Hangup {} Upload {} Help {} Exit",
-                        key("D"),
-                        key("H"),
-                        key("U"),
-                        key("Z"),
-                        key("X")
-                    )
+            let left = format!(
+                " {} \u{2502} {:02}:{:02}:{:02}{} \u{2502} ",
+                truncate(&e.name, 16),
+                t / 3600,
+                t / 60 % 60,
+                t % 60,
+                flags
+            );
+            let rest = room.saturating_sub(left.chars().count());
+            match notice {
+                Some(n) if n.chars().count() > rest => format!(" {n}"),
+                Some(n) => format!("{left}{n}"),
+                None => {
+                    let keys: &[(String, &str)] = if calls > 1 {
+                        &[(key("T"), "Next tab"), (key("D"), "Dir"), (key("H"), "Hangup"), (key("Z"), "Help")]
+                    } else {
+                        &[
+                            (key("D"), "Dir"),
+                            (key("H"), "Hangup"),
+                            (key("U"), "Upload"),
+                            (key("Z"), "Help"),
+                            (key("X"), "Exit"),
+                        ]
+                    };
+                    let lead = format!("{HOTKEY}:");
+                    let all = ui::fit_hints(&lead, keys, " ", usize::MAX);
+                    let line = if all.chars().count() <= rest {
+                        format!("{left}{all}")
+                    } else {
+                        // Narrower, Help and Hang up are the keys that
+                        // matter most; the name goes first, then the time.
+                        let most = ui::fit_hints(&lead, &[(key("Z"), "Help"), (key("H"), "Hangup")], " ", usize::MAX);
+                        let time = format!(" {:02}:{:02}:{:02}{} \u{2502} ", t / 3600, t / 60 % 60, t % 60, flags);
+                        [left, time, " ".to_string()]
+                            .into_iter()
+                            .map(|l| format!("{l}{most}"))
+                            .find(|l| l.chars().count() <= room)
+                            .unwrap_or_else(|| format!(" {most}"))
+                    };
+                    line.trim_end_matches([' ', '\u{2502}']).to_string()
                 }
-            });
-            let time = format!("{:02}:{:02}:{:02}{flags}", t / 3600, t / 60 % 60, t % 60);
-            // Narrower, the name goes, then the time; a notice is said
-            // whole, and the help is cut to the keys that matter most.
-            let short = format!("{HOTKEY}: {} Help {} Hangup", key("Z"), key("H"));
-            let mut lines = vec![
-                format!(" {} \u{2502} {time} \u{2502} {right}", truncate(&e.name, 16)),
-                format!(" {time} \u{2502} {right}"),
-            ];
-            if help {
-                lines.push(format!(" {time} \u{2502} {short}"));
             }
-            lines.push(format!(" {right}"));
-            if help {
-                lines.push(format!(" {short}"));
-            }
-            fitting(lines, cols)
         }
     };
     (line, false)

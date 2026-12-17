@@ -155,6 +155,8 @@ enum State {
     StringEsc,
     /// An ANSI music string, up to Ctrl-N.
     Music,
+    /// DoorWay mode's NUL: the next byte is a glyph, whatever it is.
+    Doorway,
 }
 
 /// Things the front end may want to react to.
@@ -632,12 +634,21 @@ impl Terminal {
             }
         }
         // CAN and SUB abort any sequence in progress (ECMA-48).
-        if self.state != State::Ground && !matches!(self.state, State::FontBlock(..)) && (b == 0x18 || b == 0x1A) {
+        if self.state != State::Ground
+            && !matches!(self.state, State::FontBlock(..) | State::Doorway)
+            && (b == 0x18 || b == 0x1A)
+        {
             self.state = State::Ground;
             return;
         }
         match self.state {
             State::Ground => self.ground(b),
+            State::Doorway => {
+                self.state = State::Ground;
+                self.line_start = false;
+                self.last_glyph = Some((b, false));
+                self.screen.put(b);
+            }
             State::Escape => self.escape(b),
             // `ESC ( B` and the like: intermediates until the final byte. A
             // control breaks it off and is done, as in CTerm.
@@ -896,6 +907,9 @@ impl Terminal {
             self.last_glyph = None;
         }
         match b {
+            // In DoorWay mode a NUL puts the next byte on the screen, as
+            // CTerm does (cterm.adoc, "NUL").
+            0x00 if self.keys.doorway() => self.state = State::Doorway,
             0x00 => {}
             // DEL is the house glyph to CTerm and ANSI.SYS; xterm skips it.
             0x7F if self.encoding == Encoding::Utf8 => {}
@@ -2726,6 +2740,32 @@ mod tests {
         // Origin mode, as CTerm answers it (and its report of the modes set).
         assert_eq!(asked(b"\x1b[?6$p\x1b[?6h\x1b[?6$p"), "\x1b[?6;2$y\x1b[?6;1$y");
         assert_eq!(asked(b"\x1b[=2n"), "\x1b[=2;6;7;25;2004;1000n");
+    }
+
+    /// DoorWay mode (BANSI's, in CTerm since SyncTERM 0.9.1): a NUL puts the
+    /// next byte on the screen, ESC and all; asked after with DECRQM; off
+    /// again with `CSI = 255 l` or a reset.
+    #[test]
+    fn doorway_mode() {
+        let mut t = term();
+        t.feed(b"\x1b[=255$p");
+        assert_eq!(t.take_replies(), b"\x1b[=255;2$y");
+        t.feed(b"a\x00\x1bb");
+        assert_eq!(line(&t, 0), "a", "a NUL is nothing, and ESC b a sequence, until it is asked for");
+        t.feed(b"\x1b[=255h\x1b[=255$p\r\n\x00\x1b\x00\x18\x00\x00X");
+        assert!(t.keys.doorway());
+        assert_eq!(t.take_replies(), b"\x1b[=255;1$y");
+        let row: Vec<u8> = t.screen.row(1)[..4].iter().map(|c| c.ch).collect();
+        assert_eq!(row, [0x1B, 0x18, 0x00, b'X']);
+        // Split between two reads, as a network delivers it.
+        t.feed(b"\x00");
+        t.feed(b"\x07Y");
+        assert_eq!(t.screen.row(1)[4].ch, 0x07);
+        assert_eq!(t.screen.row(1)[5].ch, b'Y');
+        t.feed(b"\x1b[=255l\x1b[=255$p");
+        assert_eq!(t.take_replies(), b"\x1b[=255;2$y");
+        t.feed(b"\x1b[=255h\x1bc");
+        assert!(!t.keys.doorway());
     }
 
     #[test]

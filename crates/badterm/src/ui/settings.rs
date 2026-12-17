@@ -146,6 +146,8 @@ const MENU_X: usize = 4;
 const MENU_Y: usize = 4;
 const MENU_W: usize = 72;
 const MENU_H: usize = 18;
+/// Room for a value between its arrows.
+const VALUE_W: usize = 26;
 /// Where the list of the parts to color is, and the grid of colors.
 const PARTS_Y: usize = 2;
 const GRID_X: usize = 40;
@@ -400,7 +402,7 @@ impl SettingsUi {
                 let opens = ACTIONS.contains(&self.item) || is_folder(self.item);
                 match x.checked_sub(MENU_X + 23) {
                     Some(0..=1) if !opens => Hit::Key(Key::Left),
-                    Some(24..=26) if !opens => Hit::Key(Key::Right),
+                    Some(n) if (VALUE_W + 2..=VALUE_W + 4).contains(&n) && !opens => Hit::Key(Key::Right),
                     _ => Hit::Row,
                 }
             }
@@ -794,8 +796,14 @@ impl SettingsUi {
             if ACTIONS.contains(&item) {
                 continue;
             }
-            let v = format!("\u{25C4} {:<22} \u{25BA}", self.value(item, settings));
-            text(s, x + 23, yy, 26, &v, a.fg(), a.bg());
+            // Every value between its arrows; one too long for the room (a
+            // bezel's or a port's name, say) ends in a mark.
+            let mut value = self.value(item, settings);
+            if value.chars().count() > VALUE_W {
+                value = value.chars().take(VALUE_W - 1).chain(['\u{00BB}']).collect();
+            }
+            let v = format!("\u{25C4} {value:<VALUE_W$} \u{25BA}");
+            text(s, x + 23, yy, VALUE_W + 4, &v, a.fg(), a.bg());
         }
         let note = match (self.item, own_crt, update) {
             (I_UPDATES, _, Some(line)) => format!("In the dialing directory: {line}"),
@@ -1080,6 +1088,49 @@ mod tests {
         let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(screen.row(y))).collect();
         assert!(rows.iter().any(|r| r.contains("Right mouse button") && r.contains("Nothing")), "{rows:#?}");
         assert!(rows.iter().any(|r| r.contains(" Keys ") && r.contains(" Modem ")), "{rows:#?}");
+    }
+
+    /// Every value sits between its two arrows, the longest of BadTerm's
+    /// own ("As the machine showed it") with a space before its arrow, and
+    /// one longer than the room ends in a mark; a click on either arrow
+    /// changes it.
+    #[test]
+    fn every_value_between_its_arrows() {
+        let mut ui = SettingsUi::default();
+        let mut s = Settings {
+            aspect: crate::settings::Aspect::Machine,
+            music: Music::All,
+            bezel: "A bezel with a name far too long for it".into(),
+            ..Settings::default()
+        };
+        s.modem.device = "/dev/serial/by-id/usb-a-very-long-modem-name".into();
+        // The row's characters, the arrows (CP437's 0x11 and 0x10) as such.
+        let row = |screen: &Screen, y: usize| -> String {
+            screen.row(y).iter().map(|c| badterm_core::cp437::to_unicode(c.ch)).collect()
+        };
+        let mut screen = Screen::new(COLS, ROWS, 0);
+        for (tab, (_, items)) in TABS.iter().enumerate() {
+            ui.tab = tab;
+            ui.draw(&mut screen, &s, None, None);
+            for (pos, &item) in items.iter().enumerate() {
+                if ACTIONS.contains(&item) || is_folder(item) {
+                    continue;
+                }
+                let row = row(&screen, MENU_Y + 5 + pos);
+                let value = row.split_once('\u{25C4}').map(|v| v.1).unwrap_or_default();
+                let (inside, _) = value.split_once('\u{25BA}').unwrap_or_else(|| panic!("no right arrow: {row}"));
+                assert!(inside.ends_with(' ') && inside.trim().chars().count() <= VALUE_W, "{row}");
+            }
+        }
+        ui.tab = 0;
+        ui.draw(&mut screen, &s, None, None);
+        let y = |item| MENU_Y + 5 + TABS[0].1.iter().position(|&i| i == item).unwrap();
+        assert!(row(&screen, y(I_ASPECT)).contains("As the machine showed it   \u{25BA}"));
+        assert!(row(&screen, y(I_BEZEL)).contains("A bezel with a name far t\u{00BB} \u{25BA}"));
+        // The right arrow, clicked, steps it on; and the left.
+        let right = row(&screen, y(I_ASPECT)).chars().position(|c| c == '\u{25BA}').unwrap();
+        assert_eq!(ui.click(right, y(I_ASPECT), &mut s), Hit::Key(Key::Right));
+        assert_eq!(ui.click(MENU_X + 23, y(I_ASPECT), &mut s), Hit::Key(Key::Left));
     }
 
     #[test]

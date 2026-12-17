@@ -298,9 +298,11 @@ pub struct App {
     shape: shape::WindowShape,
     /// When the next frame is drawn.
     pace: pace::Pace,
-    /// BadTerm's own screens move: since when, when next, and whether the
+    /// BadTerm's own screens move: how far their fire has burned, since
+    /// when it has been moving, when the next picture is, and whether the
     /// window has the keyboard (they rest when it doesn't).
-    started: Instant,
+    fire_shown: Duration,
+    fire_since: Option<Instant>,
     next_picture: Instant,
     focused: bool,
     /// The window needs the whole picture, not only what changed in it.
@@ -423,7 +425,8 @@ impl App {
             view_rect: (0, 0, 1, 1),
             shape: shape::WindowShape::default(),
             pace: pace::Pace::default(),
-            started: Instant::now(),
+            fire_shown: Duration::ZERO,
+            fire_since: None,
             next_picture: Instant::now(),
             focused: true,
             present_all: true,
@@ -532,6 +535,19 @@ impl App {
                 || self.confirm_exit
                 || self.art_picker.is_some()
                 || dialog)
+    }
+
+    /// The fire's clock, in seconds: it runs only while the fire moves
+    /// ([`App::moving`]), so in the background (or behind a call) it stands
+    /// still, and goes on from there.
+    fn fire_time(&mut self, now: Instant) -> f64 {
+        if let Some(since) = self.fire_since.take() {
+            self.fire_shown += now.saturating_duration_since(since);
+        }
+        if self.moving() {
+            self.fire_since = Some(now);
+        }
+        self.fire_shown.as_secs_f64()
     }
 
     /// How fast the monitor the window is on can show frames.
@@ -659,7 +675,12 @@ impl App {
     /// What to send with a bug, for the settings' "Copy a report".
     fn report(&self) -> String {
         let window = self.gfx.as_ref().map_or("no window", |g| window_system(&g.window));
-        crate::logfile::report(&self.paths.logs, &format!("{window}, sound: {}", self.player.status()))
+        // The sound is opened when something first plays.
+        let sound = match self.player.status() {
+            s if s.is_empty() => "not opened yet (nothing has played)".to_string(),
+            s => s,
+        };
+        crate::logfile::report(&self.paths.logs, &format!("{window}, sound: {sound}"))
     }
 
     /// The window's close button: in a call it asks first, as Alt-X does.
@@ -1218,8 +1239,10 @@ mod cli_tests {
     fn a_folder_of_ones_own() {
         let dir = std::path::Path::new("/x/bt");
         let p = Paths::new(Some(dir.to_path_buf()));
-        for kept in [&p.directory, &p.settings, &p.known_hosts, &p.captures, &p.bbs_cache, &p.update, &p.fonts, &p.logs]
-        {
+        let kept = [&p.directory, &p.settings, &p.known_hosts, &p.captures, &p.bbs_cache, &p.update, &p.fonts];
+        // The log too, on Linux as well, where it is otherwise in the
+        // system's state folder.
+        for kept in kept.into_iter().chain([&p.logs, &p.themes, &p.bezels, &p.scripts]) {
             assert!(kept.starts_with(dir), "{}", kept.display());
         }
         assert_eq!(p.directory, dir.join("dialer.toml"));

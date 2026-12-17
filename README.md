@@ -703,12 +703,20 @@ A list from somebody else may say where captures and downloads go, or what
 script runs. That is left out of an import unless you say the list is your
 own (the dialer asks; `--mine` on the command line).
 
-Keys are sent the way ANSI-BBS software expects: arrows as `ESC [ A..D`,
-`Home`/`End` as `ESC [ H` / `ESC [ K`, `PgUp`/`PgDn` as `ESC [ V` / `ESC [ U`,
-`Ins` as `ESC [ @` and `Del` as DEL. The other emulations send their own
-machine's keys: the C64's and Atari's codes, a Prestel keyboard's (`Enter`
-is `#`), the BBC Micro's (`Delete` is DEL, the arrows 0x88 to 0x8B), and
-the Atari ST's VT-52 arrows (`ESC A..D`).
+Keys are sent as SyncTERM sends them, the way ANSI-BBS software expects:
+arrows as `ESC [ A..D`, `Home`/`End` as `ESC [ H` / `ESC [ K`, `PgUp`/`PgDn`
+as `ESC [ V` / `ESC [ U`, `Ins` as `ESC [ @`, `Del` as DEL, and `F1` to `F12`
+as `ESC [ 11 ~` to `ESC [ 24 ~` (with Shift, Alt or Ctrl, `ESC [ 11 ; 2 ~` and
+so on). After `CSI = 255 h` (DoorWay mode) the keys that type nothing go as
+NUL and the PC's scan code (`F1` is 00 3B, `Up` 00 48), and so do letters
+with `Alt` that are no hotkey. The other emulations send their own
+machine's keys, as SyncTERM's tables have them: the C64's and Atari's
+codes (`End` is CLR on a C64), a Prestel keyboard's (`Enter` is `#`,
+`Home` 0x1E, `F7` Esc, the arrows the cursor's controls, or 0x8C to 0x8F
+while the BBS hides the cursor), the BBC Micro's (`Delete` is DEL, the
+arrows 0x8C to 0x8F, `Home` 0x1F, `F7` Esc; with Shift or Ctrl the function
+and cursor keys are the BBC's codes for them), and the Atari ST's VT-52
+arrows (`ESC A..D`) and `F1` to `F3` (`ESC P..R`).
 
 ## Website
 
