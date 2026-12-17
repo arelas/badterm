@@ -345,6 +345,11 @@ const KEYS: &[(KeyCode, u16, char)] = &[
     (KeyCode::ContextMenu, 127, '\0'),
 ];
 
+/// A key's Linux evdev number, by where it is on the keyboard (0: none).
+pub fn evdev(code: KeyCode) -> u16 {
+    code_of(PhysicalKey::Code(code))
+}
+
 fn code_of(physical: PhysicalKey) -> u16 {
     let PhysicalKey::Code(code) = physical else { return 0 };
     KEYS.iter().find(|k| k.0 == code).map_or(0, |k| k.1)

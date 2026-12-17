@@ -257,19 +257,43 @@ impl AltCode {
     }
 }
 
-/// Encode a key for the remote system using ANSI-BBS conventions (or a
-/// C64's or Atari's).
+/// What the BBS has asked for that changes what a key sends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Asked {
+    /// DoorWay mode (`CSI = 255 h`): the PC's own keys go as NUL and their
+    /// scan code.
+    pub doorway: bool,
+    /// The cursor is hidden: a Prestel screen's arrows then send Prestel's
+    /// codes for them, where with it showing they move it.
+    pub cursor_hidden: bool,
+}
+
+impl Asked {
+    pub fn of(term: &badterm_core::Terminal) -> Asked {
+        Asked { doorway: term.keys.doorway(), cursor_hidden: !term.screen.cursor_visible }
+    }
+}
+
+/// Encode a key for the remote system as SyncTERM does (`cterm.c`,
+/// `cterm_encode_key_ex` and its tables): ANSI-BBS, or the keys of a C64,
+/// an Atari, a BBC Micro, a Prestel set or an Atari ST.
 pub fn encode(
     key: Key,
     mods: Mods,
     encoding: Encoding,
     codepage: Option<&badterm_core::codepage::CodePage>,
+    asked: Asked,
 ) -> Vec<u8> {
+    if asked.doorway
+        && let Some(code) = scan_code(key, mods)
+    {
+        return vec![0, code];
+    }
     match encoding {
         Encoding::Petscii | Encoding::C128 => return encode_petscii(key, mods),
         Encoding::Atascii => return encode_atascii(key, mods),
-        Encoding::Viewdata => return encode_viewdata(key),
-        Encoding::Mode7 => return encode_beeb(key),
+        Encoding::Viewdata => return encode_viewdata(key, mods, asked.cursor_hidden),
+        Encoding::Mode7 => return encode_beeb(key, mods),
         Encoding::Igs => return encode_vt52(key, mods),
         _ => {}
     }
@@ -319,10 +343,12 @@ pub fn encode(
         Key::Delete => b"\x7f",
         Key::PageUp => b"\x1b[V",
         Key::PageDown => b"\x1b[U",
-        Key::F(1) => b"\x1bOP",
-        Key::F(2) => b"\x1bOQ",
-        Key::F(3) => b"\x1bOR",
-        Key::F(4) => b"\x1bOS",
+        // As SyncTERM has sent them since 1.1, and as it sends them with
+        // Shift, Alt or Ctrl (not xterm's `ESC O P`).
+        Key::F(1) => b"\x1b[11~",
+        Key::F(2) => b"\x1b[12~",
+        Key::F(3) => b"\x1b[13~",
+        Key::F(4) => b"\x1b[14~",
         Key::F(5) => b"\x1b[15~",
         Key::F(6) => b"\x1b[17~",
         Key::F(7) => b"\x1b[18~",
@@ -357,8 +383,50 @@ fn modified(key: Key, mods: Mods) -> Option<String> {
     Some(format!("\x1b[1;{m}{end}"))
 }
 
-/// Keys on a C64: its cursor keys, DEL, INST, HOME, RUN/STOP (Esc) and F1
-/// to F8.
+/// A key's scan code on a PC, as DoorWay mode sends it after a NUL: the
+/// BIOS's, with Alt, Ctrl or Shift held (in that order, as SyncTERM's
+/// `sdl_keyval` has them). None for a key that types a character.
+pub fn scan_code(key: Key, mods: Mods) -> Option<u8> {
+    let held = if mods.alt {
+        3
+    } else if mods.ctrl {
+        2
+    } else {
+        usize::from(mods.shift)
+    };
+    let codes: [u8; 4] = match key {
+        Key::F(n @ 1..=10) => [0x3A + n, 0x53 + n, 0x5D + n, 0x67 + n],
+        Key::F(11) => [0x85, 0x87, 0x89, 0x8B],
+        Key::F(12) => [0x86, 0x88, 0x8A, 0x8C],
+        Key::Home => [0x47, 0x47, 0x77, 0x97],
+        Key::Up => [0x48, 0x48, 0x8D, 0x98],
+        Key::PageUp => [0x49, 0x49, 0x84, 0x99],
+        Key::Left => [0x4B, 0x4B, 0x73, 0x9B],
+        Key::Right => [0x4D, 0x4D, 0x74, 0x9D],
+        Key::End => [0x4F, 0x4F, 0x75, 0x9F],
+        Key::Down => [0x50, 0x50, 0x91, 0xA0],
+        Key::PageDown => [0x51, 0x51, 0x76, 0xA1],
+        Key::Insert => [0x52, 0x05, 0x04, 0xA2],
+        Key::Delete => [0x53, 0x07, 0x06, 0xA3],
+        // Tab types one; Shift-Tab, Ctrl-Tab and Alt-Tab are codes.
+        Key::Tab => [0, 0x0F, 0x94, 0xA5],
+        Key::Backspace => [0, 0, 0, 0x0E],
+        Key::Escape => [0, 0, 0, 0x01],
+        Key::Enter => [0, 0, 0, 0xA6],
+        _ => [0; 4],
+    };
+    Some(codes[held]).filter(|&c| c != 0)
+}
+
+/// What a letter key with Alt sends in DoorWay mode: its scan code, by
+/// where it is on the keyboard (the BIOS's codes for the letter keys are the
+/// same numbers as Linux's for them).
+pub fn alt_letter_scan_code(code: KeyCode) -> Option<u8> {
+    us_key(code).filter(char::is_ascii_lowercase).and_then(|_| u8::try_from(crate::keycodes::evdev(code)).ok())
+}
+
+/// Keys on a C64: its cursor keys, DEL, INST, HOME, CLR (End, or Shift and
+/// Home), RUN/STOP (Esc) and F1 to F8.
 fn encode_petscii(key: Key, mods: Mods) -> Vec<u8> {
     let b: u8 = match key {
         Key::Char(c) if mods.ctrl && c.is_ascii_alphabetic() => c.to_ascii_lowercase() as u8 - b'a' + 1,
@@ -372,6 +440,8 @@ fn encode_petscii(key: Key, mods: Mods) -> Vec<u8> {
         Key::Right => 0x1D,
         Key::Home if mods.shift => 0x93,
         Key::Home => 0x13,
+        Key::End => 0x93,
+        Key::Tab => 0x09,
         Key::Escape => 0x03,
         Key::F(n @ 1..=8) => [0x85, 0x89, 0x86, 0x8A, 0x87, 0x8B, 0x88, 0x8C][n as usize - 1],
         _ => return Vec::new(),
@@ -379,7 +449,8 @@ fn encode_petscii(key: Key, mods: Mods) -> Vec<u8> {
     vec![b]
 }
 
-/// An Atari ST's keys, as its VT-52 screen sends them.
+/// An Atari ST's keys, as its VT-52 screen sends them: F1 to F3 too, as
+/// SyncTERM's `vt52_keys` has them.
 fn encode_vt52(key: Key, mods: Mods) -> Vec<u8> {
     let seq: &[u8] = match key {
         Key::Char(c) if mods.ctrl && c.is_ascii_alphabetic() => return vec![c.to_ascii_lowercase() as u8 - b'a' + 1],
@@ -394,36 +465,82 @@ fn encode_vt52(key: Key, mods: Mods) -> Vec<u8> {
         Key::Right => b"\x1bC",
         Key::Left => b"\x1bD",
         Key::Home => b"\x1bH",
+        Key::F(1) => b"\x1bP",
+        Key::F(2) => b"\x1bQ",
+        Key::F(3) => b"\x1bR",
         _ => return Vec::new(),
     };
     seq.to_vec()
 }
 
-/// A BBC Micro's keys: Delete is DEL, and the cursor keys send 0x88 to
-/// 0x8B (as with *FX4,1, which BBC terminal programs set).
-fn encode_beeb(key: Key) -> Vec<u8> {
+/// The keys a BBC Micro's and a Prestel set's function keys, and their
+/// cursor keys with Shift or Ctrl, send, as SyncTERM's `beeb_keys` and
+/// `prestel_keys` have them: Shift adds 0x10 to a code and Ctrl 0x20, as
+/// on the BBC (where F10 is its f0, and Copy is End).
+fn beeb_extra(key: Key, mods: Mods) -> Option<u8> {
+    let shift = |b: u8| if mods.ctrl { b + 0x20 } else { b + 0x10 };
+    match key {
+        _ if mods.alt => None,
+        Key::F(7) if !mods.ctrl && !mods.shift => Some(0x1B),
+        Key::F(n @ 1..=10) if mods.ctrl || mods.shift => Some(shift(0x80 + n % 10)),
+        _ if !(mods.ctrl || mods.shift) => None,
+        Key::End => Some(shift(0x8B)),
+        Key::Left => Some(shift(0x8C)),
+        Key::Right => Some(shift(0x8D)),
+        Key::Down => Some(shift(0x8E)),
+        Key::Up => Some(shift(0x8F)),
+        _ => None,
+    }
+}
+
+/// A BBC Micro's keys, as SyncTERM's `beeb_keys` sends them: Delete is DEL,
+/// the cursor keys are the BBC's codes for them (0x8C to 0x8F, as with
+/// *FX4,2), Home is 0x1F and F7 Escape.
+fn encode_beeb(key: Key, mods: Mods) -> Vec<u8> {
+    if let Some(b) = beeb_extra(key, mods) {
+        return vec![b];
+    }
     let b = match key {
+        Key::Char(c) if mods.ctrl && c.is_ascii_alphabetic() => c.to_ascii_lowercase() as u8 - b'a' + 1,
         Key::Char(c) => return badterm_core::viewdata::beeb_encode_char(c).map(|b| vec![b]).unwrap_or_default(),
         Key::Enter => 0x0D,
         Key::Backspace | Key::Delete => 0x7F,
         Key::Escape => 0x1B,
         Key::Tab => 0x09,
-        Key::Left => 0x88,
-        Key::Right => 0x89,
-        Key::Down => 0x8A,
-        Key::Up => 0x8B,
+        Key::Home => 0x1F,
+        Key::Left => 0x8C,
+        Key::Right => 0x8D,
+        Key::Down => 0x8E,
+        Key::Up => 0x8F,
         _ => return Vec::new(),
     };
     vec![b]
 }
 
-/// A Prestel keyboard: Enter is its `#` key, which ends what you type;
-/// the arrows move the cursor as the screen's controls do.
-fn encode_viewdata(key: Key) -> Vec<u8> {
+/// A Prestel keyboard, as SyncTERM's `prestel_keys` sends it: Enter is its
+/// `#` key, which ends what you type; Backspace and Delete are DEL; Home is
+/// 0x1E and F7 Escape. With the cursor showing, the arrows move it as the
+/// screen's own controls do; hidden, they are Prestel's codes for them.
+fn encode_viewdata(key: Key, mods: Mods, cursor_hidden: bool) -> Vec<u8> {
+    if let Some(b) = beeb_extra(key, mods) {
+        return vec![b];
+    }
     let b = match key {
+        // Clear screen and Delete line; Ctrl does nothing else here.
+        Key::Char('l' | 'L') if mods.ctrl => 0x0C,
+        Key::Char('t' | 'T') if mods.ctrl => 0x18,
+        Key::Char(_) if mods.ctrl => return Vec::new(),
         Key::Char(c) => return badterm_core::viewdata::encode_char(c).map(|b| vec![b]).unwrap_or_default(),
         Key::Enter => 0x5F,
-        Key::Backspace | Key::Left => 0x08,
+        Key::Backspace | Key::Delete => 0x7F,
+        Key::Escape => 0x1B,
+        Key::Tab => 0x09,
+        Key::Home => 0x1E,
+        Key::Left if cursor_hidden => 0x8C,
+        Key::Right if cursor_hidden => 0x8D,
+        Key::Down if cursor_hidden => 0x8E,
+        Key::Up if cursor_hidden => 0x8F,
+        Key::Left => 0x08,
         Key::Right => 0x09,
         Key::Down => 0x0A,
         Key::Up => 0x0B,
@@ -525,7 +642,7 @@ pub mod tests {
 
     #[test]
     fn ctrl_letters_on_every_layout() {
-        let bytes = |p: &Press| encode(translate(p, CTRL).unwrap(), CTRL, Encoding::Cp437, None);
+        let bytes = |p: &Press| encode(translate(p, CTRL).unwrap(), CTRL, Encoding::Cp437, None, Asked::default());
         assert_eq!(bytes(&letter('c', KeyCode::KeyC)), [3]);
         // A Russian one: the system says what Ctrl makes of it...
         let es = Press { raw: Some("\x03".into()), ..letter('\u{441}', KeyCode::KeyC) };
@@ -561,14 +678,19 @@ pub mod tests {
     /// cterm.adoc, "Sequences sent by SyncTERM".
     #[test]
     fn function_keys_with_shift_alt_and_ctrl() {
-        let sent = |key, mods| String::from_utf8(encode(key, mods, Encoding::Cp437, None)).unwrap();
+        let sent = |key, mods| String::from_utf8(encode(key, mods, Encoding::Cp437, None, Asked::default())).unwrap();
         for (i, n) in [11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 23, 24].into_iter().enumerate() {
             let f = Key::F(i as u8 + 1);
             assert_eq!(sent(f, SHIFT), format!("\x1b[{n};2~"));
             assert_eq!(sent(f, ALT), format!("\x1b[{n};3~"));
             assert_eq!(sent(f, CTRL), format!("\x1b[{n};5~"));
         }
-        assert_eq!((sent(Key::F(1), NONE), sent(Key::F(5), NONE)), ("\x1bOP".into(), "\x1b[15~".into()));
+        // And without: SyncTERM's `ESC [ 11 ~`, not xterm's `ESC O P`.
+        let plain: Vec<String> = (1..=12).map(|n| sent(Key::F(n), NONE)).collect();
+        assert_eq!(
+            plain,
+            ["11", "12", "13", "14", "15", "17", "18", "19", "20", "21", "23", "24"].map(|n| format!("\x1b[{n}~"))
+        );
         assert_eq!((sent(Key::Left, CTRL), sent(Key::Left, NONE)), ("\x1b[1;5D".into(), "\x1b[D".into()));
         assert_eq!(sent(Key::Left, SHIFT), "\x1b[D");
         assert_eq!(sent(Key::Tab, SHIFT), "\x1b[Z");
@@ -576,10 +698,91 @@ pub mod tests {
 
     #[test]
     fn a_character_the_bbs_has_not_is_the_nearest_it_has() {
-        let sent = |c| encode(Key::Char(c), NONE, Encoding::Cp437, None);
+        let sent = |c| encode(Key::Char(c), NONE, Encoding::Cp437, None, Asked::default());
         assert_eq!(sent('\u{e9}'), [0x82]);
         assert_eq!(sent('\u{2019}'), b"'");
         assert_eq!(sent('\u{4e00}'), b"");
-        assert_eq!(encode(Key::Char('\u{2019}'), NONE, Encoding::Utf8, None), "\u{2019}".as_bytes());
+        assert_eq!(encode(Key::Char('\u{2019}'), NONE, Encoding::Utf8, None, Asked::default()), "\u{2019}".as_bytes());
+    }
+
+    /// DoorWay mode: NUL and the PC's scan code for the keys that type
+    /// nothing (cterm.c, "Doorway mode: NUL + scancode"; the codes as
+    /// SyncTERM's `sdl_keyval` has them), in every emulation; what types a
+    /// character types it.
+    #[test]
+    fn doorway_mode_sends_scan_codes() {
+        let doorway = Asked { doorway: true, ..Asked::default() };
+        let sent = |key, mods| encode(key, mods, Encoding::Cp437, None, doorway);
+        assert_eq!(sent(Key::F(1), NONE), [0, 0x3B]);
+        assert_eq!(sent(Key::F(10), NONE), [0, 0x44]);
+        assert_eq!(sent(Key::F(12), NONE), [0, 0x86]);
+        assert_eq!(
+            (sent(Key::F(1), SHIFT), sent(Key::F(1), CTRL), sent(Key::F(1), ALT)),
+            (vec![0, 0x54], vec![0, 0x5E], vec![0, 0x68])
+        );
+        assert_eq!(
+            (sent(Key::Up, NONE), sent(Key::Home, NONE), sent(Key::End, NONE)),
+            (vec![0, 0x48], vec![0, 0x47], vec![0, 0x4F])
+        );
+        assert_eq!((sent(Key::PageUp, NONE), sent(Key::PageDown, NONE)), (vec![0, 0x49], vec![0, 0x51]));
+        assert_eq!((sent(Key::Insert, NONE), sent(Key::Delete, NONE)), (vec![0, 0x52], vec![0, 0x53]));
+        assert_eq!((sent(Key::Left, CTRL), sent(Key::Right, CTRL)), (vec![0, 0x73], vec![0, 0x74]));
+        assert_eq!(sent(Key::Tab, SHIFT), [0, 0x0F]);
+        // Keys that type something.
+        assert_eq!(
+            (sent(Key::Tab, NONE), sent(Key::Enter, NONE), sent(Key::Char('a'), NONE)),
+            (vec![9], vec![13], vec![b'a'])
+        );
+        assert_eq!((sent(Key::Escape, NONE), sent(Key::Backspace, NONE)), (vec![0x1B], vec![8]));
+        assert_eq!(encode(Key::F(1), NONE, Encoding::Petscii, None, doorway), [0, 0x3B]);
+        // The letters with Alt, by where they are.
+        assert_eq!(alt_letter_scan_code(KeyCode::KeyC), Some(0x2E));
+        assert_eq!(alt_letter_scan_code(KeyCode::KeyQ), Some(0x10));
+        assert_eq!(alt_letter_scan_code(KeyCode::Digit1), None);
+    }
+
+    /// The 8-bit machines' keys, as SyncTERM's tables in cterm.c send them.
+    #[test]
+    fn keys_of_the_other_machines_as_syncterm_sends_them() {
+        let hidden = Asked { cursor_hidden: true, ..Asked::default() };
+        let on = |e, key, mods, asked| encode(key, mods, e, None, asked);
+        let shown = Asked::default();
+        // Prestel (`prestel_keys_cursor`, and `prestel_keys` with the cursor hidden).
+        let v = |key, mods, asked| on(Encoding::Viewdata, key, mods, asked);
+        assert_eq!(v(Key::Backspace, NONE, shown), [0x7F]);
+        assert_eq!(v(Key::Delete, NONE, shown), [0x7F]);
+        assert_eq!(v(Key::Escape, NONE, shown), [0x1B]);
+        assert_eq!(v(Key::Home, NONE, shown), [0x1E]);
+        assert_eq!(v(Key::Tab, NONE, shown), [0x09]);
+        assert_eq!(v(Key::F(7), NONE, shown), [0x1B]);
+        assert_eq!(v(Key::Enter, NONE, shown), b"_");
+        assert_eq!((v(Key::F(1), SHIFT, shown), v(Key::F(10), SHIFT, shown)), (vec![0x91], vec![0x90]));
+        assert_eq!((v(Key::F(1), CTRL, shown), v(Key::F(10), CTRL, shown)), (vec![0xA1], vec![0xA0]));
+        let arrows = |mods, asked| [Key::Left, Key::Right, Key::Up, Key::Down].map(|k| v(k, mods, asked)[0]);
+        assert_eq!(arrows(NONE, shown), [0x08, 0x09, 0x0B, 0x0A]);
+        assert_eq!(arrows(NONE, hidden), [0x8C, 0x8D, 0x8F, 0x8E]);
+        assert_eq!(arrows(CTRL, shown), [0xAC, 0xAD, 0xAF, 0xAE]);
+        assert_eq!(arrows(SHIFT, shown), [0x9C, 0x9D, 0x9F, 0x9E]);
+        assert_eq!((v(Key::End, CTRL, shown), v(Key::End, SHIFT, shown)), (vec![0xAB], vec![0x9B]));
+        assert_eq!((v(Key::Char('l'), CTRL, shown), v(Key::Char('t'), CTRL, shown)), (vec![0x0C], vec![0x18]));
+        assert_eq!(v(Key::Char('a'), CTRL, shown), b"");
+        // A BBC Micro (`beeb_keys`).
+        let b = |key, mods| on(Encoding::Mode7, key, mods, shown);
+        assert_eq!([Key::Left, Key::Right, Key::Up, Key::Down].map(|k| b(k, NONE)[0]), [0x8C, 0x8D, 0x8F, 0x8E]);
+        assert_eq!(
+            (b(Key::Home, NONE), b(Key::F(7), NONE), b(Key::Backspace, NONE)),
+            (vec![0x1F], vec![0x1B], vec![0x7F])
+        );
+        assert_eq!((b(Key::F(3), SHIFT), b(Key::F(3), CTRL), b(Key::Left, CTRL)), (vec![0x93], vec![0xA3], vec![0xAC]));
+        assert_eq!(b(Key::Char('c'), CTRL), [3]);
+        // A C64 (`petscii_keys`): End is CLR, and Tab goes as it is.
+        let p = |key, mods| on(Encoding::Petscii, key, mods, shown);
+        assert_eq!((p(Key::End, NONE), p(Key::Home, SHIFT), p(Key::Tab, NONE)), (vec![0x93], vec![0x93], vec![0x09]));
+        // An Atari ST (`vt52_keys`).
+        let st = |key| on(Encoding::Igs, key, NONE, shown);
+        assert_eq!(
+            (st(Key::F(1)), st(Key::F(2)), st(Key::F(3))),
+            (b"\x1bP".to_vec(), b"\x1bQ".to_vec(), b"\x1bR".to_vec())
+        );
     }
 }

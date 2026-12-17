@@ -190,6 +190,28 @@ fn a_letter_with_alt_is_no_letter() {
     assert_eq!(s.heard(), b"q\x11");
 }
 
+/// DoorWay mode (`CSI = 255 h`): the keys that type nothing, and letters
+/// with Alt that are no hotkey, go as NUL and the PC's scan code, as SyncTERM
+/// sends them (on a Mac, Option types and Cmd is BadTerm's).
+#[test]
+fn doorway_mode_sends_scan_codes() {
+    let mut s = Seat::new("doorway");
+    s.key(NONE, named(NamedKey::F1, KeyCode::F1));
+    s.key(HOT, ch('q'));
+    assert_eq!(s.heard(), b"\x1b[11~");
+    s.says("\x1b[=255h");
+    s.key(NONE, named(NamedKey::F1, KeyCode::F1));
+    s.key(NONE, named(NamedKey::ArrowUp, KeyCode::ArrowUp));
+    s.key(HOT, ch('q'));
+    s.key(NONE, ch('q'));
+    let alt_q: &[u8] = if cfg!(target_os = "macos") { b"" } else { b"\x00\x10" };
+    assert_eq!(s.heard(), [b"\x00\x3b\x00\x48".as_slice(), alt_q, b"q"].concat());
+    s.says("\x1b[=255l");
+    s.key(HOT, ch('q'));
+    s.key(NONE, named(NamedKey::ArrowUp, KeyCode::ArrowUp));
+    assert_eq!(s.heard(), b"\x1b[A");
+}
+
 #[test]
 fn a_key_held_as_the_window_came_up_is_not_typed() {
     let mut held = keys::HeldBefore::default();

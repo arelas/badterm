@@ -25,6 +25,10 @@ pub struct KeyReports {
     /// What has been asked for of the kitty keyboard protocol.
     kitty: kitty::Flags,
     serial: u32,
+    /// DoorWay mode (`CSI = 255 h`, BANSI's): the PC's own keys go as NUL
+    /// and their scan code, and a NUL from the BBS puts the next byte on the
+    /// screen as it is, control or not.
+    doorway: bool,
 }
 
 impl KeyReports {
@@ -52,8 +56,17 @@ impl KeyReports {
                 self.quiet = on && self.available;
                 Some(Vec::new())
             }
+            255 => {
+                self.doorway = on;
+                Some(Vec::new())
+            }
             _ => None,
         }
+    }
+
+    /// Whether DoorWay mode is on.
+    pub fn doorway(&self) -> bool {
+        self.doorway
     }
 
     /// A mode's state, as DECRQM words it: 1 set, 2 reset, 0 not known here.
@@ -62,13 +75,14 @@ impl KeyReports {
             1 | 2 if !self.available => 0,
             1 => 2 - u8::from(self.on),
             2 => 2 - u8::from(self.quiet),
+            255 => 2 - u8::from(self.doorway),
             _ => 0,
         }
     }
 
     /// Everything off (a reset). The keys that are down stay known.
     pub fn reset(&mut self) {
-        (self.on, self.quiet, self.kitty) = (false, false, Default::default());
+        (self.on, self.quiet, self.kitty, self.doorway) = (false, false, Default::default(), false);
     }
 
     /// The kitty protocol's requests: `CSI ? u`, `CSI = flags ; mode u`,
