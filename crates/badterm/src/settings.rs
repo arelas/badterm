@@ -8,6 +8,8 @@ pub use badterm_core::dialer::BellMode;
 pub use badterm_core::modem::ModemConfig;
 use serde::{Deserialize, Serialize};
 
+use badterm_core::Encoding;
+
 use crate::crt::{CrtMode, Curvature, Glow, Scanlines};
 use crate::ui::metal::Art;
 use crate::ui::theme::Theme;
@@ -46,8 +48,10 @@ impl Music {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Aspect {
-    /// Square pixels: 640x400 is 16:10.
+    /// As each system's own screen showed it (see [`Aspect::machine_ratio`]).
     #[default]
+    Machine,
+    /// Square pixels: 640x400 is 16:10.
     Square,
     /// As on a CRT.
     #[serde(rename = "4:3")]
@@ -59,10 +63,12 @@ pub enum Aspect {
 }
 
 impl Aspect {
-    pub const ALL: [Aspect; 4] = [Aspect::Square, Aspect::FourThree, Aspect::SixteenTen, Aspect::SixteenNine];
+    pub const ALL: [Aspect; 5] =
+        [Aspect::Machine, Aspect::Square, Aspect::FourThree, Aspect::SixteenTen, Aspect::SixteenNine];
 
     pub fn name(self) -> &'static str {
         match self {
+            Aspect::Machine => "As the machine showed it",
             Aspect::Square => "Square pixels",
             Aspect::FourThree => "4:3, as on a CRT",
             Aspect::SixteenTen => "16:10",
@@ -70,10 +76,29 @@ impl Aspect {
         }
     }
 
-    /// Width over height to force, or None for square pixels.
+    /// The shape of the text area on the system's own screen, as SyncTERM
+    /// shows each mode (`conio/vidmodes.c`): a C128's 640x200 and a 40-column
+    /// screen are 4:3, not 3.2 or taller than wide; a teletext page is
+    /// 1.28. None (square pixels) for the PC's 80x25, 80x28, 80x50 and
+    /// 132x37, as art viewers show them and BadTerm always has.
+    pub fn machine_ratio(encoding: Encoding, cols: usize, rows: usize) -> Option<f64> {
+        match encoding {
+            Encoding::Petscii => Some(6.0 / 5.0),
+            Encoding::Viewdata | Encoding::Mode7 => Some(3077.0 / 2400.0),
+            Encoding::C128 | Encoding::Atascii | Encoding::Rip | Encoding::Igs | Encoding::Skypix => Some(4.0 / 3.0),
+            _ => match (cols, rows) {
+                (80, 25 | 28 | 50) | (132, 37) => None,
+                (132, 52) => Some(5.0 / 4.0),
+                _ => Some(4.0 / 3.0),
+            },
+        }
+    }
+
+    /// Width over height to force, or None for square pixels (and for
+    /// [`Aspect::Machine`], which depends on the screen).
     pub fn ratio(self) -> Option<f64> {
         match self {
-            Aspect::Square => None,
+            Aspect::Machine | Aspect::Square => None,
             Aspect::FourThree => Some(4.0 / 3.0),
             Aspect::SixteenTen => Some(16.0 / 10.0),
             Aspect::SixteenNine => Some(16.0 / 9.0),
@@ -259,7 +284,7 @@ impl Default for Settings {
             scanlines: Scanlines::Medium,
             curvature: Curvature::Off,
             nine_dot: false,
-            aspect: Aspect::Square,
+            aspect: Aspect::Machine,
             scaling: ScaleMode::Fit,
             music: Music::On,
             volume: 100,
@@ -348,6 +373,24 @@ mod tests {
         assert_eq!(toml::from_str::<Settings>("").unwrap(), Settings::default());
     }
 
+    /// The machines' own shapes; a PC's 80x25 stays square.
+    #[test]
+    fn machine_shapes() {
+        let ratio = |e, c, r| Aspect::machine_ratio(e, c, r);
+        assert_eq!(ratio(Encoding::Cp437, 80, 25), None);
+        assert_eq!(ratio(Encoding::Utf8, 80, 50), None);
+        assert_eq!(ratio(Encoding::Cp437, 40, 25), Some(4.0 / 3.0));
+        assert_eq!(ratio(Encoding::Cp437, 80, 43), Some(4.0 / 3.0));
+        assert_eq!(ratio(Encoding::C128, 80, 25), Some(4.0 / 3.0));
+        assert_eq!(ratio(Encoding::Petscii, 40, 25), Some(1.2));
+        assert!(ratio(Encoding::Viewdata, 40, 24).is_some_and(|r| r > 1.0));
+        // A settings file that says square keeps it.
+        let s: Settings = toml::from_str("aspect = \"square\"").unwrap();
+        assert_eq!(s.aspect, Aspect::Square);
+        let s: Settings = toml::from_str("aspect = \"machine\"").unwrap();
+        assert_eq!(s.aspect, Aspect::Machine);
+    }
+
     #[test]
     fn old_aspect_setting_still_reads() {
         let s: Settings = toml::from_str("aspect = true").unwrap();
@@ -362,7 +405,7 @@ mod tests {
     fn defaults() {
         let s = Settings::default();
         assert_eq!((s.crt, s.scanlines, s.curvature), (CrtMode::Off, Scanlines::Medium, Curvature::Off));
-        assert_eq!((s.nine_dot, s.aspect, s.scaling, s.bezel.as_str()), (false, Aspect::Square, ScaleMode::Fit, ""));
+        assert_eq!((s.nine_dot, s.aspect, s.scaling, s.bezel.as_str()), (false, Aspect::Machine, ScaleMode::Fit, ""));
         // A settings file without them gets the same.
         assert_eq!(toml::from_str::<Settings>("music = \"on\"").unwrap(), s);
     }

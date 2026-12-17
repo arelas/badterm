@@ -5,8 +5,10 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use badterm_core::palette::ANSI_TO_VGA;
 use badterm_core::sauce::{self, Sauce};
-use badterm_core::{Cell, Terminal};
+use badterm_core::screen::Wrap;
+use badterm_core::{Cell, Color, Terminal};
 
 use crate::bezel::Bezel;
 use crate::crt::CrtMode;
@@ -34,53 +36,240 @@ pub struct RenderOptions {
 /// The tallest picture drawn from one file.
 const MAX_ROWS: usize = 2000;
 
+/// The widest art the viewer lays out.
+const MAX_COLS: usize = 1000;
+
 /// A piece of art, played into a terminal as tall as it needs.
 pub struct Art {
     pub term: Terminal,
     /// The rows it uses (at least a screen's worth).
     pub rows: usize,
     pub sauce: Option<Sauce>,
+    /// The height of its font's cells, when it was drawn in an 8x8 or 8x14
+    /// one (SAUCE's "IBM VGA50", "IBM EGA").
+    pub font_height: Option<usize>,
+}
+
+impl Art {
+    /// The letter spacing the art asks for, or `default` (the user's).
+    pub fn cell_width(&self, default: usize) -> usize {
+        self.sauce.as_ref().and_then(|s| s.spacing).map_or(default, usize::from)
+    }
+}
+
+/// The VGA font for cells of this height: 8, 14 or 16 lines.
+pub fn font_of_height(height: usize) -> Font {
+    match height {
+        8 => Font::vga_8x8(),
+        14 => Font::vga_8x14(),
+        _ => Font::vga_8x16(),
+    }
+}
+
+/// [`load_file`] for a file whose name isn't known.
+pub fn load(data: &[u8], font: u8, screen_only: bool) -> Art {
+    load_file(data, "", font, screen_only)
 }
 
 /// Play `data` into a terminal: as wide as SAUCE says (80 otherwise), in
 /// its font (unless `font` picks one) and with iCE colors if SAUCE or the
 /// art asks. `screen_only` keeps just the last 80x25 screen, as of a
-/// captured BBS session.
-pub fn load(data: &[u8], font: u8, screen_only: bool) -> Art {
+/// captured BBS session. Binary text (.BIN) and XBin are cells, put on the
+/// screen as they are; an Avatar file (.AVT) is read as Avatar.
+pub fn load_file(data: &[u8], name: &str, font: u8, screen_only: bool) -> Art {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    let (cells, sauce) = sauce::split_binary(data);
+    let data_type = sauce.as_ref().map(|s| s.data_type);
+    if !screen_only {
+        if data_type == Some(6) || data_type.is_none() && cells.starts_with(b"XBIN\x1a") {
+            if let Some(art) = load_xbin(cells, sauce.clone()) {
+                return art;
+            }
+        } else if data_type == Some(5) || data_type.is_none() && ext == "bin" {
+            return load_bin(cells, sauce);
+        }
+    }
     let (content, sauce) = sauce::split(data);
     let ice = sauce.as_ref().is_some_and(|s| s.ice) || content.windows(5).any(|w| w == b"\x1b[?33");
     let cols = match sauce.as_ref().map(|s| s.width) {
-        Some(w @ 40..=255) if !screen_only => w as usize,
+        Some(w @ 1..) if !screen_only => (w as usize).min(MAX_COLS),
         _ => 80,
     };
     let font = if font != 0 { font } else { sauce.as_ref().map_or(0, Sauce::cterm_font) };
     let rows = if screen_only { 25 } else { MAX_ROWS };
     let mut term = Terminal::new(cols, rows, 0);
+    let avatar = sauce.as_ref().is_some_and(|s| s.data_type == 1 && s.file_type == 5) || ext == "avt";
+    if avatar {
+        term.encoding = badterm_core::Encoding::Avatar;
+    }
+    if !screen_only {
+        // Art is read as art viewers and editors read it, not as a call
+        // shows it: a full row and CR LF are one row, and a file with no CR
+        // in it (written on Unix) has LF for a new line.
+        term.screen.wrap = Wrap::Document;
+        term.screen.base_wrap = Wrap::Document;
+        term.lf_newline = !content.contains(&b'\r');
+    }
     term.screen.ice_colors = ice;
     term.screen.base_ice = ice;
     term.screen.base_font = font;
     term.screen.look.fonts[0] = font;
     term.feed(content);
-    let used = if screen_only {
-        25
-    } else {
-        let last = (0..rows).rev().find(|&y| term.screen.row(y).iter().any(|c| !c.is_blank()));
-        last.map_or(25, |y| (y + 1).max(25))
+    let used = if screen_only { 25 } else { rows_used(&term) };
+    let font_height = sauce.as_ref().and_then(Sauce::font_height);
+    Art { term, rows: used, sauce, font_height }
+}
+
+/// The rows art uses, down to its last that isn't blank (a screen at least).
+fn rows_used(term: &Terminal) -> usize {
+    let sc = &term.screen;
+    let last = (0..sc.rows()).rev().find(|&y| sc.row(y).iter().any(|c| !c.is_blank()));
+    last.map_or(25, |y| (y + 1).max(25))
+}
+
+/// A cell from a PC character and attribute byte: the color in the low
+/// nibble, the background in the next three bits, blink (or, with iCE
+/// colors, a bright background) in the top one.
+fn pc_cell(ch: u8, attr: u8) -> Cell {
+    let flags = if attr & 0x80 != 0 { badterm_core::screen::flags::BLINK } else { 0 };
+    Cell { ch, fg: Color::Pc(attr & 0x0F), bg: Color::Pc((attr >> 4) & 7), flags, tile: 0 }
+}
+
+/// A terminal as wide as the art and as tall as `cells` fill.
+fn cell_screen(cols: usize, cells: usize, ice: bool) -> Terminal {
+    let rows = cells.div_ceil(cols.max(1)).clamp(25, MAX_ROWS);
+    let mut term = Terminal::new(cols.max(1), rows, 0);
+    term.screen.ice_colors = ice;
+    term.screen.base_ice = ice;
+    term
+}
+
+/// Binary text (.BIN): character and attribute pairs, 160 columns unless
+/// SAUCE says.
+fn load_bin(data: &[u8], sauce: Option<Sauce>) -> Art {
+    let cols = sauce.as_ref().map_or(160, |s| s.width as usize).clamp(1, MAX_COLS);
+    let ice = sauce.as_ref().is_some_and(|s| s.ice);
+    let mut term = cell_screen(cols, data.len() / 2, ice);
+    for (i, pair) in data.chunks_exact(2).enumerate().take(cols * MAX_ROWS) {
+        if let Some(c) = term.screen.cell_mut(i % cols, i / cols) {
+            *c = pc_cell(pair[0], pair[1]);
+        }
+    }
+    let rows = rows_used(&term);
+    Art { term, rows, sauce, font_height: None }
+}
+
+/// The font slots an XBin's own fonts go in.
+const XBIN_FONT: u8 = 254;
+const XBIN_FONT_2: u8 = 253;
+
+/// XBin: its own width, palette and font (or two, for 512 characters), and
+/// its cells, packed in runs.
+fn load_xbin(data: &[u8], sauce: Option<Sauce>) -> Option<Art> {
+    let header = data.get(..11).filter(|h| h.starts_with(b"XBIN\x1a"))?;
+    let width = usize::from(u16::from_le_bytes([header[5], header[6]])).min(MAX_COLS);
+    let height = usize::from(u16::from_le_bytes([header[7], header[8]])).min(MAX_ROWS);
+    let font_height = match header[9] {
+        0 => 16,
+        h => usize::from(h),
     };
-    Art { term, rows: used, sauce }
+    let flags = header[10];
+    let (palette, font, packed, ice, chars_512) =
+        (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, flags & 8 != 0, flags & 0x10 != 0);
+    let mut o = 11;
+    let mut term = cell_screen(width, width * height, ice);
+    let look = &mut term.screen.look;
+    if palette {
+        let p = data.get(o..o + 48)?;
+        for i in 0..16 {
+            // Six bits a channel, as a VGA's DAC takes them.
+            let c = |v: u8| u32::from((v & 63) << 2 | (v & 63) >> 4);
+            let rgb = c(p[i * 3]) << 16 | c(p[i * 3 + 1]) << 8 | c(p[i * 3 + 2]);
+            let ansi = ANSI_TO_VGA.iter().position(|&v| v == i as u8 & 7).unwrap_or(0) + (i & 8);
+            look.palette[ansi] = rgb;
+        }
+        o += 48;
+    }
+    if font {
+        let len = font_height * 256;
+        let first = data.get(o..o + len)?;
+        // Fonts of 8, 14 and 16 lines are drawn; others in the VGA's own.
+        if look.load_font(XBIN_FONT, first) {
+            look.fonts[0] = XBIN_FONT;
+            term.screen.base_font = XBIN_FONT;
+        }
+        o += len;
+        if chars_512 {
+            let second = data.get(o..o + len)?;
+            // The bright half of the colors picks the second font, and is
+            // not bright: as on a VGA set up for 512 characters.
+            let look = &mut term.screen.look;
+            if look.load_font(XBIN_FONT_2, second) {
+                look.fonts[1] = XBIN_FONT_2;
+                look.bright_font = true;
+                look.bright_plain = true;
+            }
+            o += len;
+        }
+    }
+    let mut cells = Vec::with_capacity(width * height);
+    let mut rest = data.get(o..)?;
+    if packed {
+        while cells.len() < width * height {
+            let Some((&run, more)) = rest.split_first() else { break };
+            let n = usize::from(run & 0x3F) + 1;
+            rest = more;
+            match run >> 6 {
+                0 => {
+                    let pairs = rest.get(..n * 2).unwrap_or(rest);
+                    cells.extend(pairs.chunks_exact(2).map(|p| (p[0], p[1])));
+                    rest = &rest[pairs.len()..];
+                }
+                1 | 2 => {
+                    let Some((&same, more)) = rest.split_first() else { break };
+                    let others = more.get(..n).unwrap_or(more);
+                    cells.extend(others.iter().map(|&b| if run >> 6 == 1 { (same, b) } else { (b, same) }));
+                    rest = &more[others.len()..];
+                }
+                _ => {
+                    let Some(pair) = rest.get(..2) else { break };
+                    cells.extend(std::iter::repeat_n((pair[0], pair[1]), n));
+                    rest = &rest[2..];
+                }
+            }
+        }
+    } else {
+        cells.extend(rest.chunks_exact(2).map(|p| (p[0], p[1])));
+    }
+    let bright_font = term.screen.look.bright_font;
+    for (i, &(ch, attr)) in cells.iter().take(width * height).enumerate() {
+        if let Some(c) = term.screen.cell_mut(i % width.max(1), i / width.max(1)) {
+            *c = pc_cell(ch, attr);
+            if bright_font && attr & 8 != 0 {
+                c.fg = Color::Pc(attr & 7);
+                c.flags |= badterm_core::screen::flags::BOLD;
+            }
+        }
+    }
+    let rows = rows_used(&term);
+    let font_height = (font_height != 16 && font).then_some(font_height);
+    Some(Art { term, rows, sauce, font_height })
 }
 
 /// Render `input` to `output`; returns the size of the image.
 pub fn render_file(input: &Path, output: &Path, opts: RenderOptions) -> Result<(usize, usize)> {
     let data = std::fs::read(input).with_context(|| format!("reading {}", input.display()))?;
-    let Art { term, rows: used, .. } = load(&data, opts.font, opts.screen_only);
+    let name = input.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let art = load_file(&data, &name, opts.font, opts.screen_only);
+    let cell_w = art.cell_width(if opts.nine_dot { 9 } else { 8 });
+    let base = font_of_height(art.font_height.unwrap_or(16));
+    let Art { term, rows: used, .. } = art;
     let ice = term.screen.ice_colors;
     let cols = term.screen.cols();
 
     let lines: Vec<&[Cell]> = (0..used).map(|y| term.screen.row(y)).collect();
-    let cell_w = if opts.nine_dot { 9 } else { 8 };
-    let mut r = Renderer::new(Font::vga_8x16(), cols, used);
-    r.set_layout(Font::vga_8x16(), cell_w, cols, used);
+    let mut r = Renderer::new(base, cols, used);
+    r.set_layout(base, cell_w, cols, used);
     // The art's own palette and fonts (CTerm sequences), if it sets any.
     let look = &term.screen.look;
     r.draw(&Frame { look, look_rows: used, ..Frame::plain(lines, None, ice) }, true, false);
@@ -139,6 +328,7 @@ pub fn render_file(input: &Path, output: &Path, opts: RenderOptions) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use badterm_core::Screen;
 
     #[test]
     fn sauce_sets_width_font_and_ice() {
@@ -157,6 +347,96 @@ mod tests {
         assert_eq!(art.term.screen.look.fonts[0], 40);
         assert_eq!(art.rows, 25);
         assert_eq!(load(&file, 42, false).term.screen.look.fonts[0], 42);
+    }
+
+    /// Art is drawn as art viewers and editors draw it, not as a call is.
+    #[test]
+    fn art_is_read_as_a_document() {
+        let at = |data: &[u8], ch: u8| {
+            let art = load(data, 0, false);
+            let s = &art.term.screen;
+            (0..s.rows()).find_map(|y| s.row(y).iter().position(|c| c.ch == ch).map(|x| (x, y)))
+        };
+        let full = [b'#'; 80];
+        // A skip at the start of the next row, as PabloDraw writes it.
+        assert_eq!(at(&[&full[..], b"\x1b[5CX"].concat(), b'X'), Some((5, 1)));
+        // A full row and CR LF are one row, as BadTerm 0.4 saved them.
+        assert_eq!(at(&[&full[..], b"\r\nX"].concat(), b'X'), Some((0, 1)));
+        assert_eq!(at(&[&full[..], b"\nX"].concat(), b'X'), Some((0, 1)));
+        // A file written on Unix: LF alone is a new line, not a staircase.
+        assert_eq!(at(b"a\nb\nc", b'c'), Some((0, 2)));
+        // One with CR LF keeps a lone LF's column.
+        assert_eq!(at(b"ab\r\ncd\nX", b'X'), Some((2, 2)));
+        // A captured call is shown as the call was.
+        let call = load(&[&full[..], b"\r\nX"].concat(), 0, true);
+        assert_eq!(call.term.screen.row(2)[0].ch, b'X');
+    }
+
+    /// The scene's other two formats: binary text and XBin, cells as
+    /// they are (Ctrl-Z and all), XBin's runs, palette and font.
+    #[test]
+    fn bin_and_xbin() {
+        // A 2x2 .BIN (SAUCE: 2 columns), whose cells hold Ctrl-Z and ESC.
+        let mut bin = vec![b'A', 0x1F, 0x1A, 0x4E, 0x1B, 0x07, b'B', 0x9C];
+        let mut r = vec![0u8; 128];
+        r[..7].copy_from_slice(b"SAUCE00");
+        (r[94], r[95], r[105]) = (5, 1, 1);
+        bin.push(0x1A);
+        bin.extend(r);
+        let art = load_file(&bin, "x.bin", 0, false);
+        let sc = &art.term.screen;
+        assert_eq!(sc.cols(), 2);
+        assert!(sc.ice_colors);
+        let c = |x, y| sc.row(y)[x];
+        assert_eq!((c(0, 0).ch, c(0, 0).fg, c(0, 0).bg), (b'A', Color::Pc(15), Color::Pc(1)));
+        assert_eq!((c(1, 0).ch, c(1, 0).fg, c(1, 0).bg), (0x1A, Color::Pc(14), Color::Pc(4)));
+        assert_eq!((c(0, 1).ch, c(1, 1).ch, c(1, 1).flags), (0x1B, b'B', badterm_core::screen::flags::BLINK));
+        // Without SAUCE a .bin is 160 columns.
+        assert_eq!(load_file(&[b'x', 7], "y.BIN", 0, false).term.screen.cols(), 160);
+
+        // A 4x2 XBin: a palette whose color 1 is orange, a font of 8 lines,
+        // and its cells in each kind of run.
+        let mut xb = b"XBIN\x1a".to_vec();
+        xb.extend([4, 0, 2, 0, 8, 1 | 2 | 4]);
+        let mut pal = [0u8; 48];
+        pal[3..6].copy_from_slice(&[63, 32, 0]);
+        xb.extend(pal);
+        xb.extend([0xFFu8; 8 * 256]);
+        // Two plain pairs; two of one char; two of one attr; two the same.
+        xb.extend([0x01, b'a', 0x01, b'b', 0x02]);
+        xb.extend([0x41, b'c', 0x03, 0x04]);
+        xb.extend([0x81, 0x05, b'd', b'e']);
+        xb.extend([0xC1, b'f', 0x06]);
+        let art = load_file(&xb, "z.xb", 0, false);
+        let sc = &art.term.screen;
+        assert_eq!((sc.cols(), art.font_height), (4, Some(8)));
+        let text: Vec<u8> = (0..2).flat_map(|y| sc.row(y).iter().map(|c| c.ch)).collect();
+        assert_eq!(text, b"abccdeff");
+        assert_eq!((sc.row(0)[1].fg, sc.row(0)[3].fg, sc.row(1)[0].fg), (Color::Pc(2), Color::Pc(4), Color::Pc(5)));
+        assert_eq!(sc.look.rgb(Color::Pc(1)), 0xFF8200);
+        assert_eq!(sc.look.fonts[0], XBIN_FONT);
+        assert!(sc.look.loaded_font(XBIN_FONT).is_some_and(|f| f.height == 8));
+        // Cut short, it shows what there is.
+        assert!(load_file(&xb[..xb.len() - 3], "z.xb", 0, false).term.screen.row(0)[0].ch == b'a');
+    }
+
+    /// SAUCE's width, letter spacing and font, and an Avatar file.
+    #[test]
+    fn what_sauce_and_the_name_say() {
+        let mut file = b"\x16\x01\x1eHi".to_vec();
+        let art = load_file(&file, "a.avt", 0, false);
+        assert_eq!((art.term.screen.row(0)[0].ch, art.term.screen.row(0)[0].fg), (b'H', Color::Pc(14)));
+        file = b"abcdefghijklmnopqrstuvwxyz".to_vec();
+        file.push(0x1A);
+        let mut r = vec![0u8; 128];
+        r[..7].copy_from_slice(b"SAUCE00");
+        (r[94], r[95], r[105]) = (1, 1, 2 << 1);
+        r[96..98].copy_from_slice(&13u16.to_le_bytes());
+        r[106..115].copy_from_slice(b"IBM VGA50");
+        file.extend(r);
+        let art = load_file(&file, "n.ans", 0, false);
+        assert_eq!((art.term.screen.cols(), art.font_height, art.cell_width(8)), (13, Some(8), 9));
+        assert_eq!(Screen::row_text(art.term.screen.row(1)), "nopqrstuvwxyz");
     }
 
     #[test]

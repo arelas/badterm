@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::cp437;
 use crate::music::{self, Tone};
 use crate::palette::{ANSI_TO_VGA, rgb};
-use crate::screen::{Cell, Color, DEFAULT_BG, DEFAULT_FG, Look, Screen, flags};
+use crate::screen::{Cell, Color, DEFAULT_BG, DEFAULT_FG, Look, Screen, Wrap, flags};
 
 /// How incoming bytes are interpreted: the character set, and the
 /// emulations that go with it.
@@ -115,7 +115,9 @@ impl Encoding {
 const MAX_PARAMS: usize = 32;
 /// The longest music string there is, as in CTerm.
 const MAX_MUSIC: usize = 1024;
-const MAX_STRING: usize = 4096;
+/// An OSC string: room for a whole palette (`OSC 4` with 256 colors is
+/// over 4 KB).
+const MAX_STRING: usize = 64 * 1024;
 /// The Device Attributes reply: "CTerm" and the revision whose sequences
 /// BadTerm follows (1.332: the blob, flip and zoom graphics commands).
 pub const CTERM_DA: &[u8] = b"\x1b[=67;84;101;114;109;1;332c";
@@ -123,6 +125,9 @@ pub const CTERM_DA: &[u8] = b"\x1b[=67;84;101;114;109;1;332c";
 /// DCS form, so a BBS can tell BadTerm from other CTerm terminals.
 pub const XTVERSION: &str = concat!("\x1bP>|BadTerm ", env!("CARGO_PKG_VERSION"), "\x1b\\");
 use crate::screen::FIRST_LOADABLE_FONT;
+/// CTerm's built-in fonts that BadTerm has: the PC's, the code pages, the
+/// C64's, the Atari's and the Amiga's.
+const LAST_BUILT_IN_FONT: u32 = 42;
 /// A DCS string (a sixel picture) can be large; longer ones are cut off.
 const MAX_DCS: usize = 32 << 20;
 
@@ -201,6 +206,9 @@ pub struct Terminal {
     private: u8,
     intermediate: u8,
     params: Vec<u32>,
+    /// Which parameters were joined to the one before by `:` (ITU T.416's
+    /// sub-parameters, as in `38:2::r:g:b`), a bit each.
+    sub_params: u32,
     param_present: bool,
     osc: Vec<u8>,
     utf8_buf: [u8; 4],
@@ -231,6 +239,19 @@ pub struct Terminal {
     /// Bytes not read yet because the BBS asked to wait for a sound
     /// (`A;Wait`), until then.
     held: Vec<u8>,
+    /// What Avatar's repeats may still show of the one being shown.
+    avatar_budget: Option<usize>,
+    /// The glyph just shown, and whether it is a wide one, for REP (`CSI n
+    /// b`); a control or a sequence in between forgets it, as in CTerm.
+    last_glyph: Option<(u8, bool)>,
+    /// The DCS or APC string being read went past [`MAX_DCS`].
+    string_cut: bool,
+    /// How the last font selection went, as `CSI = 1 n` tells it: 0 done,
+    /// 1 refused, 99 none asked for since the call began or a reset.
+    font_result: u8,
+    /// LF also goes back to the first column, as in a text file written on
+    /// Unix (the viewer's, for a file with no CR in it).
+    pub lf_newline: bool,
 }
 
 impl Terminal {
@@ -256,6 +277,7 @@ impl Terminal {
             private: 0,
             intermediate: 0,
             params: Vec::with_capacity(MAX_PARAMS),
+            sub_params: 0,
             param_present: false,
             osc: Vec::new(),
             utf8_buf: [0; 4],
@@ -275,6 +297,11 @@ impl Terminal {
             skypix: None,
             line_start: true,
             held: Vec::new(),
+            avatar_budget: None,
+            last_glyph: None,
+            string_cut: false,
+            font_result: 99,
+            lf_newline: false,
         }
     }
 
@@ -288,7 +315,12 @@ impl Terminal {
                 self.petscii.start(&mut self.screen);
             }
             Encoding::Atascii => self.atascii.start(&mut self.screen),
-            Encoding::Rip => self.rip = Some(Box::default()),
+            Encoding::Rip => {
+                self.rip = Some(Box::default());
+                // SyncTERM forces the last column flag on for RIPscrip.
+                self.screen.wrap_forced = true;
+                self.screen.wrap = Wrap::Vt;
+            }
             Encoding::Viewdata => self.viewdata.start(&mut self.screen),
             Encoding::Mode7 => {
                 self.viewdata = crate::viewdata::Viewdata::new(crate::viewdata::Kind::Beeb);
@@ -572,11 +604,24 @@ impl Terminal {
         match self.state {
             State::Ground => self.ground(b),
             State::Escape => self.escape(b),
-            State::EscIntermediate => self.state = State::Ground,
+            // `ESC ( B` and the like: intermediates until the final byte. A
+            // control breaks it off and is done, as in CTerm.
+            State::EscIntermediate => match b {
+                0x20..=0x2F => {}
+                0x1B => self.state = State::Escape,
+                0x00..=0x1F => {
+                    self.state = State::Ground;
+                    self.ground(b);
+                }
+                _ => self.state = State::Ground,
+            },
             State::Csi => self.csi(b),
             State::Osc | State::IgnoreString => match b {
                 0x07 if self.state == State::Osc => self.finish_string(),
                 0x1B => self.state = State::StringEsc,
+                // A title may be UTF-8.
+                _ if !in_string(b) && !(self.state == State::Osc && b >= 0x80) => self.abandon_string(b),
+                0x00 => {}
                 _ if self.state == State::Osc && self.osc.len() < MAX_STRING => self.osc.push(b),
                 _ => {}
             },
@@ -590,8 +635,10 @@ impl Terminal {
             }
             State::Dcs | State::Apc => match b {
                 0x1B => self.state = State::StringEsc,
+                _ if !in_string(b) => self.abandon_string(b),
+                0x00 => {}
                 _ if self.dcs.len() < MAX_DCS => self.dcs.push(b),
-                _ => {}
+                _ => self.string_cut = true,
             },
             State::Music => match b {
                 0x0E => self.music_string(),
@@ -619,15 +666,37 @@ impl Terminal {
         }
     }
 
+    /// A byte no string may hold: the string was never ended, so it is
+    /// dropped and the byte is the next of what the BBS is showing, as in
+    /// CTerm (a lost ST would otherwise hide the screen until the next ESC).
+    fn abandon_string(&mut self, b: u8) {
+        self.state = State::Ground;
+        self.osc.clear();
+        if self.dcs.capacity() > 1 << 20 {
+            self.dcs = Vec::new();
+        }
+        self.dcs.clear();
+        self.byte(b);
+    }
+
     /// AVATAR codes, in the text stream (see [`crate::avatar`]).
     fn avatar_byte(&mut self, b: u8) -> bool {
         use crate::avatar::Outcome;
         match self.avatar.byte(&mut self.screen, b) {
             Outcome::Pass => false,
             Outcome::Done => true,
-            Outcome::Show(bytes) => {
+            Outcome::Show(mut bytes) => {
+                // A pattern may hold repeats of its own: all of them share
+                // the budget of the one that came from the line.
+                let outermost = self.avatar_budget.is_none();
+                let budget = self.avatar_budget.get_or_insert(crate::avatar::MAX_REPEAT);
+                bytes.truncate(*budget);
+                *budget -= bytes.len();
                 for b in bytes {
                     self.byte(b);
+                }
+                if outermost {
+                    self.avatar_budget = None;
                 }
                 true
             }
@@ -729,7 +798,10 @@ impl Terminal {
                 if self.utf8_len == self.utf8_need {
                     let ch = std::str::from_utf8(&self.utf8_buf[..self.utf8_len]).ok().and_then(|s| s.chars().next());
                     self.utf8_need = 0;
-                    self.screen.put(ch.and_then(cp437::from_unicode).unwrap_or(b'?'));
+                    match ch {
+                        Some(c) => self.put_unicode(c),
+                        None => self.screen.put(b'?'),
+                    }
                 }
                 return;
             }
@@ -737,12 +809,20 @@ impl Terminal {
             self.utf8_need = 0;
             self.screen.put(b'?');
         }
+        if matches!(b, 0x00 | 0x07..=0x0D) {
+            self.last_glyph = None;
+        }
         match b {
-            0x00 | 0x7F => {}
+            0x00 => {}
+            // DEL is the house glyph to CTerm and ANSI.SYS; xterm skips it.
+            0x7F if self.encoding == Encoding::Utf8 => {}
             0x07 => self.events.push(TermEvent::Bell),
             0x08 => self.screen.backspace(),
             0x09 => self.screen.tab(),
             0x0A => {
+                if self.lf_newline {
+                    self.screen.carriage_return();
+                }
                 self.screen.line_feed();
                 self.line_start = true;
             }
@@ -769,17 +849,37 @@ impl Terminal {
                         self.screen.insert_chars(1);
                     }
                     self.line_start = false;
+                    self.last_glyph = Some((b, false));
                     self.screen.put(b)
                 }
                 Encoding::Utf8 => match b {
                     0x01..=0x1F => {}
-                    0x20..=0x7E => self.screen.put(b),
+                    0x20..=0x7E => {
+                        self.last_glyph = Some((b, false));
+                        self.screen.put(b)
+                    }
                     0xC2..=0xDF => self.utf8_start(b, 2),
                     0xE0..=0xEF => self.utf8_start(b, 3),
                     0xF0..=0xF4 => self.utf8_start(b, 4),
                     _ => self.screen.put(b'?'),
                 },
             },
+        }
+    }
+
+    /// A character from a UTF-8 BBS: its CP437 glyph or the nearest there
+    /// is, in as many cells as the BBS counts for it (none for a mark that
+    /// shows nothing; a wide one, the glyph and a blank).
+    fn put_unicode(&mut self, c: char) {
+        let width = crate::unicode::width(c);
+        if width == 0 {
+            return;
+        }
+        let glyph = cp437::from_unicode(c).or_else(|| crate::unicode::nearest(c)).unwrap_or(b'?');
+        self.last_glyph = Some((glyph, width == 2));
+        self.screen.put(glyph);
+        if width == 2 {
+            self.screen.put(b' ');
         }
     }
 
@@ -791,12 +891,17 @@ impl Terminal {
 
     fn escape(&mut self, b: u8) {
         self.state = State::Ground;
+        // A sequence forgets the glyph REP would repeat (a CSI, once it ends).
+        if b != b'[' {
+            self.last_glyph = None;
+        }
         match b {
             b'[' => {
                 self.state = State::Csi;
                 self.private = 0;
                 self.intermediate = 0;
                 self.params.clear();
+                self.sub_params = 0;
                 self.param_present = false;
             }
             b']' => {
@@ -808,19 +913,23 @@ impl Terminal {
                 self.state = State::Dcs;
                 self.string_kind = State::Dcs;
                 self.dcs.clear();
+                self.string_cut = false;
             }
             b'_' => {
                 self.state = State::Apc;
                 self.string_kind = State::Apc;
                 self.dcs.clear();
+                self.string_cut = false;
             }
             b'X' | b'^' => {
                 self.state = State::IgnoreString;
                 self.string_kind = State::IgnoreString;
             }
             0x20..=0x2F => self.state = State::EscIntermediate,
+            // A control after ESC breaks it off and is done, as in CTerm.
+            0x00..=0x1A | 0x1C..=0x1F => self.ground(b),
             b'7' => self.screen.save_cursor(),
-            b'8' => self.screen.restore_cursor(),
+            b'8' => self.screen.restore_cursor(true),
             b'c' => {
                 self.screen.reset();
                 self.mouse = Default::default();
@@ -828,6 +937,8 @@ impl Terminal {
                 self.bracketed_paste = false;
                 self.music = Default::default();
                 self.music_asked = None;
+                self.font_result = 99;
+                self.sixel_display_mode = false;
             }
             b'D' => self.screen.line_feed(),
             b'E' => {
@@ -842,12 +953,26 @@ impl Terminal {
 
     fn finish_string(&mut self) {
         self.state = State::Ground;
+        // A picture or a file cut short is not shown or kept short: a file
+        // kept short would be sent again on every call.
+        if matches!(self.string_kind, State::Dcs | State::Apc) && std::mem::take(&mut self.string_cut) {
+            log::debug!("dropped a string longer than {MAX_DCS} bytes");
+            if self.dcs.capacity() > 1 << 20 {
+                self.dcs = Vec::new();
+            }
+            return self.dcs.clear();
+        }
         match self.string_kind {
             State::Osc => {}
             State::Dcs => return self.finish_dcs(),
             State::Apc => {
                 let apc = std::mem::take(&mut self.dcs);
-                if !self.syncterm.apc(&apc, &mut self.screen, &mut self.replies) {
+                // Synchronet's logon asks any CTerm from 1.323 on, and waits
+                // three seconds for the answer: this one says it isn't SyncTERM.
+                if apc == b"SyncTERM:VER" {
+                    let reply = concat!("\x1b_SyncTERM:VER;BadTerm ", env!("CARGO_PKG_VERSION"), "\x1b\\");
+                    self.replies.extend_from_slice(reply.as_bytes());
+                } else if !self.syncterm.apc(&apc, &mut self.screen, &mut self.replies) {
                     log::debug!("unhandled APC {:?}", String::from_utf8_lossy(&apc[..apc.len().min(32)]));
                 }
                 self.events.extend(self.syncterm.audio_ops.drain(..).map(TermEvent::Audio));
@@ -866,6 +991,13 @@ impl Terminal {
             "0" | "2" => self.events.push(TermEvent::Title(rest.to_string())),
             "4" => self.set_palette(rest),
             "104" => self.reset_palette(rest),
+            // The default text and background colors, asked for.
+            "10" | "11" if rest == "?" => {
+                let c = self.screen.look.rgb(if code == "10" { DEFAULT_FG } else { DEFAULT_BG });
+                let (r, g, b) = (c >> 16, (c >> 8) & 0xFF, c & 0xFF);
+                let reply = format!("\x1b]{code};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\");
+                self.replies.extend_from_slice(reply.as_bytes());
+            }
             _ => log::debug!("unhandled OSC {code}"),
         }
     }
@@ -882,6 +1014,21 @@ impl Terminal {
             {
                 log::debug!("not loading a {}-byte font into slot {slot}", data.len());
             }
+            return;
+        }
+        // DECRQSS: the colors in use, or the scrolling region.
+        if let Some(what) = dcs.strip_prefix(b"$q") {
+            let reply = match what {
+                b"m" => format!("\x1bP1$r{}m\x1b\\", sgr_state(&self.screen.pen)),
+                b"r" => {
+                    let (top, bottom) = self.screen.scroll_region();
+                    format!("\x1bP1$r{};{}r\x1b\\", top + 1, bottom + 1)
+                }
+                _ => "\x1bP0$r\x1b\\".to_string(),
+            };
+            self.replies.extend_from_slice(reply.as_bytes());
+            self.dcs = dcs;
+            self.dcs.clear();
             return;
         }
         let start = dcs.iter().position(|b| !matches!(b, b'0'..=b'9' | b';')).unwrap_or(dcs.len());
@@ -945,6 +1092,9 @@ impl Terminal {
                 }
                 if self.params.len() < MAX_PARAMS {
                     self.params.push(0);
+                    if b == b':' {
+                        self.sub_params |= 1 << (self.params.len() - 1);
+                    }
                 }
                 self.param_present = true;
             }
@@ -984,20 +1134,32 @@ impl Terminal {
     }
 
     fn dispatch_csi(&mut self, b: u8) {
+        let last_glyph = self.last_glyph.take();
         if self.intermediate != 0 {
             // CTerm font selection: `CSI slot ; font SP D`.
+            // A font BadTerm hasn't got is refused, and the font stays.
             if self.intermediate == b' ' && b == b'D' && self.private == 0 {
                 let slot = self.params.first().copied().unwrap_or(0) as usize;
                 let font = self.params.get(1).copied().unwrap_or(0);
-                if slot < 4 && font <= 255 {
-                    self.screen.look.fonts[slot] = font as u8;
+                if slot < 4 {
+                    let have = font <= LAST_BUILT_IN_FONT
+                        || u8::try_from(font).is_ok_and(|f| self.screen.look.loaded_font(f).is_some());
+                    if have {
+                        self.screen.look.fonts[slot] = font as u8;
+                    }
+                    self.font_result = if have { 0 } else { 1 };
                 }
                 return;
             }
             // CTerm's own modes, asked after (`CSI = Ps $ p`).
             if self.intermediate == b'$' && b == b'p' && self.private == b'=' {
                 let mode = self.params.first().copied().unwrap_or(0);
-                let reply = format!("\x1b[={mode};{}$y", self.keys.state(mode));
+                let state = match mode {
+                    4 => 2 - u8::from(self.screen.wrap == Wrap::Vt),
+                    5 => 2 + u8::from(self.screen.wrap_forced),
+                    _ => self.keys.state(mode),
+                };
+                let reply = format!("\x1b[={mode};{state}$y");
                 return self.replies.extend_from_slice(reply.as_bytes());
             }
             log::debug!("unhandled CSI with intermediate {:?} {:?}", self.intermediate as char, b as char);
@@ -1016,6 +1178,16 @@ impl Terminal {
             // CTerm's own modes: the key reports.
             b'=' if b == b'h' || b == b'l' => {
                 for &mode in &self.params {
+                    // The last column flag: on, off, and on for good.
+                    if mode == 4 || mode == 5 {
+                        if mode == 5 && b == b'h' {
+                            self.screen.wrap_forced = true;
+                        }
+                        if mode == 4 || b == b'h' {
+                            self.screen.set_last_column_flag(b == b'h');
+                        }
+                        continue;
+                    }
                     match self.keys.set(mode, b == b'h') {
                         Some(report) => self.replies.extend_from_slice(&report),
                         None => log::debug!("unhandled CTerm mode {mode} {:?}", b as char),
@@ -1084,11 +1256,11 @@ impl Terminal {
             }
             b'd' => {
                 let x = s.cursor().0;
-                s.move_to(x, n - 1);
+                s.go_to(x, n - 1);
             }
             b'H' | b'f' => {
                 let (row, col) = (self.p(0, 1) as usize, self.p(1, 1) as usize);
-                self.screen.move_to(col - 1, row - 1);
+                self.screen.go_to(col - 1, row - 1);
             }
             b'J' => s.erase_display(self.params.first().copied().unwrap_or(0)),
             b'K' => s.erase_line(self.params.first().copied().unwrap_or(0)),
@@ -1099,6 +1271,19 @@ impl Terminal {
             b'T' => s.scroll_down(n),
             b'X' => s.erase_chars(n),
             b'Z' => s.back_tab(n),
+            // REP: the glyph just shown, n more times (no more than fill the
+            // screen). Curses programs use it for lines and runs when told
+            // the terminal is "ansi", BadTerm's own name.
+            b'b' => {
+                if let Some((glyph, wide)) = last_glyph {
+                    for _ in 0..n.min(s.cols() * s.rows()) {
+                        s.put(glyph);
+                        if wide {
+                            s.put(b' ');
+                        }
+                    }
+                }
+            }
             // Device Attributes: CTerm, SyncTERM's emulation, which BBSes
             // look for before sending its pictures and sounds; what it can
             // do is asked next (`CSI < c`), and answered truthfully.
@@ -1107,18 +1292,28 @@ impl Terminal {
             b'n' => match self.params.first().copied().unwrap_or(0) {
                 5 => self.replies.extend_from_slice(b"\x1b[0n"),
                 6 => {
-                    let (x, y) = self.screen.cursor();
+                    let (x, y) = self.screen.reported_cursor();
                     self.replies.extend_from_slice(format!("\x1b[{};{}R", y + 1, x + 1).as_bytes());
+                }
+                // CTerm's: the screen's size, as the bottom right corner's
+                // position (ENiGMA asks when the size wasn't negotiated).
+                255 => {
+                    let (cols, rows) = (self.screen.cols(), self.screen.rows());
+                    self.replies.extend_from_slice(format!("\x1b[{rows};{cols}R").as_bytes());
                 }
                 _ => {}
             },
+            // A region that isn't top above bottom is ignored, as CTerm and
+            // the VT100 do; a bottom past the screen is the screen's.
             b'r' => {
                 let rows = self.screen.rows() as u32;
-                let (top, bottom) = (self.p(0, 1), self.p(1, rows));
-                self.screen.set_scroll_region(top as usize - 1, bottom as usize - 1);
+                let (top, bottom) = (self.p(0, 1), self.p(1, rows).min(rows));
+                if top < bottom {
+                    self.screen.set_scroll_region(top as usize - 1, bottom as usize - 1);
+                }
             }
             b's' => s.save_cursor(),
-            b'u' => s.restore_cursor(),
+            b'u' => s.restore_cursor(false),
             // CTerm/PabloDraw 24-bit color: CSI 0;r;g;b t (bg) / CSI 1;r;g;b t (fg).
             b't' if self.params.len() == 4 => {
                 let c = Color::Rgb(rgb(self.params[1] as u8, self.params[2] as u8, self.params[3] as u8));
@@ -1137,10 +1332,12 @@ impl Terminal {
     fn cterm_report(&mut self) {
         let reply = match self.params.first().copied().unwrap_or(1) {
             // Fonts: the first loadable slot, the last selection's result
-            // (none yet), and the four slots' fonts.
+            // (Synchronet's font library gives up on anything but 0), and
+            // the four slots' fonts.
             1 => {
                 let f = self.screen.look.fonts;
-                format!("\x1b[=1;{FIRST_LOADABLE_FONT};99;{};{};{};{}n", f[0], f[1], f[2], f[3])
+                let result = self.font_result;
+                format!("\x1b[=1;{FIRST_LOADABLE_FONT};{result};{};{};{};{}n", f[0], f[1], f[2], f[3])
             }
             // The DEC modes that are set.
             2 => {
@@ -1166,9 +1363,9 @@ impl Terminal {
                 let (w, h) = self.screen.cell_px();
                 format!("\x1b[=3;{h};{w}n")
             }
-            // No last column flag, no OSC 8 links.
-            4 => "\x1b[=4;0n".to_string(),
-            5 => "\x1b[=5;0n".to_string(),
+            // The last column flag, whether it is forced; no OSC 8 links.
+            4 => format!("\x1b[=4;{}n", u8::from(self.screen.wrap == Wrap::Vt)),
+            5 => format!("\x1b[=5;{}n", u8::from(self.screen.wrap_forced)),
             6 => "\x1b[=6;0n".to_string(),
             // Audio: the channels playing.
             7 => self.syncterm.audio.report(self.params.get(1).map(|&c| c as usize)),
@@ -1205,6 +1402,10 @@ impl Terminal {
             }
             match mode {
                 7 => self.screen.autowrap = on,
+                6 => {
+                    self.screen.origin = on;
+                    self.screen.go_to(0, 0);
+                }
                 80 => self.sixel_display_mode = on,
                 2004 => self.bracketed_paste = on,
                 25 => self.screen.cursor_visible = on,
@@ -1229,6 +1430,28 @@ impl Terminal {
         let mut i = 0;
         while i < self.params.len() {
             let p = self.params[i];
+            // The colon forms: `38:5:n`, `38:2:r:g:b`, `38:2::r:g:b`
+            // (with a color space), `4:3` (an underline style), `58:...`
+            // (the underline's color, not drawn).
+            if self.sub_params & 2 << i != 0 {
+                let end =
+                    (i + 1..self.params.len()).find(|&j| self.sub_params & 1 << j == 0).unwrap_or(self.params.len());
+                let subs = &self.params[i + 1..end];
+                let color = match subs {
+                    [5, n, ..] => Some(Color::Xterm(*n as u8)),
+                    [2, .., r, g, b] if subs.len() >= 4 => Some(Color::Rgb(rgb(*r as u8, *g as u8, *b as u8))),
+                    _ => None,
+                };
+                match (p, color) {
+                    (38, Some(c)) => pen.fg = c,
+                    (48, Some(c)) => pen.bg = c,
+                    (4, _) if subs.first() == Some(&0) => pen.flags &= !flags::UNDERLINE,
+                    (4, _) => pen.flags |= flags::UNDERLINE,
+                    _ => {}
+                }
+                i = end;
+                continue;
+            }
             match p {
                 0 => *pen = Cell { ch: b' ', ..Cell::default() },
                 1 => pen.flags = (pen.flags | flags::BOLD) & !flags::FAINT,
@@ -1248,6 +1471,15 @@ impl Terminal {
                 49 => pen.bg = DEFAULT_BG,
                 90..=97 => pen.fg = Color::Pc(ANSI_TO_VGA[(p - 90) as usize] + 8),
                 100..=107 => pen.bg = Color::Pc(ANSI_TO_VGA[(p - 100) as usize] + 8),
+                // The underline's color: its arguments are not colors of ours.
+                58 => {
+                    i += match self.params.get(i + 1) {
+                        Some(5) => 2,
+                        Some(2) => 4,
+                        _ => 0,
+                    };
+                }
+                59 => {}
                 38 | 48 => {
                     let color = match self.params.get(i + 1) {
                         Some(5) => {
@@ -1274,6 +1506,42 @@ impl Terminal {
             i += 1;
         }
     }
+}
+
+/// The pen as SGR parameters, for DECRQSS: what a BBS set is what it
+/// reads back (Synchronet sets `38;2;1;2;3` and looks for it, to learn
+/// that 24-bit color works).
+fn sgr_state(pen: &Cell) -> String {
+    let mut p = vec!["0".to_string()];
+    for (bit, code) in [
+        (flags::BOLD, "1"),
+        (flags::FAINT, "2"),
+        (flags::UNDERLINE, "4"),
+        (flags::BLINK, "5"),
+        (flags::REVERSE, "7"),
+        (flags::CONCEAL, "8"),
+    ] {
+        if pen.flags & bit != 0 {
+            p.push(code.into());
+        }
+    }
+    let ansi = |i: u8| ANSI_TO_VGA[i as usize & 7];
+    for (color, base, default) in [(pen.fg, 30, DEFAULT_FG), (pen.bg, 40, DEFAULT_BG)] {
+        p.push(match color {
+            c if c == default => continue,
+            Color::Pc(i) | Color::Ui(i) if i >= 8 => format!("{}", base + 60 + ansi(i)),
+            Color::Pc(i) | Color::Ui(i) => format!("{}", base + ansi(i)),
+            Color::Xterm(i) => format!("{};5;{i}", base + 8),
+            Color::Rgb(c) => format!("{};2;{};{};{}", base + 8, c >> 16, (c >> 8) & 0xFF, c & 0xFF),
+        });
+    }
+    p.join(";")
+}
+
+/// What a DCS, APC, OSC, PM or SOS string may hold, as CTerm reads one: text,
+/// BS to CR, and NUL (filler).
+fn in_string(b: u8) -> bool {
+    matches!(b, 0x00 | 0x08..=0x0D | 0x20..=0x7E)
 }
 
 /// An X11-style color: `rgb:R/G/B` with 1-4 hex digits per channel, or
@@ -1333,6 +1601,93 @@ mod tests {
         assert_eq!(t.take_replies(), b"\x1b[10;20R");
     }
 
+    /// What Synchronet and ENiGMA ask at connect, and editors after.
+    #[test]
+    fn questions_the_boards_ask() {
+        let mut t = term();
+        let ask = |t: &mut Terminal, q: &[u8]| {
+            t.feed(q);
+            String::from_utf8(t.take_replies()).unwrap()
+        };
+        // ENiGMA's size question, when telnet gave none.
+        assert_eq!(ask(&mut t, b"\x1b[999;999H\x1b[255n"), "\x1b[25;80R");
+        // Synchronet's color depth: what it set comes back.
+        assert_eq!(ask(&mut t, b"\x1b[38;2;1;2;3m\x1bP$qm\x1b\\"), "\x1bP1$r0;38;2;1;2;3m\x1b\\");
+        assert_eq!(ask(&mut t, b"\x1b[0;1;34;47m\x1bP$qm\x1b\\"), "\x1bP1$r0;1;34;47m\x1b\\");
+        assert_eq!(ask(&mut t, b"\x1b[3;20r\x1bP$qr\x1b\\\x1bP$qz\x1b\\"), "\x1bP1$r3;20r\x1b\\\x1bP0$r\x1b\\");
+        // Its logon script's version question gets an answer, not a wait.
+        let ver = format!("\x1b_SyncTERM:VER;BadTerm {}\x1b\\", env!("CARGO_PKG_VERSION"));
+        assert_eq!(ask(&mut t, b"\x1b_SyncTERM:VER\x1b\\"), ver);
+        assert_eq!(
+            ask(&mut t, b"\x1b]10;?\x07\x1b]11;?\x1b\\"),
+            "\x1b]10;rgb:aaaa/aaaa/aaaa\x1b\\\x1b]11;rgb:0000/0000/0000\x1b\\"
+        );
+    }
+
+    /// One color, every way it is spelled; and what is not a color of ours.
+    #[test]
+    fn sgr_in_its_colon_forms() {
+        for spelling in ["38;2;10;20;30", "38:2:10:20:30", "38:2::10:20:30", "38:2:0:10:20:30"] {
+            let mut t = term();
+            t.feed(format!("\x1b[{spelling}mX").as_bytes());
+            assert_eq!(t.screen.row(0)[0].fg, Color::Rgb(0x0A141E), "{spelling}");
+        }
+        let mut t = term();
+        t.feed(b"\x1b[38:5:196;1mX\x1b[0;58;5;5;4:3mY\x1b[4:0mZ\x1b[58:2::1:2:3mW");
+        let row = t.screen.row(0);
+        assert_eq!((row[0].fg, row[0].flags), (Color::Xterm(196), flags::BOLD));
+        assert_eq!(row[1].flags, flags::UNDERLINE, "no blink from an underline's color");
+        assert_eq!((row[2].flags, row[3].flags, row[3].fg), (0, 0, DEFAULT_FG));
+    }
+
+    /// Small things CTerm does and BadTerm now does too.
+    #[test]
+    fn as_cterm_does_it() {
+        // ED 3 leaves the screen (and the scrollback) alone.
+        let mut t = term();
+        t.feed(b"keep me\x1b[3J");
+        assert_eq!(line(&t, 0), "keep me");
+        // Insert and delete line keep the column.
+        t.feed(b"\x1b[3;10H\x1b[L\x1b[6n\x1b[M\x1b[6n");
+        assert_eq!(t.take_replies(), b"\x1b[3;10R\x1b[3;10R");
+        // An erased bar in bright reverse video is as bright as its text.
+        t.feed(b"\x1b[5;1H\x1b[0;1;37;7mAB\x1b[K\x1b[0m");
+        let look = t.screen.look.clone();
+        let bg = |x: usize| t.screen.row(4)[x].resolve_with(false, &look).1;
+        assert_eq!(bg(0), bg(5));
+        // CSI u brings back the place, not the colors; ESC 8 both.
+        t.feed(b"\x1b[6;1H\x1b[s\x1b[31mA\x1b[u\x1b[1CB\x1b7\x1b[32m\x1b8C");
+        let row = t.screen.row(5);
+        assert_eq!((row[1].ch, row[1].fg, row[2].fg), (b'B', Color::Pc(4), Color::Pc(4)));
+        // A control after ESC is done, and the ESC dropped.
+        t.feed(b"\x1b[8;1Habc\x1b\r\ndef");
+        assert_eq!(line(&t, 8), "def");
+        t.feed(b"\x1b$(Bok");
+        assert_eq!(line(&t, 8), "defok");
+        // A whole palette in one OSC 4.
+        let all: String = (0..256).map(|i| format!(";{i};rgb:ffff/0000/{i:04x}")).collect();
+        t.feed(format!("\x1b]4{all}\x1b\\").as_bytes());
+        assert_eq!(t.screen.look.palette[255], 0xFF0000);
+        assert_eq!(t.screen.look.palette[254], 0xFF0000);
+        // A reset takes sixel display mode back.
+        t.feed(b"\x1b[?80h\x1bc");
+        assert!(!t.sixel_display_mode);
+    }
+
+    /// 28 rows are cells of 14 lines (the VGA's 8x14 font), 50 of 8.
+    #[test]
+    fn cells_as_the_mode_draws_them() {
+        let mut t = Terminal::new(80, 28, 0);
+        t.feed(b"\x1b[=3n\x1b[?2;1S");
+        assert_eq!(t.take_replies(), b"\x1b[=3;14;8n\x1b[?2;0;640;392S");
+        let mut t = Terminal::new(132, 52, 0);
+        t.feed(b"\x1b[=3n");
+        assert_eq!(t.take_replies(), b"\x1b[=3;16;8n");
+        let mut t = Terminal::new(80, 50, 0);
+        t.feed(b"\x1b[=3n");
+        assert_eq!(t.take_replies(), b"\x1b[=3;8;8n");
+    }
+
     #[test]
     fn device_attributes() {
         let mut t = term();
@@ -1379,6 +1734,16 @@ mod tests {
     }
 
     #[test]
+    fn del_is_a_glyph_but_in_utf8() {
+        let mut t = term();
+        t.feed(b"A\x7fB");
+        assert_eq!(line(&t, 0), "A\u{2302}B");
+        t.encoding = Encoding::Utf8;
+        t.feed(b"\r\nA\x7fB");
+        assert_eq!(line(&t, 1), "AB");
+    }
+
+    #[test]
     fn cp437_glyphs_and_utf8() {
         let mut t = term();
         t.feed(&[0xDB, 0x03]);
@@ -1390,21 +1755,178 @@ mod tests {
         assert_eq!(t.screen.row(0)[3].ch, 0x82);
     }
 
+    /// A UTF-8 BBS's punctuation reads as text, and its rows are as long as
+    /// the BBS counted them.
+    #[test]
+    fn utf8_text_from_the_board() {
+        let mut t = term();
+        t.encoding = Encoding::Utf8;
+        t.feed("\u{201C}don\u{2019}t\u{201D} \u{2013} ok\u{200B}\u{FEFF}|".as_bytes());
+        assert_eq!(line(&t, 0), "\"don't\" - ok|");
+        t.feed("\r\n\u{4E2D}|\u{256D}\u{2501}".as_bytes());
+        assert_eq!(t.screen.row(1)[2].ch, b'|');
+        assert_eq!((t.screen.row(1)[3].ch, t.screen.row(1)[4].ch), (0xDA, 0xC4));
+    }
+
+    /// REP repeats the glyph just shown; anything in between forgets it.
+    #[test]
+    fn repeat_the_last_glyph() {
+        let mut t = term();
+        t.feed(b"=\x1b[9b|");
+        assert_eq!(line(&t, 0), "==========|");
+        t.feed(b"\r\n-\x1b[0m\x1b[5b.\x1b[b\x1b[b");
+        assert_eq!(line(&t, 1), "-..");
+        // Across two reads, in UTF-8, and huge counts end at once.
+        t.encoding = Encoding::Utf8;
+        t.feed("\r\n\u{2500}\x1b[".as_bytes());
+        t.feed(b"3b");
+        assert_eq!(line(&t, 2), "\u{2500}".repeat(4));
+        t.feed(b"\r\nx\x1b[99999999b");
+        assert!(t.screen.row(23).iter().all(|c| c.ch == b'x') && line(&t, 24) == "x");
+    }
+
     #[test]
     fn osc_title_and_strings_ignored() {
         let mut t = term();
         t.feed(b"\x1b]0;My BBS\x07\x1bPjunk\x1b\\ok");
         assert_eq!(t.take_events(), vec![TermEvent::Title("My BBS".into())]);
         assert_eq!(line(&t, 0), "ok");
+        t.feed("\x1b]2;Caf\u{e9}\x1b\\".as_bytes());
+        assert_eq!(t.take_events(), vec![TermEvent::Title("Caf\u{e9}".into())]);
     }
 
+    /// A DCS or APC string longer than it may be is dropped, not run cut
+    /// short: a cached file stored short would be sent again every call.
+    #[test]
+    fn a_string_too_long_is_dropped() {
+        let picture = |extra: usize| {
+            let mut t = term();
+            let mut seq = b"\x1bPq#1;2;100;0;0#1~".to_vec();
+            seq.resize(2 + MAX_DCS + extra, b'$');
+            seq.extend_from_slice(b"\x1b\\");
+            t.feed(&seq);
+            t.screen.row(0)[0].tile != 0
+        };
+        assert!(picture(0), "the longest there may be is shown");
+        assert!(!picture(1), "one byte more is dropped");
+        let dir = std::env::temp_dir().join(format!("badterm-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut t = term();
+        t.syncterm.cache_dir = Some(dir.clone());
+        // The name makes what is kept of it whole base64, as the old code stored it.
+        let mut apc = b"\x1b_SyncTERM:C;S;cutoff.bin;".to_vec();
+        apc.resize(2 + MAX_DCS + 1, b'A');
+        apc.extend_from_slice(b"\x1b\\after");
+        t.feed(&apc);
+        let stored = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(stored, 0, "nothing is stored");
+        assert_eq!(line(&t, 0), "after");
+    }
+
+    /// A string whose end never comes is dropped at the first byte no string
+    /// may hold, and the screen goes on from there; CR, LF and text are
+    /// still the string's, as in CTerm.
+    #[test]
+    fn a_string_that_never_ends_costs_little() {
+        for start in [&b"\x1b_"[..], b"\x1bP", b"\x1b]", b"\x1b^", b"\x1bX"] {
+            let mut t = term();
+            t.feed(&[start, b"oops\r\nstill the string \x01\x1b[1;31mMain menu".as_slice()].concat());
+            assert_eq!((t.screen.row(0)[0].ch, line(&t, 0).as_str()), (0x01, " Main menu"), "{start:?}");
+            assert_eq!(t.screen.row(0)[1].fg, Color::Pc(4), "{start:?}");
+            // A title may be UTF-8; the others end at a byte above 0x7E.
+            if start != b"\x1b]" {
+                let mut t = term();
+                t.feed(&[start, b"oops\xc9\xcdMenu".as_slice()].concat());
+                assert_eq!(line(&t, 0), "\u{2554}\u{2550}Menu", "{start:?}");
+            }
+        }
+        // A picture with line ends in it still arrives whole.
+        let mut t = term();
+        t.feed(b"\x1bPq#1;2;100;0;0\r\n#1~\x1b\\");
+        assert!(t.screen.row(0)[0].tile != 0 && line(&t, 0).is_empty());
+    }
+
+    /// On a call a full row wraps at once, as in SyncTERM, CTerm and
+    /// ANSI.SYS: a row of 80 and CR LF leave an empty row, and a skip at the
+    /// start of the next row (as art editors write one) lands there.
     #[test]
     fn ansi_art_line_of_exactly_80_columns() {
         let mut t = term();
         let mut data = vec![b'#'; 80];
         data.extend_from_slice(b"\r\nnext");
         t.feed(&data);
-        assert_eq!(line(&t, 1), "next");
+        assert_eq!((line(&t, 1).as_str(), line(&t, 2).as_str()), ("", "next"));
+        let mut t = term();
+        t.feed(&[b'#'; 80]);
+        t.feed(b"\x1b[6n\x1b[5CX");
+        assert_eq!(t.take_replies(), b"\x1b[2;1R");
+        assert_eq!((t.screen.row(1)[5].ch, t.screen.row(0)[79].ch), (b'X', b'#'));
+        // The last cell of the screen scrolls it.
+        t.feed(b"\x1b[25;80HZ");
+        assert_eq!((line(&t, 23).chars().last(), t.screen.cursor()), (Some('Z'), (0, 24)));
+    }
+
+    /// CTerm's last column flag: asked for, reported, taken back, forced.
+    #[test]
+    fn the_last_column_flag() {
+        let mut t = term();
+        t.feed(b"\x1b[=4n\x1b[=5n\x1b[=4$p\x1b[=5$p");
+        assert_eq!(t.take_replies(), b"\x1b[=4;0n\x1b[=5;0n\x1b[=4;2$y\x1b[=5;2$y");
+        t.feed(b"\x1b[=4h");
+        t.feed(&[b'#'; 80]);
+        t.feed(b"\x1b[6n\x1b[5CX\x1b[=4n\x1b[=4$p");
+        assert_eq!(t.take_replies(), b"\x1b[1;80R\x1b[=4;1n\x1b[=4;1$y");
+        assert_eq!(t.screen.row(0)[79].ch, b'X');
+        // Off again, and a reset puts it back to the entry's.
+        t.feed(b"\x1b[=4l");
+        assert_eq!(t.screen.wrap, Wrap::Immediate);
+        t.feed(b"\x1b[=4h\x1bc");
+        assert_eq!(t.screen.wrap, Wrap::Immediate);
+        // Forced: neither `= 4 l` nor a reset takes it away.
+        t.feed(b"\x1b[=5h\x1b[=4l\x1bc\x1b[=4n\x1b[=5n\x1b[=5$p");
+        assert_eq!(t.take_replies(), b"\x1b[=4;1n\x1b[=5;1n\x1b[=5;3$y");
+        assert_eq!(t.screen.wrap, Wrap::Vt);
+    }
+
+    /// Moves stop at the scrolling region's edges; origin mode counts from
+    /// its top; a wrong region is ignored.
+    #[test]
+    fn the_scrolling_region_holds_the_cursor() {
+        let mut t = term();
+        let at = |t: &mut Terminal, seq: &[u8]| {
+            t.feed(seq);
+            t.feed(b"\x1b[6n");
+            String::from_utf8(t.take_replies()).unwrap()
+        };
+        assert_eq!(at(&mut t, b"\x1b[5;10r\x1b[7;3H\x1b[99B"), "\x1b[10;3R");
+        assert_eq!(at(&mut t, b"\x1b[99A"), "\x1b[5;3R");
+        // From outside it, a move goes in but not out the other side.
+        assert_eq!(at(&mut t, b"\x1b[20;1H\x1b[99A"), "\x1b[5;1R");
+        assert_eq!(at(&mut t, b"\x1b[2;1H\x1b[99B"), "\x1b[10;1R");
+        assert_eq!(at(&mut t, b"\x1b[20;1H\x1b[99B"), "\x1b[25;1R");
+        // Origin mode: from the region's top, and kept in it.
+        assert_eq!(at(&mut t, b"\x1b[?6h\x1b[1;1HX"), "\x1b[1;2R");
+        assert_eq!(t.screen.row(4)[0].ch, b'X');
+        assert_eq!(at(&mut t, b"\x1b[99;1H"), "\x1b[6;1R");
+        assert_eq!(at(&mut t, b"\x1b[?6l\x1b[1;1H"), "\x1b[1;1R");
+        // A region that is not one stays as it was, and so does the cursor.
+        assert_eq!(at(&mut t, b"\x1b[12;7H\x1b[5;5r"), "\x1b[12;7R");
+        assert_eq!(t.screen.scroll_region(), (4, 9));
+        t.feed(b"\x1b[r");
+        assert_eq!(t.screen.scroll_region(), (0, 24));
+    }
+
+    /// RIPscrip keeps the VT wrap, as SyncTERM forces it there.
+    #[test]
+    fn rip_holds_the_wrap() {
+        let mut t = Terminal::new(80, 25, 0);
+        t.encoding = Encoding::Rip;
+        t.start_emulation();
+        t.feed(&[b'#'; 80]);
+        t.feed(b"\x1b[=4l\x1bc\x1b[=5n");
+        assert_eq!(t.take_replies(), b"\x1b[=5;1n");
+        assert_eq!(t.screen.wrap, Wrap::Vt);
     }
 
     #[test]
@@ -1598,6 +2120,31 @@ mod tests {
         assert_eq!(t.take_replies(), b"\x1b[=7;101;32;100;1n");
     }
 
+    /// Synchronet's font library reads the result of a selection and gives
+    /// up on anything but 0, so it has to be the truth.
+    #[test]
+    fn a_font_selection_is_reported_as_it_went() {
+        let mut t = term();
+        let report = |t: &mut Terminal| {
+            t.feed(b"\x1b[=1n");
+            String::from_utf8(t.take_replies()).unwrap()
+        };
+        assert_eq!(report(&mut t), "\x1b[=1;43;99;0;0;0;0n");
+        t.feed(b"\x1b[1;42 D");
+        assert_eq!(report(&mut t), "\x1b[=1;43;0;0;42;0;0n");
+        // 60 does not exist and 43 is not loaded: refused, the fonts stay.
+        t.feed(b"\x1b[0;60 D");
+        assert_eq!(report(&mut t), "\x1b[=1;43;1;0;42;0;0n");
+        t.feed(b"\x1b[0;43 D");
+        assert_eq!(report(&mut t), "\x1b[=1;43;1;0;42;0;0n");
+        // Loaded into 43, as the library does by default, it is taken.
+        let font = data_encoding::BASE64.encode(&[0u8; 4096]);
+        t.feed(format!("\x1bPCTerm:Font:43:{font}\x1b\\\x1b[0;43 D").as_bytes());
+        assert_eq!(report(&mut t), "\x1b[=1;43;0;43;42;0;0n");
+        t.feed(b"\x1bc");
+        assert_eq!(report(&mut t), "\x1b[=1;43;99;0;0;0;0n");
+    }
+
     #[test]
     fn loadable_fonts() {
         use data_encoding::BASE64;
@@ -1635,6 +2182,10 @@ mod tests {
         t.feed(b"\x1b[0;25 D");
         assert_eq!(t.encode_text("Да"), [0x84, 0xA0]);
         assert_eq!(t.paste("Ж\r"), [0x86, b'\r']);
+        // An Amiga font (Topaz) is ISO-8859-1, typing and copying.
+        t.feed(b"\x1b[0;42 D");
+        assert_eq!(t.encode_text("\u{e9}"), [0xE9]);
+        assert_eq!(t.codepage().map(|cp| cp.decode(0xE9)), Some('\u{e9}'));
         // UTF-8 sessions stay UTF-8.
         t.encoding = Encoding::Utf8;
         assert!(t.codepage().is_none());
@@ -1670,8 +2221,8 @@ mod tests {
         assert!(!t.keys.on() && !t.keys.quiet());
 
         t.keys.available = true;
-        t.feed(b"\x1b[<0c\x1b[=1$p\x1b[=4$p");
-        assert_eq!(t.take_replies(), b"\x1b[<0;1;2;3;4;5;6;7;8c\x1b[=1;2$y\x1b[=4;0$y");
+        t.feed(b"\x1b[<0c\x1b[=1$p\x1b[=3$p");
+        assert_eq!(t.take_replies(), b"\x1b[<0;1;2;3;4;5;6;7;8c\x1b[=1;2$y\x1b[=3;0$y");
         // A key down as the game starts is told at once.
         let enter = crate::kitty::KeyEvent { key: crate::kitty::key::ENTER, ..Default::default() };
         assert!(t.keys.press(28, &enter).0.is_empty());

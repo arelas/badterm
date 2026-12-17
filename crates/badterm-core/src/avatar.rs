@@ -14,9 +14,10 @@
 
 use crate::screen::{Cell, Color, Screen, flags};
 
-/// The longest a repeated pattern may expand to, so a hostile one cannot
-/// make the screen do much work.
-const MAX_REPEAT: usize = 64 * 1024;
+/// The most a repeat may expand to, with every repeat inside it (a pattern
+/// may hold more of them, nested), so a few bytes from a hostile BBS cannot
+/// make the screen do unbounded work.
+pub const MAX_REPEAT: usize = 64 * 1024;
 
 #[derive(Debug, Default)]
 pub struct Avatar {
@@ -94,8 +95,9 @@ impl Avatar {
             return Outcome::Show(vec![cmd[1]; cmd[2] as usize]);
         }
         let (op, a) = (cmd[1], &cmd[2..]);
-        // Any command ends insert mode; ^V ^I turns it back on.
-        self.insert = op == 0x09;
+        // Any command ends insert mode but a repeat (FSC-0037); ^V ^I turns
+        // it on.
+        self.insert = op == 0x09 || op == 0x19 && self.insert;
         let (x, y) = s.cursor();
         match op {
             0x01 => set_attr(s, a[0]),
@@ -224,6 +226,31 @@ mod tests {
         assert_eq!(t.screen.row(0)[0].fg, Color::Pc(3));
     }
 
+    /// Repeats inside a repeated pattern are shown, colors and all, but
+    /// share one budget: eight levels of 255 (33 bytes) used to multiply to
+    /// 255^8 and never end.
+    #[test]
+    fn nested_repeats_are_bounded() {
+        let t = term(b"\x16\x19\x07\x16\x01\x1ea\x19-\x03\x02");
+        assert_eq!(line(&t, 0), "a---a---");
+        assert_eq!(t.screen.row(0)[4].fg, Color::Pc(14));
+        let mut nest = b"X".to_vec();
+        for _ in 0..8 {
+            nest = [&[0x16, 0x19, nest.len() as u8][..], &nest, &[255]].concat();
+        }
+        assert_eq!(nest.len(), 33);
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut t = Terminal::new(80, 25, 0);
+            t.encoding = Encoding::Avatar;
+            t.feed(&nest);
+            t.feed(b"\x0cafter");
+            done.send(line(&t, 0)).ok();
+        });
+        let shown = wait.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(shown.as_deref(), Ok("after"), "the repeats did not end");
+    }
+
     #[test]
     fn avt0_plus_codes() {
         // Insert mode pushes the line right; any command ends it.
@@ -235,6 +262,9 @@ mod tests {
         // Fill an area, then scroll it up a line.
         let t = term(b"\x16\x08\x02\x02\x16\x0d\x07#\x02\x03\x16\x0a\x01\x02\x02\x03\x04");
         assert_eq!((line(&t, 1), line(&t, 2)), (" ###".into(), "".into()));
+        // A pattern repeat goes on inserting.
+        let t = term(b"ABC\x16\x08\x01\x01\x16\x09\x16\x19\x01-\x02Z");
+        assert_eq!(line(&t, 0), "--ZABC");
         // Delete a character.
         let t = term(b"ABC\x16\x08\x01\x01\x16\x0e");
         assert_eq!(line(&t, 0), "BC");

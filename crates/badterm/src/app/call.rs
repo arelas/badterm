@@ -601,26 +601,12 @@ impl App {
         let all: Vec<&[Cell]> =
             (0..sc.scrollback_len()).map(|i| sc.scrollback_line(i)).chain((0..sc.rows()).map(|y| sc.row(y))).collect();
         let (data, what) = match format {
-            SaveFormat::Ansi => {
-                let opts = AnsiOptions { ice: sc.ice_colors, unicode: false, codepage: None };
-                (export::ansi(&all, opts), format!("{} lines", all.len()))
-            }
+            SaveFormat::Ansi => (ans_file(session, &all, self.settings.nine_dot), format!("{} lines", all.len())),
             SaveFormat::Text => {
                 (export::text_in(&all, session.term.text_codepage()).into_bytes(), format!("{} lines", all.len()))
             }
             SaveFormat::Png => {
-                let mut r = Renderer::new(Font::vga_8x16(), sc.cols(), sc.rows());
-                let font = if Font::eight_only(sc.look.fonts[0]) { Font::vga_8x8() } else { Self::font_for(sc.rows()) };
-                r.set_layout(font, self.cell_width(), sc.cols(), sc.rows());
-                let rows = terminal_rows(session, tab.scroll);
-                let look_rows = rows.len();
-                let frame = Frame {
-                    look: &sc.look,
-                    look_rows,
-                    tiles: Some(&sc.tiles),
-                    ..Frame::plain(rows, None, sc.ice_colors)
-                };
-                r.draw(&frame, true, false);
+                let r = screen_picture(session, tab.scroll, self.cell_width());
                 (crate::png::encode(r.pixels(), r.native_width(), r.native_height()), "the screen".into())
             }
         };
@@ -630,6 +616,44 @@ impl App {
         std::fs::write(path, data).with_context(|| format!("writing {}", path.display()))?;
         Ok(what)
     }
+}
+
+/// The screen as an `.ans` file, with a SAUCE record of the BBS's name,
+/// its width, iCE colors, letter spacing and font. A C64's or Atari's
+/// screen is written as the CP437 it looks like.
+fn ans_file(session: &Session, all: &[&[Cell]], nine_dot: bool) -> Vec<u8> {
+    let sc = &session.term.screen;
+    let codepage = session.term.text_codepage();
+    let font = if codepage.is_some_and(|cp| cp.screen_codes()) { 0 } else { sc.look.fonts[0] };
+    let opts = AnsiOptions { ice: sc.ice_colors, unicode: false, codepage };
+    let sauce = badterm_core::sauce::Sauce {
+        title: session.entry.name.chars().take(35).collect(),
+        spacing: nine_dot.then_some(9),
+        font: badterm_core::sauce::font_name(font).into(),
+        ..Default::default()
+    };
+    export::ans_file(all, opts, &sauce)
+}
+
+/// The screen as it is drawn, for a PNG: with the BBS's graphics under its
+/// text (RIP, IGS, SkyPix), unless it is scrolled back.
+fn screen_picture(session: &Session, scroll: usize, cell_w: usize) -> Renderer {
+    let sc = &session.term.screen;
+    let mut r = Renderer::new(Font::vga_8x16(), sc.cols(), sc.rows());
+    let font = if Font::eight_only(sc.look.fonts[0]) { Font::vga_8x8() } else { App::font_for(sc.rows()) };
+    r.set_layout(font, cell_w, sc.cols(), sc.rows());
+    let rows = terminal_rows(session, scroll);
+    let look_rows = rows.len();
+    let graphics = super::draw::bbs_graphics(session).filter(|_| scroll == 0);
+    let frame = Frame {
+        look: &sc.look,
+        look_rows,
+        graphics,
+        tiles: Some(&sc.tiles),
+        ..Frame::plain(rows, None, sc.ice_colors)
+    };
+    r.draw(&frame, true, false);
+    r
 }
 
 /// Where an entry's capture goes: its own file name (with `{name}`,
@@ -655,4 +679,50 @@ fn cache_folder(entry: &Entry) -> String {
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
         .collect();
     name.trim_start_matches('.').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use badterm_core::{Encoding, SessionConfig};
+
+    fn session(encoding: Encoding) -> Session {
+        let entry = Entry { name: "A BBS".into(), encoding, ..Entry::default() };
+        let (cols, rows) = encoding.screen_size().unwrap_or((80, 25));
+        let dir = std::env::temp_dir();
+        let config = SessionConfig {
+            scrollback: 100,
+            known_hosts: dir.join("known"),
+            download_dir: dir.clone(),
+            ssh_agent: false,
+            ssh_key_dir: None,
+            modem: Default::default(),
+        };
+        Session::new(entry, cols, rows, config)
+    }
+
+    /// A RIP scene's PNG has the scene in it, not the empty text screen.
+    #[test]
+    fn a_png_of_rip_has_its_graphics() {
+        let mut s = session(Encoding::Rip);
+        s.term.feed(b"!|S0104|B0A0A6464\r\n");
+        let red = badterm_core::palette::VGA[4];
+        let r = screen_picture(&s, 0, 8);
+        assert!(r.pixels().iter().any(|&p| p & 0xFF_FFFF == red), "the red bar is in the picture");
+        // Scrolled back, the graphics stay with the live screen.
+        let r = screen_picture(&s, 1, 8);
+        assert!(!r.pixels().iter().any(|&p| p & 0xFF_FFFF == red));
+    }
+
+    #[test]
+    fn an_ans_of_a_call_has_sauce() {
+        let mut s = session(Encoding::Cp437);
+        s.term.feed(b"\x1b[0;25 DHello");
+        let sc = &s.term.screen;
+        let all: Vec<&[Cell]> = (0..sc.rows()).map(|y| sc.row(y)).collect();
+        let file = ans_file(&s, &all, true);
+        let sauce = badterm_core::sauce::split(&file).1.expect("a record");
+        assert_eq!((sauce.title.as_str(), sauce.width, sauce.lines), ("A BBS", 80, 1));
+        assert_eq!((sauce.cterm_font(), sauce.spacing), (25, Some(9)));
+    }
 }

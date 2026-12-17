@@ -57,6 +57,8 @@ mod tests {
     #[test]
     fn selects_a_run_across_lines() {
         let mut t = Terminal::new(10, 3, 0);
+        // Held at the last column, so the full first row and CR LF are one row.
+        t.screen.wrap = badterm_core::screen::Wrap::Vt;
         t.feed(b"first line\r\nsecond\r\nthird");
         let rows: Vec<&[Cell]> = (0..3).map(|y| t.screen.row(y)).collect();
 

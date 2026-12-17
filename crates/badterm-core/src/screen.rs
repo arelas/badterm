@@ -200,6 +200,17 @@ impl Look {
     }
 }
 
+/// The height of a screen mode's cells: a VGA's 400 lines hold 25 rows of
+/// 16 or 28 of 14, its 480 hold 30 of 16; 43, 50 and 60 rows are 8x8. As
+/// SyncTERM's modes have them, and as BadTerm draws them.
+pub fn cell_height(rows: usize) -> usize {
+    match rows {
+        43 | 50 | 60 => 8,
+        28 => 14,
+        _ => 16,
+    }
+}
+
 /// Font data kept for the rest of the run, once for each different font
 /// (BBSes send the same few again and again).
 fn intern(data: &[u8]) -> &'static [u8] {
@@ -224,6 +235,56 @@ pub fn color_rgb(c: Color) -> Rgb {
     }
 }
 
+/// What writing to the last column of a row does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Wrap {
+    /// The cursor goes to the start of the next row at once, as on ANSI.SYS,
+    /// CTerm and SyncTERM, which is what BBSes and their art are drawn for:
+    /// a full row and CR LF leave an empty row, and the last cell of the
+    /// screen scrolls it.
+    #[default]
+    Immediate,
+    /// The VT100's "last column flag": the cursor stays in the last column
+    /// until the next glyph. Unix programs count on it (their terminal
+    /// types say so); CTerm's `CSI = 4 h` asks for it, and RIPscrip has it.
+    Vt,
+    /// An art file, as art viewers and editors read one: held as with
+    /// [`Wrap::Vt`], but only CR and LF take the wrap away (a full row and
+    /// CR LF are one row); anything else, a glyph, a move or an erase, wraps
+    /// first.
+    Document,
+}
+
+impl Wrap {
+    /// The rule a host expects of a terminal by its type. The Unix terminals'
+    /// terminfo entries (xterm, linux, vt100, screen, ...) promise the VT's
+    /// held wrap (`xenl`); "ansi", "pcansi", "syncterm" and the BBS ones
+    /// promise an immediate one.
+    pub fn for_terminal_type(name: &str) -> Wrap {
+        const UNIX: [&str; 15] = [
+            "xterm",
+            "linux",
+            "screen",
+            "tmux",
+            "rxvt",
+            "putty",
+            "st",
+            "kitty",
+            "foot",
+            "alacritty",
+            "konsole",
+            "gnome",
+            "wezterm",
+            "iterm",
+            "iterm2",
+        ];
+        let name = name.trim().to_ascii_lowercase();
+        let family = name.split(['-', '+', '.']).next().unwrap_or("");
+        let vt = family.strip_prefix("vt").and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n >= 100);
+        if vt || UNIX.contains(&family) { Wrap::Vt } else { Wrap::Immediate }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SavedCursor {
     x: usize,
@@ -237,15 +298,25 @@ pub struct Screen {
     cells: Vec<Cell>,
     x: usize,
     y: usize,
-    /// Set when a glyph was written to the last column; the wrap happens on the
-    /// next printable character (VT100 "last column flag").
+    /// Set when a glyph was written to the last column and the wrap is held
+    /// ([`Wrap::Vt`], [`Wrap::Document`]).
     pending_wrap: bool,
+    /// What writing to the last column does now.
+    pub wrap: Wrap,
+    /// What a reset (or `CSI = 4 l`) goes back to: the entry's rule.
+    pub base_wrap: Wrap,
+    /// CTerm's forced last column flag (`CSI = 5 h`, RIPscrip): VT wrap
+    /// whatever the BBS says later, until the call ends.
+    pub wrap_forced: bool,
     /// Attributes applied to newly written glyphs (`ch` is unused).
     pub pen: Cell,
     saved: Option<SavedCursor>,
     scroll_top: usize,
     scroll_bottom: usize,
     pub autowrap: bool,
+    /// DECOM (`CSI ? 6 h`): positions count from the scrolling region's
+    /// top, and stay in it.
+    pub origin: bool,
     pub cursor_visible: bool,
     pub ice_colors: bool,
     /// The palette and fonts the BBS has chosen.
@@ -271,11 +342,15 @@ impl Screen {
             x: 0,
             y: 0,
             pending_wrap: false,
+            wrap: Wrap::Immediate,
+            base_wrap: Wrap::Immediate,
+            wrap_forced: false,
             pen: Cell::default(),
             saved: None,
             scroll_top: 0,
             scroll_bottom: rows - 1,
             autowrap: true,
+            origin: false,
             cursor_visible: true,
             ice_colors: false,
             look: Look::default(),
@@ -331,6 +406,8 @@ impl Screen {
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
         self.autowrap = true;
+        self.origin = false;
+        self.wrap = if self.wrap_forced { Wrap::Vt } else { self.base_wrap };
         self.cursor_visible = true;
         self.ice_colors = self.base_ice;
         // A reset keeps the fonts the BBS loaded, as CTerm does.
@@ -362,8 +439,19 @@ impl Screen {
 
     /// The cell used when erasing: a space in the current colors (ANSI.SYS
     /// and ANSI-BBS erase with the current background).
+    /// Bold is kept too: in reverse video it is what makes the background
+    /// bright, and an erased bar is the color of the text's.
     fn blank(&self) -> Cell {
-        Cell { ch: b' ', flags: self.pen.flags & (flags::BLINK | flags::REVERSE), ..self.pen }
+        Cell { ch: b' ', flags: self.pen.flags & (flags::BLINK | flags::REVERSE | flags::BOLD), ..self.pen }
+    }
+
+    /// CTerm's last column flag (`CSI = 4 h` and `l`); a forced one stays.
+    pub fn set_last_column_flag(&mut self, on: bool) {
+        if on {
+            self.wrap = Wrap::Vt;
+        } else if !self.wrap_forced && self.wrap == Wrap::Vt {
+            self.wrap = if self.base_wrap == Wrap::Vt { Wrap::Immediate } else { self.base_wrap };
+        }
     }
 
     /// Write a glyph at the cursor and advance.
@@ -378,7 +466,29 @@ impl Screen {
         if self.x + 1 < self.cols {
             self.x += 1;
         } else if self.autowrap {
-            self.pending_wrap = true;
+            if self.wrap == Wrap::Immediate {
+                self.x = 0;
+                self.line_feed();
+            } else {
+                self.pending_wrap = true;
+            }
+        }
+    }
+
+    /// Something other than a glyph, CR or LF, while a wrap is held: in a
+    /// document the wrap is done first; in VT mode it is dropped.
+    fn settle(&mut self) {
+        if std::mem::take(&mut self.pending_wrap) && self.wrap == Wrap::Document {
+            self.x = 0;
+            self.line_feed();
+        }
+    }
+
+    /// [`Screen::settle`] for what has always kept a VT wrap held (an erase
+    /// of characters, an insert, a save): only a document's is done.
+    fn settle_document(&mut self) {
+        if self.wrap == Wrap::Document {
+            self.settle();
         }
     }
 
@@ -387,9 +497,12 @@ impl Screen {
         self.pending_wrap = false;
     }
 
-    /// Move down one line, scrolling the region if at its bottom.
+    /// Move down one line, scrolling the region if at its bottom. In a
+    /// document, a line feed after a full row takes the place of the wrap.
     pub fn line_feed(&mut self) {
-        self.pending_wrap = false;
+        if std::mem::take(&mut self.pending_wrap) && self.wrap == Wrap::Document {
+            self.x = 0;
+        }
         if self.y == self.scroll_bottom {
             self.scroll_up(1);
         } else if self.y + 1 < self.rows {
@@ -399,7 +512,7 @@ impl Screen {
 
     /// Move up one line, scrolling the region down if at its top (ESC M).
     pub fn reverse_index(&mut self) {
-        self.pending_wrap = false;
+        self.settle();
         if self.y == self.scroll_top {
             self.scroll_down(1);
         } else if self.y > 0 {
@@ -408,33 +521,60 @@ impl Screen {
     }
 
     pub fn backspace(&mut self) {
-        self.pending_wrap = false;
+        self.settle();
         self.x = self.x.saturating_sub(1);
     }
 
     pub fn tab(&mut self) {
-        self.pending_wrap = false;
+        self.settle();
         self.x = ((self.x / 8 + 1) * 8).min(self.cols - 1);
     }
 
     pub fn back_tab(&mut self, n: usize) {
+        self.settle();
         for _ in 0..n {
             self.x = self.x.saturating_sub(1) / 8 * 8;
         }
-        self.pending_wrap = false;
     }
 
     /// Absolute move, 0-based, clamped to the screen.
     pub fn move_to(&mut self, x: usize, y: usize) {
+        self.settle();
         self.x = x.min(self.cols - 1);
         self.y = y.min(self.rows - 1);
-        self.pending_wrap = false;
     }
 
+    /// A relative move. Inside the scrolling region it stops at the
+    /// region's edges ("the last line of the window" is `CSI 99 B`); from
+    /// outside it, it may go in but not out the other side, as on a VT100.
     pub fn move_by(&mut self, dx: isize, dy: isize) {
+        self.settle();
         let x = (self.x as isize + dx).max(0) as usize;
-        let y = (self.y as isize + dy).max(0) as usize;
+        let top = if self.y >= self.scroll_top { self.scroll_top } else { 0 };
+        let bottom = if self.y <= self.scroll_bottom { self.scroll_bottom } else { self.rows - 1 };
+        let y = (self.y as isize + dy).clamp(top as isize, bottom as isize) as usize;
         self.move_to(x, y);
+    }
+
+    /// An absolute move a BBS asked for (CUP, VPA): from the region's top,
+    /// and within the region, in origin mode.
+    pub fn go_to(&mut self, x: usize, y: usize) {
+        if self.origin {
+            self.move_to(x, (self.scroll_top + y).min(self.scroll_bottom));
+        } else {
+            self.move_to(x, y);
+        }
+    }
+
+    /// The cursor as a position report gives it: from the region's top in
+    /// origin mode.
+    pub fn reported_cursor(&self) -> (usize, usize) {
+        (self.x, if self.origin { self.y.saturating_sub(self.scroll_top) } else { self.y })
+    }
+
+    /// The scrolling region, top and bottom rows from 0.
+    pub fn scroll_region(&self) -> (usize, usize) {
+        (self.scroll_top, self.scroll_bottom)
     }
 
     pub fn set_scroll_region(&mut self, top: usize, bottom: usize) {
@@ -446,17 +586,23 @@ impl Screen {
             self.scroll_top = 0;
             self.scroll_bottom = self.rows - 1;
         }
-        self.move_to(0, 0);
+        self.go_to(0, 0);
     }
 
     pub fn save_cursor(&mut self) {
+        self.settle_document();
         self.saved = Some(SavedCursor { x: self.x, y: self.y, pen: self.pen });
     }
 
-    pub fn restore_cursor(&mut self) {
+    /// Back to the saved position; with `pen`, the saved colors too.
+    /// `ESC 8` brings both back (DECRC); `CSI u` only the position, as in
+    /// ANSI.SYS and CTerm.
+    pub fn restore_cursor(&mut self, pen: bool) {
         if let Some(s) = self.saved {
             self.move_to(s.x, s.y);
-            self.pen = s.pen;
+            if pen {
+                self.pen = s.pen;
+            }
         }
     }
 
@@ -470,12 +616,14 @@ impl Screen {
         self.scrollback.push_back(line);
     }
 
-    /// Scroll the region up `n` lines. Lines leaving the top of a full-screen
-    /// region go to scrollback.
+    /// Scroll the region up `n` lines. Lines leaving the top of the screen
+    /// go to scrollback, also from a region above a status line (a chat or a
+    /// message reader); a region lower down is a window, whose lines would
+    /// read badly out of their place.
     pub fn scroll_up(&mut self, n: usize) {
         let (top, bottom) = (self.scroll_top, self.scroll_bottom);
         let n = n.min(bottom - top + 1);
-        if top == 0 && bottom == self.rows - 1 {
+        if top == 0 {
             for y in 0..n {
                 let line = self.row(y).to_vec();
                 self.push_scrollback(line);
@@ -496,18 +644,21 @@ impl Screen {
         self.cells[top * c..(top + n) * c].fill(blank);
     }
 
-    /// ED: 0 = cursor to end, 1 = start to cursor, 2/3 = whole screen.
+    /// ED: 0 = cursor to end, 1 = start to cursor, 2 = whole screen. 3
+    /// (xterm's "erase saved lines") and the rest do nothing: a BBS may not
+    /// wipe the caller's scrollback.
     ///
     /// Clearing the whole screen saves its content to scrollback first, so
     /// BBS screens that are wiped between menus can still be reviewed, and,
     /// like ANSI.SYS, homes the cursor.
     pub fn erase_display(&mut self, mode: u32) {
+        self.settle();
         let blank = self.blank();
         let pos = self.y * self.cols + self.x;
         match mode {
             0 => self.cells[pos..].fill(blank),
             1 => self.cells[..=pos].fill(blank),
-            _ => {
+            2 => {
                 let used = (0..self.rows).rev().find(|&y| self.row(y).iter().any(|c| !c.is_blank()));
                 if let Some(last) = used {
                     for y in 0..=last {
@@ -518,12 +669,13 @@ impl Screen {
                 self.cells.fill(blank);
                 self.move_to(0, 0);
             }
+            _ => {}
         }
-        self.pending_wrap = false;
     }
 
     /// EL: 0 = cursor to end of line, 1 = start to cursor, 2 = whole line.
     pub fn erase_line(&mut self, mode: u32) {
+        self.settle();
         let blank = self.blank();
         let start = self.y * self.cols;
         let (a, b) = match mode {
@@ -532,11 +684,11 @@ impl Screen {
             _ => (0, self.cols),
         };
         self.cells[start + a..start + b].fill(blank);
-        self.pending_wrap = false;
     }
 
     /// ECH: blank `n` cells from the cursor without moving it.
     pub fn erase_chars(&mut self, n: usize) {
+        self.settle_document();
         let blank = self.blank();
         let start = self.y * self.cols;
         let end = (self.x + n).min(self.cols);
@@ -545,6 +697,7 @@ impl Screen {
 
     /// ICH: insert `n` blanks at the cursor, shifting the rest of the line right.
     pub fn insert_chars(&mut self, n: usize) {
+        self.settle_document();
         let blank = self.blank();
         let start = self.y * self.cols;
         let n = n.min(self.cols - self.x);
@@ -555,6 +708,7 @@ impl Screen {
 
     /// DCH: delete `n` cells at the cursor, shifting the rest of the line left.
     pub fn delete_chars(&mut self, n: usize) {
+        self.settle_document();
         let blank = self.blank();
         let start = self.y * self.cols;
         let n = n.min(self.cols - self.x);
@@ -565,7 +719,9 @@ impl Screen {
     }
 
     /// IL: insert `n` lines at the cursor row (within the scroll region).
+    /// The cursor keeps its column, as in CTerm and icy_term.
     pub fn insert_lines(&mut self, n: usize) {
+        self.settle_document();
         if self.y < self.scroll_top || self.y > self.scroll_bottom {
             return;
         }
@@ -573,11 +729,11 @@ impl Screen {
         self.scroll_top = self.y;
         self.scroll_down(n);
         self.scroll_top = top;
-        self.x = 0;
     }
 
     /// DL: delete `n` lines at the cursor row (within the scroll region).
     pub fn delete_lines(&mut self, n: usize) {
+        self.settle_document();
         if self.y < self.scroll_top || self.y > self.scroll_bottom {
             return;
         }
@@ -590,7 +746,6 @@ impl Screen {
         let blank = self.blank();
         self.cells[(bottom + 1 - n) * c..(bottom + 1) * c].fill(blank);
         self.scroll_top = top;
-        self.x = 0;
     }
 
     /// Write a string of CP437 glyphs directly at a position without moving
@@ -611,10 +766,10 @@ impl Screen {
         }
     }
 
-    /// The size of a cell in pixels, for pixel graphics: an 8x16 VGA font,
-    /// or 8x8 on screens of 43 rows or more (as BadTerm draws them).
+    /// The size of a cell in pixels, for pixel graphics (see
+    /// [`cell_height`]).
     pub fn cell_px(&self) -> (usize, usize) {
-        (8, if self.rows >= 43 { 8 } else { 16 })
+        (8, cell_height(self.rows))
     }
 
     /// The screen's size in pixels, for pixel graphics.
@@ -633,7 +788,6 @@ impl Screen {
             return;
         }
         let (tw, th) = self.cell_px();
-        let cx = self.x;
         let rows = img.height.div_ceil(th);
         let cols = img.width.div_ceil(tw);
         if !scrolling {
@@ -642,7 +796,8 @@ impl Screen {
             }
             return;
         }
-        self.pending_wrap = false;
+        self.settle();
+        let cx = self.x;
         let last = img.height / th;
         for r in 0..=last {
             if r > 0 {
@@ -750,18 +905,96 @@ mod tests {
         Screen::row_text(s.row(y))
     }
 
+    fn write(s: &mut Screen, text: &[u8]) {
+        for &b in text {
+            s.put(b);
+        }
+    }
+
+    /// As CTerm, SyncTERM and ANSI.SYS: on to the next row at once, so a
+    /// full row and CR LF leave an empty one, and the last cell scrolls.
+    #[test]
+    fn immediate_wrap_at_last_column() {
+        let mut s = Screen::new(4, 3, 10);
+        write(&mut s, b"abcd");
+        assert_eq!(s.cursor(), (0, 1));
+        s.move_by(1, 0);
+        s.put(b'x');
+        assert_eq!(text(&s, 1), " x");
+        s.move_to(0, 2);
+        write(&mut s, b"efgh");
+        assert_eq!(
+            (text(&s, 0), text(&s, 1), text(&s, 2), s.cursor()),
+            (" x".into(), "efgh".into(), "".into(), (0, 2))
+        );
+        assert_eq!(s.scrollback_len(), 1);
+        // Without autowrap the last column is written over.
+        s.autowrap = false;
+        write(&mut s, b"12345");
+        assert_eq!((text(&s, 2), s.cursor()), ("1235".into(), (3, 2)));
+    }
+
     #[test]
     fn delayed_wrap_at_last_column() {
         let mut s = Screen::new(4, 3, 10);
-        for &b in b"abcd" {
-            s.put(b);
-        }
+        s.wrap = Wrap::Vt;
+        write(&mut s, b"abcd");
         assert_eq!(s.cursor(), (3, 0));
         s.carriage_return();
         s.line_feed();
         s.put(b'e');
         assert_eq!(text(&s, 0), "abcd");
         assert_eq!(text(&s, 1), "e");
+        // A move takes the held wrap away.
+        write(&mut s, b"fgh");
+        s.move_by(-1, 0);
+        s.put(b'!');
+        assert_eq!((text(&s, 1), s.cursor()), ("ef!h".into(), (3, 1)));
+    }
+
+    /// An art file: CR and LF take the held wrap away, anything else does it.
+    #[test]
+    fn a_document_wraps_before_anything_but_a_new_line() {
+        let doc = || {
+            let mut s = Screen::new(4, 4, 0);
+            s.wrap = Wrap::Document;
+            write(&mut s, b"abcd");
+            s
+        };
+        let mut s = doc();
+        s.carriage_return();
+        s.line_feed();
+        s.put(b'e');
+        assert_eq!((text(&s, 1), s.cursor()), ("e".into(), (1, 1)));
+        let mut s = doc();
+        s.line_feed();
+        s.put(b'e');
+        assert_eq!((text(&s, 1), s.cursor()), ("e".into(), (1, 1)));
+        let mut s = doc();
+        s.move_by(2, 0);
+        s.put(b'e');
+        assert_eq!(text(&s, 1), "  e");
+        let mut s = doc();
+        s.save_cursor();
+        s.move_to(3, 3);
+        s.restore_cursor(true);
+        s.put(b'e');
+        assert_eq!(text(&s, 1), "e");
+        let mut s = doc();
+        s.erase_line(0);
+        assert_eq!((text(&s, 0), s.cursor()), ("abcd".into(), (0, 1)));
+    }
+
+    #[test]
+    fn a_terminal_type_says_how_it_wraps() {
+        for name in
+            ["xterm", "xterm-256color", "XTERM", "linux", "vt100", "vt220", "screen.xterm-256color", "tmux-256color"]
+        {
+            assert_eq!(Wrap::for_terminal_type(name), Wrap::Vt, "{name}");
+        }
+        for name in ["ANSI", "ansi-bbs", "pcansi", "syncterm", "PETSCII", "vt52", "", "stuff", "dumb"] {
+            assert_eq!(Wrap::for_terminal_type(name), Wrap::Immediate, "{name}");
+        }
     }
 
     #[test]
@@ -777,6 +1010,30 @@ mod tests {
         assert_eq!(text(&s, 0), "b");
     }
 
+    /// A board with a status line at the bottom still leaves something to
+    /// scroll back to.
+    #[test]
+    fn a_region_at_the_top_feeds_scrollback() {
+        let mut s = Screen::new(4, 5, 100);
+        s.draw_text(0, 4, b"stat", DEFAULT_FG, DEFAULT_BG);
+        s.set_scroll_region(0, 3);
+        for i in 0..10u8 {
+            s.put(b'0' + i);
+            s.carriage_return();
+            s.line_feed();
+        }
+        assert_eq!(s.scrollback_len(), 7);
+        assert_eq!(Screen::row_text(s.scrollback_line(0)), "0");
+        assert_eq!(text(&s, 4), "stat");
+        // A window lower down keeps nothing.
+        s.clear_scrollback();
+        s.set_scroll_region(1, 3);
+        for _ in 0..5 {
+            s.line_feed();
+        }
+        assert_eq!(s.scrollback_len(), 0);
+    }
+
     #[test]
     fn clear_screen_saves_to_scrollback() {
         let mut s = Screen::new(4, 3, 10);
@@ -789,9 +1046,7 @@ mod tests {
     #[test]
     fn insert_delete_chars() {
         let mut s = Screen::new(5, 1, 0);
-        for &b in b"abcde" {
-            s.put(b);
-        }
+        s.draw_text(0, 0, b"abcde", DEFAULT_FG, DEFAULT_BG);
         s.move_to(1, 0);
         s.delete_chars(2);
         assert_eq!(text(&s, 0), "ade");

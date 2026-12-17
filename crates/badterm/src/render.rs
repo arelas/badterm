@@ -429,8 +429,12 @@ impl Renderer {
                 let cursor_here = cursor_on && frame.cursor == Some((x, y));
                 // A VGA's ninth column repeats the eighth for the line-drawing
                 // glyphs, so their lines join up; otherwise it is background.
-                let extend = font.id == 0 && (0xC0..=0xDF).contains(&cell.ch)
-                    || font.id == badterm_core::viewdata::FONT && (0x80..=0xBF).contains(&cell.ch);
+                // The VGA does it by the code alone, in any font it is given,
+                // as SyncTERM does; the 8-bit machines' and the Amiga's fonts
+                // are not VGA fonts and have letters there.
+                let teletext = font.id == badterm_core::viewdata::FONT;
+                let extend = !teletext && !(32..=42).contains(&font.id) && (0xC0..=0xDF).contains(&cell.ch)
+                    || teletext && (0x80..=0xBF).contains(&cell.ch);
                 // Teletext double height: half the glyph, stretched.
                 let glyph_row = |gy: usize| match cell.flags & (flags::DOUBLE_TOP | flags::DOUBLE_BOTTOM) {
                     flags::DOUBLE_TOP => gy / 2,
@@ -2075,6 +2079,26 @@ mod tests {
         // 9-dot cells: 720 wide.
         r.set_layout(Font::vga_8x16(), 9, 80, 25);
         assert_eq!(r.native_width(), 720);
+    }
+
+    /// With 9-dot cells, lines join up in the code-page fonts too, and not
+    /// in the Amiga's.
+    #[test]
+    fn the_ninth_column_in_every_vga_font() {
+        let joined = |font: u8| {
+            let mut look = badterm_core::screen::Look::default();
+            look.fonts[0] = font;
+            let row = [Cell::new(0xC4, Color::Pc(7), Color::Pc(0))];
+            let rows: Vec<&[Cell]> = vec![&row];
+            let mut r = Renderer::new(Font::vga_8x16(), 1, 1);
+            r.set_layout(Font::vga_8x16(), 9, 1, 1);
+            r.draw(&Frame { look: &look, look_rows: 1, ..Frame::plain(rows, None, false) }, true, false);
+            let (px, w) = (r.pixels(), r.native_width());
+            let bg = px[8];
+            (0..16).any(|y| px[y * w + 7] != bg && px[y * w + 8] == px[y * w + 7])
+        };
+        assert!(joined(0) && joined(25) && joined(18), "CP437, CP866 and CP850 join");
+        assert!(!joined(42), "Topaz has a letter there");
     }
 
     #[test]

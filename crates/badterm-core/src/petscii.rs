@@ -22,10 +22,11 @@ pub const C128_COLS: usize = 80;
 pub const FONT_C128_UPPER: u8 = 34;
 pub const FONT_C128_LOWER: u8 = 35;
 
-/// The C64's 16 colors (the "Pepto" measurements).
+/// The C64's 16 colors: Pepto's newer measurements (pepto.de's "colorvic"),
+/// as SyncTERM has them; his older, darker ones were BadTerm's until 1.0.
 pub const PALETTE: [Rgb; 16] = [
-    0x000000, 0xFFFFFF, 0x68372B, 0x70A4B2, 0x6F3D86, 0x588D43, 0x352879, 0xB8C76F, 0x6F4F25, 0x433900, 0x9A6759,
-    0x444444, 0x6C6C6C, 0x9AD284, 0x6C5EB5, 0x959595,
+    0x000000, 0xFFFFFF, 0x813338, 0x75CEC8, 0x8E3C97, 0x56AC4D, 0x2E2C9B, 0xEDF171, 0x8E5029, 0x553800, 0xC46C71,
+    0x4A4A4A, 0x7B7B7B, 0xA9FF9F, 0x706DEB, 0xB2B2B2,
 ];
 /// The C128's 80-column colors, in the C64's order (RGBI, as on a CGA
 /// monitor): black, white, dark red, light cyan, light purple, dark
@@ -95,7 +96,8 @@ impl Petscii {
             }
             0x0E => s.look.fonts[0] = lower,
             0x8E => s.look.fonts[0] = upper,
-            0x11 => s.move_by(0, 1),
+            // Cursor down scrolls at the bottom, as on the C64.
+            0x11 => s.line_feed(),
             0x91 => s.move_by(0, -1),
             0x1D => right(s),
             0x9D => left(s),
@@ -106,10 +108,16 @@ impl Petscii {
                 s.erase_display(2);
                 s.move_to(0, 0);
             }
-            // DEL: back one, closing up the line.
+            // DEL: back one, closing up the line; at the start of a row,
+            // back to the end of the one above (rubbing out a line typed past
+            // the edge), as the C64 and icy_term do.
             0x14 => {
-                if s.cursor().0 > 0 {
+                let (x, y) = s.cursor();
+                if x > 0 {
                     s.move_by(-1, 0);
+                    s.delete_chars(1);
+                } else if y > 0 {
+                    s.move_to(s.cols() - 1, y - 1);
                     s.delete_chars(1);
                 }
             }
@@ -216,6 +224,24 @@ mod tests {
         assert_eq!((row[2].ch, row[2].fg), (0x01 | 0x80, color(2)));
         assert_eq!(s.row(1)[0].ch, 0x18);
         assert_eq!(s.cursor(), (1, 1));
+    }
+
+    /// The C64's screen editor: it wraps at once, cursor down scrolls, and
+    /// DEL at the start of a row goes back to the end of the one above.
+    #[test]
+    fn the_edges_of_the_screen() {
+        let (s, _) = run(&[b"TOP".as_slice(), &[0x11; 30]].concat());
+        assert!(s.row(0).iter().all(|c| c.ch == b' '), "scrolled away");
+        assert_eq!(s.cursor(), (3, 24));
+        let full = [b'A'; 40];
+        let (s, _) = run(&[&full[..], b"\x0dX"].concat());
+        assert_eq!((s.row(2)[0].ch, s.row(1)[0].ch), (0x18, b' '));
+        let (s, _) = run(&[&full[..], b"\x9d"].concat());
+        assert_eq!(s.cursor(), (39, 0));
+        let (s, _) = run(&[&full[..], b"\x14"].concat());
+        assert_eq!((s.cursor(), s.row(0)[39].ch, s.row(0)[38].ch), ((39, 0), b' ', 0x01));
+        let (s, _) = run(b"\x14");
+        assert_eq!(s.cursor(), (0, 0));
     }
 
     #[test]

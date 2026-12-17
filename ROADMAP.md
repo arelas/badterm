@@ -23,7 +23,8 @@ The next things to do, in order.
 - [x] Native window with pixel-exact CP437 VGA 8x16 font
 - [x] ANSI-BBS emulation: CUP/CUU/CUD/CUF/CUB, CNL/CPL, CHA/HPA/VPA, ED/EL/ECH,
       ICH/DCH/IL/DL, SU/SD, DECSTBM, SCP/RCP, DECSC/DECRC, IND/RI/NEL, RIS,
-      DSR/CPR, DECAWM, DECTCEM, OSC title, delayed last-column wrap
+      DSR/CPR, DECAWM, DECTCEM, OSC title; the wrap at the last column at once,
+      as CTerm (held as on a VT100 for RIPscrip, Unix hosts and `CSI = 4 h`)
 - [x] SGR: bold, faint, underline, blink, reverse, conceal; 16/256/24-bit color
 - [x] iCE colors (`CSI ?33h` and manual toggle), blinking text, blinking cursor
 - [x] Telnet: BINARY, ECHO, SGA, TTYPE, NAWS, RFC 1143-style loop prevention

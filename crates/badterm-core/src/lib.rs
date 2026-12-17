@@ -38,6 +38,7 @@ pub mod telnet;
 pub mod tls;
 pub mod transfer;
 pub mod transport;
+pub mod unicode;
 pub mod update;
 pub mod viewdata;
 pub mod xmodem;
