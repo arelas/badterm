@@ -909,16 +909,19 @@ mod tests {
             theme::set_current(bc);
             let look = theme::ui_look();
             let mut d = Directory::default();
-            d.merge(vec![
-                Entry {
-                    name: "Example BBS".into(),
-                    comment: "Runs Synchronet".into(),
-                    group: "Favorites".into(),
-                    ..Entry::from_address("bbs.example.org").unwrap()
-                },
-                Entry::from_address("ssh://secure.example.net:2222").unwrap(),
-                Entry::from_address("telnet://another.example.com:2323").unwrap(),
-            ]);
+            d.merge(
+                vec![
+                    Entry {
+                        name: "Example BBS".into(),
+                        comment: "Runs Synchronet".into(),
+                        group: "Favorites".into(),
+                        ..Entry::from_address("bbs.example.org").unwrap()
+                    },
+                    Entry::from_address("ssh://secure.example.net:2222").unwrap(),
+                    Entry::from_address("telnet://another.example.com:2323").unwrap(),
+                ],
+                false,
+            );
             d.offer_defaults();
             d.sort();
             let mut r = Renderer::new(Font::vga_8x16(), 80, 25);
@@ -1028,15 +1031,18 @@ mod tests {
             std::fs::write(path, out).unwrap();
         };
         let mut d = Directory::default();
-        d.merge(vec![
-            Entry {
-                name: "Example BBS".into(),
-                comment: "Runs Synchronet".into(),
-                ..Entry::from_address("bbs.example.org").unwrap()
-            },
-            Entry::from_address("ssh://secure.example.net:2222").unwrap(),
-            Entry::from_address("telnet://another.example.com:2323").unwrap(),
-        ]);
+        d.merge(
+            vec![
+                Entry {
+                    name: "Example BBS".into(),
+                    comment: "Runs Synchronet".into(),
+                    ..Entry::from_address("bbs.example.org").unwrap()
+                },
+                Entry::from_address("ssh://secure.example.net:2222").unwrap(),
+                Entry::from_address("telnet://another.example.com:2323").unwrap(),
+            ],
+            false,
+        );
         d.offer_defaults();
         d.sort();
         let mut r = Renderer::new(Font::vga_8x16(), 80, 25);
@@ -1320,12 +1326,15 @@ mod tests {
         };
         let mut d = Directory::default();
         d.offer_defaults();
-        d.merge(vec![
-            entry("Example BBS", "bbs.example.org", 12),
-            entry("Another Board", "another.example.com", 7),
-            entry("The Night Shift", "night.example.net", 31),
-            entry("Sysop's Corner", "corner.example.org", 2),
-        ]);
+        d.merge(
+            vec![
+                entry("Example BBS", "bbs.example.org", 12),
+                entry("Another Board", "another.example.com", 7),
+                entry("The Night Shift", "night.example.net", 31),
+                entry("Sysop's Corner", "corner.example.org", 2),
+            ],
+            false,
+        );
         let mut ui = DialerUi::new(dir.clone(), std::rc::Rc::new(crate::secrets::tests::Memory::default()));
         let mut r = Renderer::new(Font::vga_8x16(), 80, 25);
         for k in 0..48 {
@@ -1652,15 +1661,18 @@ mod tests {
         write_ppm(&mut r, &dir.join("terminal.ppm"));
 
         let mut d = Directory::default();
-        d.merge(vec![
-            Entry {
-                name: "Example BBS".into(),
-                comment: "Runs Synchronet".into(),
-                ..Entry::from_address("bbs.example.org").unwrap()
-            },
-            Entry::from_address("ssh://secure.example.net:2222").unwrap(),
-            Entry::from_address("telnet://another.example.com:2323").unwrap(),
-        ]);
+        d.merge(
+            vec![
+                Entry {
+                    name: "Example BBS".into(),
+                    comment: "Runs Synchronet".into(),
+                    ..Entry::from_address("bbs.example.org").unwrap()
+                },
+                Entry::from_address("ssh://secure.example.net:2222").unwrap(),
+                Entry::from_address("telnet://another.example.com:2323").unwrap(),
+            ],
+            false,
+        );
         d.offer_defaults();
         let mut over = badterm_core::Screen::new(80, 25, 0);
         for y in 0..25 {

@@ -103,12 +103,11 @@ pub fn load(path: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Save them, whole or not at all, for the user's eyes only: they are
+/// answers a caller typed.
 pub fn save(path: &Path, vars: &BTreeMap<String, String>) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let text: String = vars.iter().map(|(n, v)| format!("{n}={}\n", v.replace(['\r', '\n'], " "))).collect();
-    std::fs::write(path, text)
+    crate::files::write_private(path, text.as_bytes())
 }
 
 #[cfg(test)]

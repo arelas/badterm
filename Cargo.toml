@@ -24,7 +24,8 @@ log = "0.4"
 env_logger = "0.11"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-toml = "1.1"
+# Files keep the order they are written in.
+toml = { version = "1.1", features = ["preserve_order"] }
 csv = "1.4"
 russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
 tokio = { version = "1", features = ["rt", "sync", "macros", "time", "net", "io-util"] }

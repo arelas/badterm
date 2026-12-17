@@ -1,15 +1,25 @@
-//! The dialing directory: saved BBS entries, stored as TOML, with import and
-//! export in SyncTERM `.lst`, CSV, JSON and TOML formats.
+//! The dialing directory: saved BBS entries, stored as TOML (see
+//! [`store`]), with import and export in SyncTERM `.lst`, CSV, JSON and
+//! TOML formats (see [`lists`]).
 
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use toml::{Table, Value};
 
 use crate::ansi::Encoding;
+use crate::files;
+
+pub mod lists;
+pub mod store;
+mod syncterm;
+
+pub use lists::{Format, Imported, export, import};
+pub use store::DirectoryFile;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -67,7 +77,7 @@ impl Protocol {
             "raw" => Some(Protocol::Raw),
             "ssh" | "sshna" => Some(Protocol::Ssh),
             "rlogin" | "rloginreversed" => Some(Protocol::Rlogin),
-            "modem" | "dialup" | "serial" => Some(Protocol::Modem),
+            "modem" | "dialup" => Some(Protocol::Modem),
             _ => None,
         }
     }
@@ -79,9 +89,22 @@ impl fmt::Display for Protocol {
     }
 }
 
+/// What is in a file that this BadTerm has no place for: a newer one's
+/// settings, kept to be written back. A value it cannot read of a setting
+/// it knows is here too, and stands until the user chooses another.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Extra(pub Table);
+
+impl Eq for Extra {}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Entry {
+    /// What tells this entry from the others, whatever else of it changes:
+    /// two BadTerms change one file by it (see [`store`]).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub name: String,
     pub host: String,
     pub port: u16,
@@ -90,6 +113,26 @@ pub struct Entry {
     pub username: String,
     /// Stored in plain text, as in other BBS dialers.
     pub password: String,
+    /// The password of some other kind Alt-L sends after those two: the
+    /// system password a sysop is asked for.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub system_password: String,
+    /// The name SSH itself logs in with, on a BBS where that is the same for
+    /// everybody; `username` and `password` are then for the BBS's own
+    /// login, after it. Empty: `username` is SSH's.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ssh_user: String,
+    /// RLogin with the user name where the password goes, and the other way
+    /// round, as some BBSes have it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub rlogin_swap: bool,
+    /// Telnet's binary mode; off for a BBS that gets it wrong.
+    #[serde(skip_serializing_if = "is_true")]
+    pub telnet_binary: bool,
+    /// Ask for no telnet options until the BBS has asked for one: there may
+    /// be a mailer in front of it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub telnet_wait: bool,
     /// Answer the BBS's login prompts with `username` and `password`.
     #[serde(skip_serializing_if = "is_true")]
     pub auto_login: bool,
@@ -122,6 +165,10 @@ pub struct Entry {
     /// setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bell: Option<BellMode>,
+    /// Which music and sound of this system's plays; None follows the global
+    /// setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub music: Option<Music>,
     /// Start capturing the session to a file as soon as it connects.
     #[serde(skip_serializing_if = "is_false")]
     pub capture: bool,
@@ -157,6 +204,9 @@ pub struct Entry {
     /// The password is kept in the OS keychain rather than in `password`.
     #[serde(skip_serializing_if = "is_false")]
     pub keychain: bool,
+    /// And so is the system password.
+    #[serde(skip_serializing_if = "is_false")]
+    pub system_keychain: bool,
     /// Pinned entries sort ahead of the rest.
     #[serde(skip_serializing_if = "is_false")]
     pub pinned: bool,
@@ -164,11 +214,18 @@ pub struct Entry {
     pub added: Option<u64>,
     pub last_connected: Option<u64>,
     pub calls: u32,
+    /// What SyncTERM's list says of it that BadTerm has no setting for, or
+    /// only a near one, for a list that goes back there.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub syncterm: BTreeMap<String, String>,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 impl Default for Entry {
     fn default() -> Self {
         Entry {
+            id: String::new(),
             name: String::new(),
             host: String::new(),
             port: 23,
@@ -176,6 +233,11 @@ impl Default for Entry {
             encoding: Encoding::Cp437,
             username: String::new(),
             password: String::new(),
+            system_password: String::new(),
+            ssh_user: String::new(),
+            rlogin_swap: false,
+            telnet_binary: true,
+            telnet_wait: false,
             auto_login: true,
             term_type: "ANSI".into(),
             cols: 80,
@@ -186,6 +248,7 @@ impl Default for Entry {
             baud: 0,
             crt: None,
             bell: None,
+            music: None,
             capture: false,
             capture_file: String::new(),
             key_file: String::new(),
@@ -197,10 +260,13 @@ impl Default for Entry {
             macros: Vec::new(),
             comment: String::new(),
             keychain: false,
+            system_keychain: false,
             pinned: false,
             added: None,
             last_connected: None,
             calls: 0,
+            syncterm: BTreeMap::new(),
+            extra: Extra::default(),
         }
     }
 }
@@ -213,22 +279,37 @@ impl Entry {
         if SCREEN_MODES.contains(&mode) { mode } else { SCREEN_MODES[0] }
     }
 
-    /// Parse `telnet://host:port`, `ssh://user@host`, `host:port` or `host`
-    /// into an entry.
+    /// Parse `telnet://host:port`, `ssh://user:password@host`, `host:port`,
+    /// `host port` (as the telnet command has it) or `host` into an entry.
     pub fn from_address(addr: &str) -> Option<Entry> {
         let addr = addr.trim();
-        let (protocol, rest) = match addr.split_once("://") {
-            Some((scheme, rest)) => (Protocol::from_name(scheme)?, rest),
-            None => (Protocol::Telnet, addr),
+        let (protocol, rest, link) = match addr.split_once("://") {
+            // A link may go on after the host, with nothing for a terminal.
+            Some((scheme, rest)) => (Protocol::from_name(scheme)?, rest.split(['/', '?', '#']).next()?, true),
+            None => (Protocol::Telnet, addr.trim_end_matches('/'), false),
         };
-        let rest = rest.trim_end_matches('/');
-        let (username, rest) = match rest.rsplit_once('@') {
-            Some((user, host)) => (user.to_string(), host),
-            None => (String::new(), rest),
+        let (login, rest) = rest.rsplit_once('@').unwrap_or(("", rest));
+        let (username, password) = login.split_once(':').unwrap_or((login, ""));
+        let plain = |s: &str| if link { percent_decoded(s) } else { s.to_string() };
+        let spaced = || {
+            let mut words = rest.split_whitespace();
+            let (host, port) = (words.next()?, words.next()?.parse().ok()?);
+            words.next().is_none().then(|| (host.to_string(), Some(port)))
         };
-        let (host, port) = split_host_port(rest)?;
-        let port = port.unwrap_or(protocol.default_port());
-        Some(Entry { name: host.clone(), host, port, protocol, username, added: Some(now()), ..Entry::default() })
+        let (host, port) = if link { None } else { spaced() }.or_else(|| split_host_port(rest))?;
+        if port == Some(0) || host.is_empty() || host.contains(|c: char| c.is_whitespace() || "/?#@".contains(c)) {
+            return None;
+        }
+        Some(Entry {
+            name: host.clone(),
+            host,
+            port: port.unwrap_or(protocol.default_port()),
+            protocol,
+            username: plain(username),
+            password: plain(password),
+            added: Some(now()),
+            ..Entry::default()
+        })
     }
 
     pub fn address(&self) -> String {
@@ -245,11 +326,130 @@ impl Entry {
         self.host.eq_ignore_ascii_case(&other.host) && self.port == other.port && self.protocol == other.protocol
     }
 
+    /// Whether `new`, from a list, is this entry: the same account (or a
+    /// list that names none) on the same system, by the same name. A system
+    /// can be here twice, under two names or for two accounts.
+    fn is_also(&self, new: &Entry) -> bool {
+        let unnamed = |e: &Entry| e.name.trim().eq_ignore_ascii_case(&e.host);
+        self.same_system(new)
+            && (new.username.is_empty() || self.username.eq_ignore_ascii_case(&new.username))
+            && (unnamed(self) || unnamed(new) || same_name(&self.name, &new.name))
+    }
+
     /// Identifies the system (protocol, host and port), e.g. for remembering
     /// which default entries were already offered.
     pub fn system_id(&self) -> String {
         format!("{}://{}:{}", self.protocol.name().to_ascii_lowercase(), self.host.to_ascii_lowercase(), self.port)
     }
+}
+
+impl Entry {
+    /// An entry from a file. What this BadTerm cannot read of it is kept in
+    /// `extra`, and the rest is as it should be.
+    pub fn from_table(table: Table) -> Entry {
+        if let Ok(e) = Value::Table(table.clone()).try_into() {
+            return e;
+        }
+        let good = files::readable::<Entry>(&table);
+        let mut e: Entry = Value::Table(good.clone()).try_into().unwrap_or_default();
+        e.extra.0.extend(table.into_iter().filter(|(k, v)| good.get(k) != Some(v)));
+        e
+    }
+
+    /// And as it goes into one.
+    pub fn to_table(&self) -> Table {
+        // (Nothing in an entry is beyond TOML.)
+        Table::try_from(self).unwrap_or_default()
+    }
+
+    /// The text a newer BadTerm has for a setting this one cannot read:
+    /// `protocol = "websocket"`, say.
+    pub fn unread(&self, key: &str) -> Option<String> {
+        let value = self.extra.0.get(key)?;
+        Some(value.as_str().map_or_else(|| value.to_string(), String::from))
+    }
+
+    /// Forget what could not be read of the settings that have been chosen
+    /// here since they were as in `before`.
+    fn drop_chosen(&mut self, before: &Entry) {
+        if self.extra.0.is_empty() {
+            return;
+        }
+        let known = |e: &Entry| Entry { extra: Extra::default(), ..e.clone() }.to_table();
+        let (was, is) = (known(before), known(self));
+        self.extra.0.retain(|k, _| was.get(k) == is.get(k));
+    }
+
+    /// What the entry would be from a list of somebody else's. Where files
+    /// go on this computer, what is read from it and what runs on it are not
+    /// theirs to say, nor is what this BadTerm cannot judge.
+    pub(crate) fn without_own(&self) -> Entry {
+        // A font by its name is one the user has put in the fonts folder.
+        let by_name = !self.font_file.contains(['/', '\\', ':']) && !self.font_file.starts_with('.');
+        let mut syncterm = self.syncterm.clone();
+        syncterm.retain(|k, _| !syncterm::OWN_KEYS.contains(&k.as_str()));
+        Entry {
+            capture: false,
+            capture_file: String::new(),
+            download_dir: String::new(),
+            upload_dir: String::new(),
+            script: String::new(),
+            key_file: String::new(),
+            font_file: if by_name { self.font_file.clone() } else { String::new() },
+            macros: Vec::new(),
+            syncterm,
+            extra: Extra::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Take from `list`, the user's own, what [`Entry::without_own`] leaves
+    /// out and this entry has nothing for.
+    fn take_own(&mut self, list: &Entry) {
+        let fill = |to: &mut String, from: &String| {
+            if to.is_empty() {
+                to.clone_from(from);
+            }
+        };
+        self.capture |= list.capture;
+        fill(&mut self.capture_file, &list.capture_file);
+        fill(&mut self.download_dir, &list.download_dir);
+        fill(&mut self.upload_dir, &list.upload_dir);
+        fill(&mut self.script, &list.script);
+        fill(&mut self.key_file, &list.key_file);
+        fill(&mut self.font_file, &list.font_file);
+        if no_macros(&self.macros) {
+            self.macros.clone_from(&list.macros);
+        }
+    }
+}
+
+/// Two names of one entry: SyncTERM's list keeps the first 30 letters.
+fn same_name(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim().to_lowercase(), b.trim().to_lowercase());
+    a == b || syncterm::short_name(&a) == syncterm::short_name(&b)
+}
+
+/// An entry's id from what is in it: the same in every BadTerm that reads
+/// the same file from before entries had ids. `nth` tells two alike apart.
+fn id_of(e: &Entry, nth: usize) -> String {
+    hash(&format!("{}\n{}\n{}\n{nth}", e.name, e.system_id(), e.username))
+}
+
+/// An id for an entry added here: no other has it, or will.
+fn new_id(e: &Entry) -> String {
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let nth = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    hash(&format!("{}\n{nanos}\n{}\n{nth}", e.system_id(), std::process::id()))
+}
+
+/// FNV-1a, 64 bits: the same in every BadTerm, of every version and build
+/// (the web one has no cryptography in it, and needs none here).
+fn hash(text: &str) -> String {
+    let sum =
+        text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+    format!("{sum:016x}")
 }
 
 fn no_macros(m: &[String]) -> bool {
@@ -273,7 +473,8 @@ fn is_zero_u32(n: &u32) -> bool {
 }
 
 /// The baud rates an entry can emulate; 0 is no limit.
-pub const BAUD_RATES: [u32; 11] = [0, 300, 1200, 2400, 9600, 14400, 19200, 28800, 33600, 57600, 115200];
+pub const BAUD_RATES: [u32; 15] =
+    [0, 300, 600, 1200, 2400, 4800, 9600, 14400, 19200, 28800, 33600, 38400, 57600, 76800, 115200];
 
 fn is_80(n: &u16) -> bool {
     *n == 80
@@ -340,6 +541,38 @@ impl BellMode {
     }
 }
 
+/// Which sound to play (Alt-M): ANSI music, and SyncTERM's audio.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Music {
+    Off,
+    /// Music started by `ESC [ N` or `ESC [ |`.
+    #[default]
+    On,
+    /// Also `ESC [ M` without a parameter, which otherwise deletes a line.
+    All,
+}
+
+impl Music {
+    pub const ALL: [Music; 3] = [Music::Off, Music::On, Music::All];
+
+    pub fn next(self) -> Music {
+        match self {
+            Music::Off => Music::On,
+            Music::On => Music::All,
+            Music::All => Music::Off,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Music::Off => "BBS sound and music off",
+            Music::On => "BBS sound and music on",
+            Music::All => "BBS sound and music on, including ESC[M",
+        }
+    }
+}
+
 /// "Phosphor mode": the look of a CRT, drawn by the front end.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -387,6 +620,27 @@ pub fn default_entries() -> Vec<Entry> {
     }]
 }
 
+/// `%40` as `@`, and so on. Nothing typed for the user by a link can be a
+/// control character: no Enter, above all.
+fn percent_decoded(s: &str) -> String {
+    let (mut out, mut rest) = (Vec::new(), s.as_bytes());
+    while let Some((&b, after)) = rest.split_first() {
+        let code =
+            after.get(..2).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        match code.filter(|_| b == b'%') {
+            Some(c) => {
+                out.push(c);
+                rest = &after[2..];
+            }
+            None => {
+                out.push(b);
+                rest = after;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).chars().filter(|c| !c.is_control()).collect()
+}
+
 fn split_host_port(s: &str) -> Option<(String, Option<u16>)> {
     if s.is_empty() {
         return None;
@@ -408,41 +662,6 @@ fn split_host_port(s: &str) -> Option<(String, Option<u16>)> {
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format {
-    Toml,
-    Json,
-    /// Ours, or a list such as the Telnet BBS Guide's `bbslist.csv`.
-    Csv,
-    SyncTerm,
-    /// MagiTerm's `magiterm.ini`: SyncTERM's layout, but every entry SSH.
-    /// Import only.
-    MagiTerm,
-    /// EtherTerm's `dialdirectory.xml`. Import only.
-    EtherTerm,
-    /// NetRunner's binary `netrunner.phn`. Import only.
-    NetRunner,
-    /// Qodem's `fonebook.txt`. Import only.
-    Qodem,
-}
-
-impl Format {
-    pub fn from_path(path: &Path) -> Option<Format> {
-        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        match ext.as_str() {
-            "toml" => Some(Format::Toml),
-            "json" => Some(Format::Json),
-            "csv" => Some(Format::Csv),
-            "ini" if path.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("magiterm")) => Some(Format::MagiTerm),
-            "lst" | "ini" => Some(Format::SyncTerm),
-            "xml" => Some(Format::EtherTerm),
-            "phn" => Some(Format::NetRunner),
-            "txt" if path.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("fonebook")) => Some(Format::Qodem),
-            _ => None,
-        }
-    }
 }
 
 /// How the dialing directory is listed. Pinned entries always come first.
@@ -488,6 +707,10 @@ pub struct Directory {
     /// [`Entry::system_id`]), so one the user deleted does not come back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub defaults_offered: Vec<String>,
+    /// The file's version (see [`store::VERSION`]), and what else a newer
+    /// BadTerm says in it.
+    #[serde(flatten)]
+    pub extra: Extra,
     #[serde(default, rename = "entry")]
     pub entries: Vec<Entry>,
 }
@@ -506,23 +729,23 @@ impl Directory {
         groups
     }
 
-    /// Load the directory, returning an empty one if the file does not exist.
+    /// Read the directory, for a look at it; [`DirectoryFile`] is for
+    /// changing it. Empty if there is no file.
     pub fn load(path: &Path) -> Result<Directory> {
-        match fs::read_to_string(path) {
-            Ok(s) => toml::from_str(&s).with_context(|| format!("parsing {}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Directory::default()),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-        }
+        Ok(store::read(path)?.map(|f| f.directory).unwrap_or_default())
     }
 
-    /// Save atomically (write to a temporary file, then rename).
-    pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, toml::to_string_pretty(self)?)?;
-        fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+    /// Where the entry with this id is.
+    pub fn position(&self, id: &str) -> Option<usize> {
+        self.entries.iter().position(|e| e.id == id).filter(|_| !id.is_empty())
+    }
+
+    /// Add an entry. Its id.
+    pub fn add(&mut self, mut e: Entry) -> String {
+        e.id = new_id(&e);
+        let id = e.id.clone();
+        self.entries.push(e);
+        id
     }
 
     /// Pinned entries first, then by name.
@@ -573,7 +796,8 @@ impl Directory {
                 continue;
             }
             if !self.entries.iter().any(|x| x.same_system(&e)) {
-                self.entries.push(Entry { added: Some(now()), ..e });
+                // (Two BadTerms started at once add the same one.)
+                self.entries.push(Entry { id: id_of(&e, 0), added: Some(now()), ..e });
             }
             self.defaults_offered.push(id);
             changed = true;
@@ -584,513 +808,61 @@ impl Directory {
         changed
     }
 
-    /// Add entries that are not already present (same host, port and
-    /// protocol). Returns how many were added.
-    pub fn merge(&mut self, new: Vec<Entry>) -> usize {
-        let mut added = 0;
+    /// Add the entries of a list that are not here yet. `own`: the list is
+    /// the user's, so an entry that is here gets what it says about files
+    /// and scripts, where the entry has nothing.
+    pub fn merge(&mut self, new: Vec<Entry>, own: bool) -> Merged {
+        let mut done = Merged::default();
         for e in new {
-            if !self.entries.iter().any(|x| x.same_system(&e)) {
-                self.entries.push(e);
-                added += 1;
+            let Some(at) = self.entries.iter().position(|x| x.is_also(&e)) else {
+                done.added.push(self.add(e));
+                continue;
+            };
+            done.present.push(e.name.clone());
+            let before = self.entries[at].clone();
+            if own {
+                self.entries[at].take_own(&e);
+            }
+            if self.entries[at] != before {
+                done.changed.push(before);
             }
         }
         self.sort();
-        added
+        done
     }
-}
 
-/// Read entries from a file, choosing the format by extension (falling back
-/// to sniffing the content).
-pub fn import(path: &Path) -> Result<Vec<Entry>> {
-    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    // NetRunner's phone book is binary.
-    if bytes.starts_with(NETRUNNER_MAGIC) || Format::from_path(path) == Some(Format::NetRunner) {
-        return Ok(finish_import(from_netrunner(&bytes)?));
-    }
-    // SyncTERM lists from Windows may be in a legacy code page.
-    let text = match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => crate::cp437::decode(e.as_bytes()),
-    };
-    let text = text.trim_start_matches('\u{feff}');
-    let format = Format::from_path(path).or_else(|| sniff(text));
-    let entries = match format {
-        Some(Format::Toml) => toml::from_str::<Directory>(text)?.entries,
-        Some(Format::Json) => from_json(text)?,
-        Some(Format::Csv) => from_csv(text)?,
-        Some(Format::SyncTerm) => from_syncterm(text),
-        Some(Format::MagiTerm) => from_syncterm(text)
-            .into_iter()
-            .map(|mut e| {
-                if e.protocol == Protocol::Telnet {
-                    e.protocol = Protocol::Ssh;
-                    if e.port == Protocol::Telnet.default_port() {
-                        e.port = Protocol::Ssh.default_port();
-                    }
-                }
-                e
-            })
-            .collect(),
-        Some(Format::EtherTerm) => from_etherterm(text)?,
-        Some(Format::Qodem) => from_qodem(text),
-        // Read above, as bytes.
-        Some(Format::NetRunner) => unreachable!("NetRunner phone books are read before decoding"),
-        None => bail!("unrecognized dialing directory format: {}", path.display()),
-    };
-    Ok(finish_import(entries))
-}
-
-/// Write entries to a file in the format implied by its extension.
-pub fn export(path: &Path, entries: &[Entry]) -> Result<()> {
-    let Some(format) = Format::from_path(path) else {
-        bail!("use a .lst, .csv, .json or .toml file name to choose the export format");
-    };
-    let text = match format {
-        Format::Toml => toml::to_string_pretty(&Directory { entries: entries.to_vec(), ..Directory::default() })?,
-        Format::Json => serde_json::to_string_pretty(entries)?,
-        Format::Csv => to_csv(entries)?,
-        Format::SyncTerm => to_syncterm(entries),
-        Format::MagiTerm | Format::EtherTerm | Format::NetRunner | Format::Qodem => {
-            bail!("that format can be imported, not exported")
-        }
-    };
-    fs::write(path, text).with_context(|| format!("writing {}", path.display()))
-}
-
-fn sniff(text: &str) -> Option<Format> {
-    let t = text.trim_start();
-    if is_qodem(t) {
-        Some(Format::Qodem)
-    } else if t.starts_with('{') || t.starts_with('[') && t[1..].trim_start().starts_with('{') {
-        Some(Format::Json)
-    } else if t.starts_with("<?xml") || t.starts_with("<EtherTerm") {
-        Some(Format::EtherTerm)
-    } else if t.starts_with("[[entry]]") {
-        Some(Format::Toml)
-    } else if t.starts_with('[') {
-        Some(Format::SyncTerm)
-    } else if t.lines().next().is_some_and(|l| l.contains(',')) {
-        Some(Format::Csv)
-    } else {
-        None
-    }
-}
-
-fn from_json(text: &str) -> Result<Vec<Entry>> {
-    // Accept either a bare array or our directory object.
-    match serde_json::from_str::<Vec<Entry>>(text) {
-        Ok(v) => Ok(v),
-        Err(_) => Ok(serde_json::from_str::<Directory>(text)?.entries),
-    }
-}
-
-const CSV_HEADER: [&str; 8] = ["name", "host", "port", "protocol", "encoding", "username", "term_type", "comment"];
-
-fn to_csv(entries: &[Entry]) -> Result<String> {
-    let mut w = csv::Writer::from_writer(Vec::new());
-    w.write_record(CSV_HEADER)?;
-    for e in entries {
-        w.write_record([
-            e.name.as_str(),
-            &e.host,
-            &e.port.to_string(),
-            e.protocol.name(),
-            e.encoding.name(),
-            &e.username,
-            &e.term_type,
-            &e.comment,
-        ])?;
-    }
-    Ok(String::from_utf8(w.into_inner()?)?)
-}
-
-/// Parse CSV with a header row. Columns are matched by name, so files from
-/// spreadsheets or BBS lists with extra or reordered columns still import.
-fn from_csv(text: &str) -> Result<Vec<Entry>> {
-    let mut r = csv::ReaderBuilder::new().flexible(true).trim(csv::Trim::All).from_reader(text.as_bytes());
-    let headers: Vec<String> = r.headers()?.iter().map(|h| h.to_ascii_lowercase()).collect();
-    let col = |names: &[&str]| headers.iter().position(|h| names.contains(&h.as_str()));
-    let c_name = col(&["name", "bbs", "bbs name", "system", "bbsname"]);
-    let c_host = col(&["host", "address", "hostname", "telnet", "telnetaddress"]);
-    let c_port = col(&["port", "bbsport"]);
-    // The Telnet BBS Guide's list: an SSH port, the new-user login, and
-    // details worth keeping as the comment.
-    let c_ssh_port = col(&["sshport"]);
-    let c_new_login = col(&["newlogin"]);
-    let c_details: Vec<usize> = ["software", "location", "bbssysop"].iter().filter_map(|n| col(&[n])).collect();
-    let c_proto = col(&["protocol", "type", "connectiontype"]);
-    let c_enc = col(&["encoding", "charset"]);
-    let c_user = col(&["username", "user"]);
-    let c_tt = col(&["term_type", "terminal"]);
-    let c_comment = col(&["comment", "comments", "description", "notes"]);
-    let Some(c_host) = c_host else { bail!("CSV needs a 'host' or 'address' column") };
-
-    let mut out = Vec::new();
-    for rec in r.records() {
-        let rec = rec?;
-        let get = |c: Option<usize>| c.and_then(|c| rec.get(c)).unwrap_or("").to_string();
-        let mut e = match Entry::from_address(&get(Some(c_host))) {
-            Some(e) => e,
-            None => continue,
-        };
-        if let Some(p) = c_proto.and_then(|c| rec.get(c)).and_then(Protocol::from_name) {
-            if e.port == e.protocol.default_port() {
-                e.port = p.default_port();
+    /// Take back an import: what it added goes, and what it changed is as it
+    /// was. The entries that went.
+    pub fn unmerge(&mut self, done: &Merged) -> Vec<Entry> {
+        let added: HashSet<&String> = done.added.iter().collect();
+        let (gone, stay) = std::mem::take(&mut self.entries).into_iter().partition(|e| added.contains(&e.id));
+        self.entries = stay;
+        for before in &done.changed {
+            if let Some(at) = self.position(&before.id) {
+                self.entries[at] = before.clone();
             }
-            e.protocol = p;
         }
-        if let Ok(port) = get(c_port).parse() {
-            e.port = port;
-        } else if let Ok(port) = get(c_ssh_port).parse() {
-            // Only SSH: log in as the BBS's new-user name, as it says.
-            e.protocol = Protocol::Ssh;
-            e.port = port;
-            e.username = get(c_new_login);
-        }
-        let name = get(c_name);
-        if !name.is_empty() {
-            e.name = name;
-        }
-        if get(c_enc).to_ascii_lowercase().replace('-', "") == "utf8" {
-            e.encoding = Encoding::Utf8;
-        }
-        if c_user.is_some() {
-            e.username = get(c_user);
-        }
-        let tt = get(c_tt);
-        if !tt.is_empty() {
-            e.term_type = tt;
-        }
-        e.comment = get(c_comment);
-        if e.comment.is_empty() {
-            let details: Vec<String> = c_details.iter().map(|&c| get(Some(c))).filter(|d| !d.is_empty()).collect();
-            e.comment = details.join(", ");
-        }
-        out.push(e);
-    }
-    Ok(out)
-}
-
-/// Name imported entries that have none, and date them.
-fn finish_import(entries: Vec<Entry>) -> Vec<Entry> {
-    let stamp = now();
-    entries
-        .into_iter()
-        .filter(|e| !e.host.is_empty())
-        .map(|mut e| {
-            if e.name.is_empty() {
-                e.name = e.host.clone();
-            }
-            e.added.get_or_insert(stamp);
-            e
-        })
-        .collect()
-}
-
-/// The start of a NetRunner phone book: "NetRunner Phone Book" as a Pascal
-/// string.
-const NETRUNNER_MAGIC: &[u8] = b"\x14NetRunner Phone Book";
-
-/// Parse NetRunner's `netrunner.phn`: a header, then 200 fixed records of
-/// 362 bytes, made of Pascal strings (a length byte, then up to 40
-/// characters): the name, the address (`host` or `host:port`), user name
-/// and password, then the sysop and BBS software, kept as the comment.
-/// Unused records have no name or address.
-fn from_netrunner(data: &[u8]) -> Result<Vec<Entry>> {
-    const START: usize = 48;
-    const RECORD: usize = 362;
-    if !data.starts_with(NETRUNNER_MAGIC) {
-        bail!("not a NetRunner phone book");
-    }
-    let text = |r: &[u8], at: usize| -> String {
-        let len = (r[at] as usize).min(40);
-        crate::cp437::decode(&r[at + 1..at + 1 + len]).trim().to_string()
-    };
-    let mut out = Vec::new();
-    for r in data.get(START..).unwrap_or(&[]).as_chunks::<RECORD>().0 {
-        let (name, address) = (text(r, 0), text(r, 41));
-        let Some(mut e) = Entry::from_address(&address) else { continue };
-        if !name.is_empty() {
-            e.name = name;
-        }
-        e.username = text(r, 82);
-        e.password = text(r, 123);
-        let details: Vec<String> = [text(r, 320), text(r, 279)].into_iter().filter(|d| !d.is_empty()).collect();
-        e.comment = details.join(", ");
-        out.push(e);
-    }
-    Ok(out)
-}
-
-/// Parse EtherTerm's `dialdirectory.xml`: `<BBS name=".." ip=".."
-/// port=".." protocol="TELNET|ssh" login=".." password=".." font=".." />`.
-fn from_etherterm(text: &str) -> Result<Vec<Entry>> {
-    if !text.contains("<Phonebook") && !text.contains("<BBS") {
-        bail!("not an EtherTerm dialing directory");
-    }
-    let mut out = Vec::new();
-    for tag in text.split("<BBS").skip(1) {
-        let Some(end) = tag.find('>') else { continue };
-        let attrs = xml_attributes(&tag[..end]);
-        let get =
-            |k: &str| attrs.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str()).unwrap_or("");
-        let Some(mut e) = Entry::from_address(get("ip")) else { continue };
-        if let Some(p) = Protocol::from_name(get("protocol")) {
-            e.protocol = p;
-            e.port = p.default_port();
-        }
-        if let Ok(port) = get("port").parse() {
-            e.port = port;
-        }
-        e.name = get("name").trim().to_string();
-        e.username = get("login").to_string();
-        e.password = get("password").to_string();
-        let font = get("font").to_ascii_lowercase();
-        e.font = match () {
-            _ if font.contains("topaz") && font.contains("plus") => 40,
-            _ if font.contains("topaz") => 42,
-            _ if font.contains("microknight") && font.contains("plus") => 39,
-            _ if font.contains("microknight") => 41,
-            _ if font.contains("noodle") => 37,
-            _ if font.contains("sooul") || font.contains("mosoul") => 38,
-            _ => 0,
-        };
-        out.push(e);
-    }
-    Ok(out)
-}
-
-/// The `name="value"` pairs of an XML tag, with entities decoded.
-fn xml_attributes(tag: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut rest = tag;
-    while let Some(eq) = rest.find('=') {
-        let name = rest[..eq].trim().rsplit(char::is_whitespace).next().unwrap_or("").to_string();
-        let after = rest[eq + 1..].trim_start();
-        let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else { break };
-        let Some(close) = after[1..].find(quote) else { break };
-        out.push((name, xml_unescape(&after[1..1 + close])));
-        rest = &after[close + 2..];
-    }
-    out
-}
-
-fn xml_unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let Some(semi) = rest[amp..].find(';') else { break };
-        let entity = &rest[amp + 1..amp + semi];
-        let decoded = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ => entity
-                .strip_prefix("#x")
-                .and_then(|h| u32::from_str_radix(h, 16).ok())
-                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
-                .and_then(char::from_u32),
-        };
-        match decoded {
-            Some(c) => out.push(c),
-            None => out.push_str(&rest[amp..amp + semi + 1]),
-        }
-        rest = &rest[amp + semi + 1..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Parse a SyncTERM dialing directory (`syncterm.lst`): an INI file with one
-/// section per BBS.
-/// Qodem's phone book: `[entry]` sections of `key=value` lines, after a
-/// "# Qodem Phonebook" comment.
-fn is_qodem(text: &str) -> bool {
-    text.starts_with("# Qodem") || text.lines().take(20).any(|l| l.trim() == "[entry]") && text.contains("\nmethod=")
-}
-
-/// Parse Qodem's `fonebook.txt`. Its methods are TELNET, SSH, RLOGIN,
-/// SOCKET (raw TCP) and MODEM (the address is a phone number); LOCAL and
-/// CMDLINE entries run programs and are left out. Notes span lines, from
-/// `notes=<<<END` to `END`, and become the comment.
-fn from_qodem(text: &str) -> Vec<Entry> {
-    let mut out = Vec::new();
-    let mut cur: Option<Entry> = None;
-    let mut skip = false;
-    let mut notes: Option<Vec<String>> = None;
-    let finish = |e: Option<Entry>, skip: bool, out: &mut Vec<Entry>| {
-        if let Some(mut e) = e.filter(|_| !skip) {
-            if e.port == 0 {
-                e.port = e.protocol.default_port();
-            }
-            out.push(e);
-        }
-    };
-    for line in text.lines() {
-        if let Some(n) = notes.as_mut() {
-            if line == "END" {
-                let text = notes.take().unwrap_or_default().join(" ");
-                if let Some(e) = cur.as_mut() {
-                    e.comment = text.trim().to_string();
-                }
-            } else {
-                n.push(line.trim().to_string());
-            }
-            continue;
-        }
-        let line = line.trim();
-        if line == "[entry]" {
-            finish(cur.take(), skip, &mut out);
-            cur = Some(Entry { port: 0, ..Entry::default() });
-            skip = false;
-            continue;
-        }
-        let (Some(e), Some((key, value))) = (cur.as_mut(), line.split_once('=')) else { continue };
-        let value = value.trim();
-        match key {
-            "name" => e.name = value.to_string(),
-            "address" => e.host = value.to_string(),
-            "port" => e.port = value.parse().unwrap_or(0),
-            "username" => e.username = value.to_string(),
-            "password" => e.password = value.to_string(),
-            "method" => match value {
-                "TELNET" => e.protocol = Protocol::Telnet,
-                "SSH" => e.protocol = Protocol::Ssh,
-                "RLOGIN" => e.protocol = Protocol::Rlogin,
-                "SOCKET" => e.protocol = Protocol::Raw,
-                "MODEM" => e.protocol = Protocol::Modem,
-                _ => skip = true,
-            },
-            "emulation" => match value {
-                "AVATAR" => e.encoding = Encoding::Avatar,
-                "PETSCII" => e.encoding = Encoding::Petscii,
-                "ATASCII" => e.encoding = Encoding::Atascii,
-                "PRESTEL" => e.encoding = Encoding::Viewdata,
-                "BEEB" => e.encoding = Encoding::Mode7,
-                "L_UTF8" | "X_UTF8" => e.encoding = Encoding::Utf8,
-                _ => {}
-            },
-            "codepage" if value.eq_ignore_ascii_case("utf-8") => e.encoding = Encoding::Utf8,
-            "times_on" => e.calls = value.parse().unwrap_or(0),
-            "last_call" => e.last_connected = value.parse().ok().filter(|&t| t != 0),
-            "capture_filename" if !value.is_empty() => e.capture_file = value.to_string(),
-            "notes" if value == "<<<END" => notes = Some(Vec::new()),
-            _ => {}
-        }
-    }
-    finish(cur.take(), skip, &mut out);
-    out
-}
-
-/// SyncTERM's screen modes: a size, or a system with its own screen.
-fn syncterm_screen_mode(e: &mut Entry, value: &str) {
-    let v = value.to_ascii_lowercase();
-    if v.starts_with("c128") && v.contains("80") {
-        e.encoding = Encoding::C128;
-    } else if v.starts_with("c64") || v.starts_with("c128") {
-        e.encoding = Encoding::Petscii;
-    } else if v.starts_with("atari st") {
-        e.encoding = Encoding::Igs;
-    } else if v.starts_with("atari") {
-        e.encoding = Encoding::Atascii;
-    } else if v.starts_with("prestel") {
-        e.encoding = Encoding::Viewdata;
-    } else if v.contains("mode 7") {
-        e.encoding = Encoding::Mode7;
-    } else if let Some((c, r)) = v.split_whitespace().next().and_then(|s| s.split_once('x')) {
-        let mode = (c.parse().unwrap_or(0), r.trim_end_matches(|ch: char| !ch.is_ascii_digit()).parse().unwrap_or(0));
-        if SCREEN_MODES.contains(&mode) {
-            (e.cols, e.rows) = mode;
-        }
+        self.sort();
+        gone
     }
 }
 
-fn from_syncterm(text: &str) -> Vec<Entry> {
-    let mut out = Vec::new();
-    let mut cur: Option<Entry> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
-            continue;
-        }
-        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            out.extend(cur.take());
-            cur = Some(Entry { name: name.to_string(), port: 0, ..Entry::default() });
-            continue;
-        }
-        let (Some(e), Some((key, value))) = (cur.as_mut(), line.split_once('=')) else { continue };
-        let value = value.trim();
-        match key.trim().to_ascii_lowercase().as_str() {
-            "address" => e.host = value.to_string(),
-            "port" => e.port = value.parse().unwrap_or(0),
-            "connectiontype" => match Protocol::from_name(value) {
-                Some(p) => e.protocol = p,
-                None => log::warn!("{}: unsupported connection type {value}", e.name),
-            },
-            "username" => e.username = value.to_string(),
-            "password" => e.password = value.to_string(),
-            "comment" => e.comment = value.to_string(),
-            "totalcalls" => e.calls = value.parse().unwrap_or(0),
-            "added" => e.added = value.parse().ok(),
-            "lastconnected" => e.last_connected = value.parse().ok().filter(|&t| t != 0),
-            "screenmode" => syncterm_screen_mode(e, value),
-            _ => {}
-        }
-    }
-    out.extend(cur);
-    for e in &mut out {
-        // SyncTERM addresses may carry the port (host:port) or a URL scheme.
-        if let Some(parsed) = Entry::from_address(&e.host) {
-            if e.port == 0 && parsed.port != parsed.protocol.default_port() {
-                e.port = parsed.port;
-            }
-            e.host = parsed.host;
-        }
-        if e.port == 0 {
-            e.port = e.protocol.default_port();
-        }
-    }
-    out
-}
-
-fn to_syncterm(entries: &[Entry]) -> String {
-    let mut s = String::new();
-    for e in entries {
-        // Section names cannot contain brackets.
-        let name: String = e.name.chars().map(|c| if c == '[' || c == ']' { '_' } else { c }).collect();
-        s.push_str(&format!("[{name}]\n"));
-        s.push_str(&format!("\tAddress={}\n", e.host));
-        s.push_str(&format!("\tPort={}\n", e.port));
-        s.push_str(&format!("\tConnectionType={}\n", e.protocol.name()));
-        if let Some(t) = e.added {
-            s.push_str(&format!("\tAdded={t}\n"));
-        }
-        if let Some(t) = e.last_connected {
-            s.push_str(&format!("\tLastConnected={t}\n"));
-        }
-        s.push_str(&format!("\tTotalCalls={}\n", e.calls));
-        if !e.username.is_empty() {
-            s.push_str(&format!("\tUserName={}\n", e.username));
-        }
-        if !e.password.is_empty() {
-            s.push_str(&format!("\tPassword={}\n", e.password));
-        }
-        if !e.comment.is_empty() {
-            s.push_str(&format!("\tComment={}\n", e.comment));
-        }
-        s.push('\n');
-    }
-    s
+/// What came of an import.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Merged {
+    /// The ids of the entries that are new.
+    pub added: Vec<String>,
+    /// The names of those that were here already.
+    pub present: Vec<String>,
+    /// Those of them that got something from the list, as they were before.
+    pub changed: Vec<Entry>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample() -> Vec<Entry> {
+    pub(in crate::dialer) fn sample() -> Vec<Entry> {
         vec![
             Entry {
                 name: "Alpha BBS".into(),
@@ -1108,6 +880,16 @@ mod tests {
         ]
     }
 
+    /// Ids made from an entry are the same wherever they are made: these
+    /// are in files already.
+    #[test]
+    fn ids_are_the_same_everywhere() {
+        assert_eq!(hash(""), "cbf29ce484222325");
+        assert_eq!(hash("a"), "af63dc4c8601ec8c");
+        let e = Entry { name: "A".into(), host: "a.example".into(), ..Entry::default() };
+        assert_eq!(id_of(&e, 0), hash("A\ntelnet://a.example:23\n\n0"));
+    }
+
     #[test]
     fn parse_addresses() {
         let e = Entry::from_address("telnet://bbs.example.com:2323").unwrap();
@@ -1123,62 +905,9 @@ mod tests {
         assert!(Entry::from_address("host:notaport").is_none());
     }
 
-    #[test]
-    fn syncterm_round_trip() {
-        let text = to_syncterm(&sample());
-        let back = from_syncterm(&text);
-        assert_eq!(back.len(), 2);
-        assert_eq!(back[1].port, 2323);
-        assert_eq!(back[0].comment, "Has, commas");
-    }
-
-    #[test]
-    fn syncterm_real_world() {
-        let text = "[Some BBS]\n\tAddress=bbs.example.net:2300\n\tConnectionType=Telnet\n\tScreenMode=80x25\n\
-                    [Secure]\nAddress=s.example.net\nConnectionType=SSH\nPort=2222\n";
-        let v = from_syncterm(text);
-        assert_eq!((v[0].host.as_str(), v[0].port), ("bbs.example.net", 2300));
-        assert_eq!((v[1].protocol, v[1].port), (Protocol::Ssh, 2222));
-        // Screen modes, and systems with their own screens.
-        let text = "[A]\nAddress=a\nScreenMode=80x50\n[B]\nAddress=b\nScreenMode=C128 (80col)\n\
-                    [C]\nAddress=c\nScreenMode=C64\n[D]\nAddress=d\nScreenMode=132x37 (16:9)\n";
-        let v = from_syncterm(text);
-        assert_eq!((v[0].cols, v[0].rows), (80, 50));
-        assert_eq!((v[1].encoding, v[2].encoding), (Encoding::C128, Encoding::Petscii));
-        assert_eq!((v[3].cols, v[3].rows), (132, 37));
-    }
-
-    #[test]
-    fn csv_round_trip() {
-        let text = to_csv(&sample()).unwrap();
-        let back = from_csv(&text).unwrap();
-        assert_eq!(back[0].name, "Alpha BBS");
-        assert_eq!(back[0].comment, "Has, commas");
-        assert_eq!(back[1].port, 2323);
-    }
-
-    #[test]
-    fn csv_with_foreign_columns() {
-        let text = "BBS Name,Address,Sysop\nFoo,foo.example.com:2023,Bob\n";
-        let v = from_csv(text).unwrap();
-        assert_eq!((v[0].name.as_str(), v[0].port), ("Foo", 2023));
-    }
-
-    #[test]
-    fn toml_and_json_round_trip() {
-        let d = Directory { entries: sample(), defaults_offered: vec!["telnet://x:23".into()], ..Directory::default() };
-        let t = toml::to_string_pretty(&d).unwrap();
-        assert_eq!(toml::from_str::<Directory>(&t).unwrap(), d);
-        let j = serde_json::to_string(&d.entries).unwrap();
-        assert_eq!(from_json(&j).unwrap(), d.entries);
-    }
-
-    #[test]
-    fn merge_skips_duplicates() {
-        let mut d = Directory { entries: sample(), ..Directory::default() };
-        let added = d.merge(sample());
-        assert_eq!(added, 0);
-        assert_eq!(d.entries.len(), 2);
+    /// The entries of `d`, as the file would bring them back.
+    fn reread(d: &Directory) -> Directory {
+        Directory::from_table(d.to_toml().unwrap().parse().unwrap())
     }
 
     #[test]
@@ -1192,8 +921,7 @@ mod tests {
 
         // Deleting it sticks, including across a save and load.
         d.entries.remove(0);
-        let d: Directory = toml::from_str(&toml::to_string_pretty(&d).unwrap()).unwrap();
-        let mut d = d;
+        let mut d = reread(&d);
         assert!(!d.offer_defaults());
         assert_eq!(d.entries.len(), 2);
     }
@@ -1202,7 +930,7 @@ mod tests {
     fn new_fields_are_optional_in_toml() {
         let d: Directory = toml::from_str("[[entry]]\nname = \"A\"\nhost = \"a.example\"\n").unwrap();
         assert!(!d.entries[0].pinned && !d.entries[0].keychain && d.entries[0].key_file.is_empty());
-        let t = toml::to_string_pretty(&d).unwrap();
+        let t = d.to_toml().unwrap();
         assert!(!t.contains("pinned") && !t.contains("keychain") && !t.contains("key_file"), "{t}");
         assert!(d.entries[0].crt.is_none() && !t.contains("crt"), "{t}");
     }
@@ -1244,103 +972,132 @@ mod tests {
         assert_eq!(d.view(":2323"), [1]);
         assert!(d.view("nothing like it").is_empty());
 
-        let t = toml::to_string_pretty(&d).unwrap();
+        let t = d.to_toml().unwrap();
         assert!(t.contains("sort = \"last_called\""), "{t}");
-        assert_eq!(toml::from_str::<Directory>(&t).unwrap().sort, SortOrder::LastCalled);
+        assert_eq!(reread(&d).sort, SortOrder::LastCalled);
     }
 
     #[test]
-    fn telnet_bbs_guide_csv() {
-        let text = "bbsName, bbsSysop, newLogin, TelnetAddress, bbsPort, sshPort, WebAddress, location, Modem, software\n\
-                    13th Floor BBS,Hoy Brothers,new,13th.hoyvision.com,6400,,,\"Oak Ridge, TN, USA\",,\"Image BBS\"\n\
-                    3D Realms,,NEW,172.0.79.226,,,,\"Cotati, CA, USA\",,\"Synchronet\"\n\
-                    4 Wheel Ham BBS,w7jpj,NEW,bbs.4wheelham.com,,2222,,\"Littleton, CO, USA\",,\"Synchronet\"\n";
-        let v = from_csv(text).unwrap();
-        assert_eq!((v[0].name.as_str(), v[0].host.as_str(), v[0].port), ("13th Floor BBS", "13th.hoyvision.com", 6400));
-        assert_eq!(v[0].comment, "Image BBS, Oak Ridge, TN, USA, Hoy Brothers");
-        assert_eq!((v[1].protocol, v[1].port), (Protocol::Telnet, 23));
-        assert_eq!((v[2].protocol, v[2].port, v[2].username.as_str()), (Protocol::Ssh, 2222, "NEW"));
-    }
-
-    #[test]
-    fn etherterm_and_magiterm() {
-        let xml = r#"<?xml version="1.0" ?>
-<EtherTerm>
-    <Phonebook version="1.0">
-        <BBS name="Tom &amp; Jerry&#39;s" ip="bbs.example.org" port="6523" protocol="TELNET" login="" password="" font="vga8x16.bmp" keyMap="ANSI" />
-        <BBS name="Amiga Land (ssh)" ip="amiga.example.org" port="2222" protocol="ssh" login="guest" password="pw" font="topaz-a1200.bmp" keyMap="ANSI" />
-    </Phonebook>
-</EtherTerm>"#;
-        assert_eq!(sniff(xml), Some(Format::EtherTerm));
-        let v = from_etherterm(xml).unwrap();
-        assert_eq!(v[0].name, "Tom & Jerry's");
-        assert_eq!((v[0].protocol, v[0].port), (Protocol::Telnet, 6523));
-        assert_eq!((v[1].protocol, v[1].port, v[1].username.as_str(), v[1].font), (Protocol::Ssh, 2222, "guest", 42));
-
-        let dir = std::env::temp_dir().join(format!("badterm-magiterm-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("magiterm.ini");
-        std::fs::write(
-            &path,
-            "[A-Net Online]\naddress = mystic-anet.online \nport = 22 \n\n[After Hours]\naddress = ah-bbs.com\n",
-        )
-        .unwrap();
-        let v = import(&path).unwrap();
-        assert_eq!((v[0].protocol, v[0].port), (Protocol::Ssh, 22));
-        assert_eq!((v[1].protocol, v[1].port), (Protocol::Ssh, 22));
-        assert!(export(&dir.join("out.xml"), &v).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn netrunner_phone_book() {
-        let book = include_bytes!("../tests/data/netrunner.phn");
-        let v = from_netrunner(book).unwrap();
-        assert_eq!(v.len(), 2);
-        assert_eq!((v[0].name.as_str(), v[0].host.as_str(), v[0].port), ("The Vortex BBS", "vortexbbs.com", 23));
-        assert_eq!((v[0].username.as_str(), v[0].password.as_str()), ("User Here", "Password Here"));
-        assert_eq!(v[0].comment, "Enigma 1/2, Sysop Name Here");
-        assert_eq!((v[1].name.as_str(), v[1].host.as_str()), ("Another System", "another.com"));
-        assert!(from_netrunner(b"not a phone book").is_err());
-
-        // host:port in the address, as NetRunner takes it.
-        let mut edited = book.to_vec();
-        let at = 48 + 41;
-        let addr = b"bbs.example.org:2323";
-        edited[at] = addr.len() as u8;
-        edited[at + 1..at + 1 + addr.len()].copy_from_slice(addr);
-        let v = from_netrunner(&edited).unwrap();
-        assert_eq!((v[0].host.as_str(), v[0].port), ("bbs.example.org", 2323));
-    }
-
-    #[test]
-    fn imports_qodem() {
-        let text = "# Qodem Phonebook\n#\n\n[entry]\nname=The Vortex\naddress=vortexbbs.com\nport=\n\
-            username=guest\npassword=pw\nmethod=TELNET\nemulation=AVATAR\ncodepage=CP437\ntimes_on=7\n\
-            last_call=1700000000\nnotes=<<<END\nBest BBS\nin town\nEND\ncapture_filename=vortex.txt\n\n\
-            [entry]\nname=Local shell\naddress=\nmethod=LOCAL\n\n\
-            [entry]\nname=Dial-up\naddress=555-1234\nport=\nmethod=MODEM\nemulation=ANSI\n\n\
-            [entry]\nname=Secure\naddress=ssh.example.org\nport=2222\nmethod=SSH\nemulation=X_UTF8\n";
-        let dir = std::env::temp_dir().join(format!("badterm-qodem-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        // Found by its name, or by its content.
-        for name in ["fonebook.txt", "phonebook"] {
-            fs::write(dir.join(name), text).unwrap();
-            let v = import(&dir.join(name)).unwrap();
-            assert_eq!(v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["The Vortex", "Dial-up", "Secure"]);
-            let e = &v[0];
-            assert_eq!(
-                (e.host.as_str(), e.port, e.protocol, e.encoding),
-                ("vortexbbs.com", 23, Protocol::Telnet, Encoding::Avatar)
-            );
-            assert_eq!((e.username.as_str(), e.password.as_str(), e.calls), ("guest", "pw", 7));
-            assert_eq!((e.comment.as_str(), e.capture_file.as_str()), ("Best BBS in town", "vortex.txt"));
-            assert_eq!(
-                (v[1].protocol, v[1].host.as_str(), v[1].address()),
-                (Protocol::Modem, "555-1234", "555-1234".into())
-            );
-            assert_eq!((v[2].protocol, v[2].port, v[2].encoding), (Protocol::Ssh, 2222, Encoding::Utf8));
+    fn addresses_with_logins_paths_and_blanks() {
+        let login = |a: &str| Entry::from_address(a).map(|e| (e.username, e.password, e.host, e.port));
+        let s = String::from;
+        let bob = Some((s("bob"), s("secret"), s("bbs.example"), 2323));
+        // RFC 4248: telnet://<user>:<password>@<host>:<port>/
+        assert_eq!(login("telnet://bob:secret@bbs.example:2323"), bob);
+        assert_eq!(login("telnet://bob:secret@bbs.example:2323/"), bob);
+        assert_eq!(login("bob:secret@bbs.example:2323"), bob);
+        assert_eq!(
+            login("ssh://john%20doe:p%40ss%3Aw@[::1]:2222/x"),
+            Some((s("john doe"), s("p@ss:w"), s("::1"), 2222))
+        );
+        // What a link would have typed is never an Enter.
+        assert_eq!(login("telnet://a%0D%0Ab@h"), Some((s("ab"), s(""), s("h"), 23)));
+        // Typed, a per cent sign is one.
+        assert_eq!(login("a%20b@h"), Some((s("a%20b"), s(""), s("h"), 23)));
+        // Paths and the like after the host are nothing to a terminal.
+        for a in ["telnet://h:24/door", "telnet://h:24/?x=1", "telnet://h:24?x", "telnet://h:24#top", "h 24", " h  24 "]
+        {
+            assert_eq!(login(a), Some((s(""), s(""), s("h"), 24)), "{a}");
         }
-        let _ = fs::remove_dir_all(&dir);
+        for a in [
+            "telnet://h:0",
+            "h:0",
+            "h 0",
+            "h 24 25",
+            "a b",
+            "telnet://a b",
+            "h/door",
+            "telnet://",
+            "bob@",
+            "file:///etc",
+        ] {
+            assert_eq!(login(a), None, "{a}");
+        }
+    }
+
+    #[test]
+    fn toml_round_trip() {
+        let mut d = Directory { defaults_offered: vec!["telnet://x:23".into()], ..Directory::default() };
+        d.merge(sample(), false);
+        d.entries[0].syncterm.insert("ForceLCF".into(), "true".into());
+        assert_eq!(reread(&d).entries, d.entries);
+        assert_eq!(reread(&d).defaults_offered, d.defaults_offered);
+        let t = d.to_toml().unwrap();
+        assert!(t.starts_with("version = 1\n"), "{t}");
+        // The name comes first, for whoever reads the file.
+        assert!(t.find("name = ").unwrap() < t.find("calls = ").unwrap(), "{t}");
+    }
+
+    #[test]
+    fn one_board_twice_is_two_entries() {
+        let mut d = Directory { entries: sample(), ..Directory::default() };
+        assert_eq!(d.merge(sample(), false).added.len(), 0);
+        assert_eq!(d.entries.len(), 2);
+        let on = |name: &str, user: &str| Entry {
+            name: name.into(),
+            username: user.into(),
+            host: "bbs.example.org".into(),
+            ..Entry::default()
+        };
+        let mut d = Directory::default();
+        let two = vec![on("Me", "ryan"), on("Sysop", "sysop")];
+        assert_eq!(d.merge(two.clone(), false).added.len(), 2);
+        // An export of them, read again.
+        let again = d.merge(two, false);
+        assert_eq!((again.added.len(), again.present), (0, vec!["Me".to_string(), "Sysop".to_string()]));
+        // A list that names no account has the board, not a third one.
+        assert_eq!(d.merge(vec![on("Me", "")], false).added.len(), 0);
+        assert_eq!(d.merge(vec![on("bbs.example.org", "")], false).added.len(), 0);
+        // Two boards at one address, by their names.
+        assert_eq!(d.merge(vec![on("The Other BBS", "")], false).added.len(), 1);
+        // A name SyncTERM had no room for.
+        let long = "The Longest Name Of Any BBS Anywhere In The World";
+        assert_eq!(d.merge(vec![on(long, "")], false).added.len(), 1);
+        assert_eq!(d.merge(vec![on(&long[..30], "")], false).added.len(), 0);
+    }
+
+    #[test]
+    fn an_import_can_be_taken_back() {
+        let mut d = Directory::default();
+        d.merge(sample(), false);
+        let before = d.clone();
+        let mut list = sample();
+        list[1].script = "login.rhai".into();
+        list.push(Entry { name: "New".into(), host: "new.example".into(), ..Entry::default() });
+        let done = d.merge(list, true);
+        assert_eq!((done.added.len(), done.changed.len()), (1, 1));
+        assert_eq!(d.entries.iter().find(|e| e.name == "Beta").unwrap().script, "login.rhai");
+        let gone = d.unmerge(&done);
+        assert_eq!(gone.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["New"]);
+        assert_eq!(d, before);
+    }
+
+    /// What a newer BadTerm writes: a protocol, a setting and a whole table
+    /// this one does not know.
+    #[test]
+    fn a_newer_files_entries_stay_as_they_are() {
+        let text = "version = 3\nflavour = \"new\"\nsort = \"by_mood\"\n\n[[entry]]\nname = \"A\"\nhost = \"a.example\"\n\
+                    proxy = \"socks5://x\"\nbell = \"gong\"\ncalls = 7\n\n[[entry]]\nname = \"W\"\nhost = \"w.example\"\n\
+                    protocol = \"websocket\"\nencoding = \"holograms\"\nport = 99999\n\n[entry.tls]\npsk = \"k\"\n";
+        let t: Table = text.parse().unwrap();
+        let mut d = Directory::from_table(t.clone());
+        assert_eq!(d.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["A", "W"]);
+        assert_eq!((d.entries[0].calls, d.entries[0].bell), (7, None));
+        assert_eq!(d.entries[1].unread("protocol").as_deref(), Some("websocket"));
+        let back: Table = d.to_toml().unwrap().parse().unwrap();
+        for key in ["version", "flavour", "sort"] {
+            assert_eq!(back[key], t[key], "{key}");
+        }
+        for (i, e) in t["entry"].as_array().unwrap().iter().enumerate() {
+            for (k, v) in e.as_table().unwrap() {
+                assert_eq!(&back["entry"][i][k], v, "{k}");
+            }
+        }
+        // Until something else is chosen for one here.
+        let before = d.entries[1].clone();
+        d.entries[1].encoding = Encoding::Utf8;
+        d.entries[1].drop_chosen(&before);
+        let t = d.entries[1].to_table();
+        assert_eq!((t["encoding"].as_str(), t["protocol"].as_str()), (Some("utf8"), Some("websocket")));
     }
 }

@@ -666,16 +666,14 @@ impl ThemeFile {
         Ok(file)
     }
 
+    /// Save it, whole or not at all; a theme is for sharing.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         let header = "# A BadTerm color theme. Colors: black, blue, green, cyan, red, magenta,\n\
                       # brown, light gray, dark gray, light blue, light green, light cyan,\n\
                       # light red, light magenta, yellow, white. A theme may also bring\n\
                       # its own 16 colors for them: palette = [\"#RRGGBB\", ...], in that order.\n\n";
-        std::fs::write(path, format!("{header}{}", toml::to_string_pretty(self)?))
-            .with_context(|| format!("writing {}", path.display()))
+        let text = format!("{header}{}", toml::to_string_pretty(self)?);
+        badterm_core::files::write_shared(path, text.as_bytes()).with_context(|| format!("writing {}", path.display()))
     }
 }
 

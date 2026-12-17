@@ -47,6 +47,51 @@ impl CodePage {
     }
 }
 
+/// How the bytes a BBS sends read as text, as its screen shows them: what a
+/// script waits for and a text capture keeps are the words on the screen,
+/// whatever computer the BBS is for. See [`crate::ansi::Terminal::charset`].
+#[derive(Clone, Copy, Debug)]
+pub enum Charset {
+    Utf8,
+    /// A PC's characters: this code page, or CP437 for None.
+    Pc(Option<&'static CodePage>),
+    /// A Commodore's PETSCII, shown in this character set's screen codes.
+    Petscii(&'static CodePage),
+    /// An Atari's ATASCII, with its fonts' characters.
+    Atascii(&'static CodePage),
+}
+
+impl Charset {
+    /// A byte as the character it shows; None for one that does something
+    /// else (a color, a cursor movement, a line end), and for those of a
+    /// UTF-8 character, which the caller puts together.
+    pub fn char(self, b: u8) -> Option<char> {
+        match self {
+            Charset::Utf8 => (0x20..0x7F).contains(&b).then_some(b as char),
+            Charset::Pc(_) if b < 0x20 || b == 0x7F => None,
+            Charset::Pc(page) => Some(page.map_or_else(|| crate::cp437::to_unicode(b), |p| p.decode(b))),
+            Charset::Petscii(page) => crate::petscii::screen_code(b).map(|code| page.decode(code)),
+            Charset::Atascii(_) if matches!(b, 0x1B..=0x1F | 0x7D..=0x7F | 0x9B..=0x9F | 0xFD..=0xFF) => None,
+            Charset::Atascii(page) => Some(page.decode(b)),
+        }
+    }
+
+    /// Whether a byte ends a line: LF, or the C64's RETURN and the Atari's
+    /// EOL.
+    pub fn line_end(self, b: u8) -> bool {
+        match self {
+            Charset::Petscii(_) => b == 0x0D || b == 0x8D,
+            Charset::Atascii(_) => b == 0x9B,
+            _ => b == b'\n',
+        }
+    }
+
+    /// Whether ANSI's escape codes are the BBS's own and not its text.
+    pub fn ansi(self) -> bool {
+        matches!(self, Charset::Utf8 | Charset::Pc(_))
+    }
+}
+
 /// What the screen codes of the C64's and Atari's fonts (CTerm IDs 32-36)
 /// are, for copying their text; they are not for typing (see
 /// [`crate::petscii`] and [`crate::atascii`] for that).

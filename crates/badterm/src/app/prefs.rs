@@ -87,17 +87,21 @@ impl App {
     /// are only logged.
     pub(super) fn check_for_updates(&mut self) {
         let lately = self.update_checked.is_some_and(|at| at.elapsed() < UPDATE_CHECK_EVERY);
-        // One already found may be on its way: that one, then.
-        if !self.settings.check_updates || lately || self.update.is_some() {
+        // One already found may be on its way: that one, then. One only
+        // found may have a newer one by the next day.
+        let busy = self.update.as_ref().is_some_and(|(_, s)| !updater::waiting(s));
+        if !self.settings.check_updates || lately || busy {
             return;
         }
         self.update_checked = Some(Instant::now());
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let current = env!("CARGO_PKG_VERSION");
-            match badterm_core::update::latest(current) {
+            let install = updater::Install::find();
+            let file = |v: &str| install.as_ref().map(|i| i.file(v));
+            match badterm_core::update::latest(current, &file) {
                 Ok(r) if badterm_core::update::is_newer(&r.version, current) => {
-                    let _ = proxy.send_event(UserEvent::UpdateAvailable(r.version));
+                    let _ = proxy.send_event(UserEvent::UpdateAvailable(r.version, install));
                 }
                 Ok(_) => log::info!("BadTerm is up to date"),
                 Err(e) => log::warn!("checking for updates: {e:#}"),
@@ -112,6 +116,14 @@ impl App {
         match state {
             updater::State::Available | updater::State::Failed(_) => {
                 let Some(install) = self.install.clone() else { return };
+                // Windows's installer would close them, unasked, in a call
+                // or not.
+                if matches!(install, updater::Install::Setup { .. })
+                    && !updater::others_running(&self.paths.update).is_empty()
+                {
+                    *state = updater::State::Failed("close the other BadTerm windows first".into());
+                    return;
+                }
                 *state = updater::State::Getting(0);
                 let (version, dir, proxy) =
                     (version.clone(), updater::work_dir(&self.paths.update), self.proxy.clone());
@@ -154,9 +166,7 @@ impl App {
         ui::metal::set_art(self.settings.art);
         self.idle_screen = idle_screen();
         self.apply_sound();
-        if let Err(e) = self.settings.save(&self.paths.settings) {
-            log::warn!("saving settings: {e:#}");
-        }
+        self.save_settings();
     }
 
     /// The sound settings, put into effect in every call.
@@ -165,18 +175,18 @@ impl App {
         if self.player.set_volume(self.settings.volume) {
             self.player.bell();
         }
-        for t in &mut self.tabs {
-            if self.settings.music == Music::Off {
-                self.player.stop(t.id);
+        for t in 0..self.tabs.len() {
+            let music = self.music(t);
+            let tab = &mut self.tabs[t];
+            if music == Music::Off {
+                self.player.stop(tab.id);
             }
-            self.settings.sound_for(&mut t.session.term);
+            Settings::sound_for(music, &mut tab.session.term);
         }
     }
 
     pub(super) fn settings_changed(&mut self, msg: impl Into<String>) {
-        if let Err(e) = self.settings.save(&self.paths.settings) {
-            log::warn!("saving settings: {e:#}");
-        }
+        self.save_settings();
         self.notify(msg);
     }
 

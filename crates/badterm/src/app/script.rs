@@ -53,7 +53,7 @@ impl App {
             && let Some(tap) = tab.session.tap.as_mut()
             && !tap.is_empty()
         {
-            script.feed(&std::mem::take(tap));
+            script.feed(&std::mem::take(tap), tab.session.term.charset());
         }
     }
 
@@ -73,10 +73,11 @@ impl App {
                 FromScript::Notify(msg) => self.notify_from(t, msg),
                 FromScript::WantScreen => {
                     if let Some(script) = &tab.script {
+                        // As Alt-S saves it: in the board's own characters.
                         let sc = &tab.session.term.screen;
-                        let rows: Vec<String> =
-                            (0..sc.rows()).map(|y| Screen::row_text(sc.row(y)).trim_end().to_string()).collect();
-                        script.screen(rows.join("\n"));
+                        let rows: Vec<&[Cell]> = (0..sc.rows()).map(|y| sc.row(y)).collect();
+                        let text = export::text_in(&rows, tab.session.term.text_codepage());
+                        script.screen(text.trim_end_matches('\n').to_string());
                     }
                 }
                 // The tab goes with its call (as Alt-H): nothing more to do.

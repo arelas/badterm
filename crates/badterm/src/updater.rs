@@ -73,6 +73,14 @@ impl Install {
         }
         let exe = std::env::current_exe().ok()?;
         let exe = exe.canonicalize().unwrap_or(exe);
+        // Another window has put a new version where this one was: Linux
+        // then says the file is " (deleted)". Its place is the same.
+        #[cfg(target_os = "linux")]
+        let exe = {
+            use std::os::unix::ffi::OsStrExt;
+            let bytes = exe.as_os_str().as_bytes();
+            PathBuf::from(OsStr::from_bytes(bytes.strip_suffix(b" (deleted)").unwrap_or(bytes)))
+        };
         #[cfg(target_os = "linux")]
         return find_linux(&exe, std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"));
         #[cfg(target_os = "macos")]
@@ -84,7 +92,7 @@ impl Install {
     }
 
     /// The release's file for it.
-    fn file(&self, version: &str) -> String {
+    pub fn file(&self, version: &str) -> String {
         let kind = match self {
             Install::AppImage(_) => "linux-x64.AppImage",
             Install::Program(_) if cfg!(windows) => "windows-x64.zip",
@@ -113,7 +121,7 @@ impl Install {
             }
         })?;
         tell(State::Installing);
-        let next = self.put(&file, dir)?;
+        let next = self.put(&file, dir, version)?;
         // The installer is still needed.
         if matches!(next, Next::Start(_)) {
             let _ = std::fs::remove_dir_all(dir);
@@ -122,10 +130,13 @@ impl Install {
     }
 
     /// Put the package `file` in place; `dir` is there to work in.
-    fn put(&self, file: &Path, dir: &Path) -> Result<Next> {
+    fn put(&self, file: &Path, dir: &Path, version: &str) -> Result<Next> {
+        // A new one tried first where a program can need more of the
+        // system than the one before (a newer glibc).
+        let trial = cfg!(target_os = "linux").then_some(version);
         match self {
             Install::AppImage(old) => {
-                swap_file(file, old)?;
+                swap_file(file, old, trial)?;
                 Ok(Next::Start(vec![path(old)]))
             }
             Install::Program(old) => {
@@ -139,7 +150,7 @@ impl Install {
                     .find(|p| p.is_file())
                     .ok_or_else(|| anyhow!("no {name} in the package"))?;
                 same_signer(&new, old)?;
-                swap_file(&new, old)?;
+                swap_file(&new, old, trial)?;
                 Ok(Next::Start(vec![path(old)]))
             }
             Install::Deb | Install::Rpm => {
@@ -179,10 +190,28 @@ impl Next {
     pub fn go(&self) {
         let (Next::Start(args) | Next::Install(args)) = self;
         log::info!("starting {}", args[0]);
-        if let Err(e) = Command::new(&args[0]).args(&args[1..]).spawn() {
+        let mut command = Command::new(&args[0]);
+        command.args(&args[1..]);
+        // Should Setup fail, or the administrator's permission be refused,
+        // BadTerm comes back as it was: it has closed for nothing otherwise.
+        #[cfg(windows)]
+        if let (Next::Install(_), Ok(exe)) = (self, std::env::current_exe()) {
+            use std::os::windows::process::CommandExt;
+            command = Command::new(system32("cmd.exe"));
+            hidden(command.raw_arg(relaunch_after(args, &exe)));
+        }
+        if let Err(e) = command.spawn() {
             log::error!("starting {}: {e}", args[0]);
         }
     }
+}
+
+/// `cmd`'s arguments to run the installer and, if it fails, `exe` again.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn relaunch_after(args: &[String], exe: &Path) -> String {
+    let quoted = |s: &str| if s.contains(' ') { format!("\"{s}\"") } else { s.to_string() };
+    let setup: Vec<String> = args.iter().map(|a| quoted(a)).collect();
+    format!("/d /s /c \"{} || start \"\" \"{}\"\"", setup.join(" "), exe.display())
 }
 
 /// The folder in `dir` this BadTerm gets updates into. Another one that is
@@ -191,11 +220,44 @@ pub fn work_dir(dir: &Path) -> PathBuf {
     dir.join(std::process::id().to_string())
 }
 
-/// Clear up after updates of days gone by, as BadTerm starts.
+/// Held while BadTerm runs: whether others are running is known by them.
+pub struct Running {
+    _held: Option<std::fs::File>,
+}
+
+/// Say that this BadTerm runs, for as long as the value is kept.
+pub fn running(dir: &Path) -> Running {
+    let path = dir.join(format!("{}.running", std::process::id()));
+    let file = badterm_core::files::make_private_dir(dir).and_then(|()| std::fs::File::create(&path));
+    Running { _held: file.ok().filter(|f| f.try_lock().is_ok()) }
+}
+
+/// The ids of the other BadTerms running, by their marks in `dir`; a mark
+/// nobody holds any more is cleared away.
+pub fn others_running(dir: &Path) -> Vec<String> {
+    let me = std::process::id().to_string();
+    let mut others = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name.strip_suffix(".running").filter(|p| *p != me) else { continue };
+        match std::fs::File::open(e.path()).map(|f| f.try_lock()) {
+            Ok(Err(std::fs::TryLockError::WouldBlock)) => others.push(pid.to_string()),
+            _ => {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    others
+}
+
+/// Clear up after updates of days gone by, as BadTerm starts. A folder of a
+/// BadTerm still running (an installer waiting for it to close) stays.
 pub fn clean_up(dir: &Path) {
+    let alive = others_running(dir);
     let old = |e: &std::fs::DirEntry| {
         let age = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-        age.is_some_and(|a| a > std::time::Duration::from_secs(24 * 60 * 60))
+        let theirs = alive.iter().any(|pid| e.file_name() == pid.as_str());
+        !theirs && e.path().is_dir() && age.is_some_and(|a| a > std::time::Duration::from_secs(24 * 60 * 60))
     };
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(old) {
         let _ = std::fs::remove_dir_all(e.path());
@@ -212,19 +274,67 @@ fn beside(file: &Path, what: &str) -> PathBuf {
     file.with_file_name(format!(".{name}.{what}"))
 }
 
-/// Put the program `new` where `old` is, with its permissions. Should
-/// anything fail, `old` is still there.
-fn swap_file(new: &Path, old: &Path) -> Result<()> {
-    let part = beside(old, "new");
+/// Put the program `new` where `old` is, with its permissions; with a
+/// `version`, only once it has run and said it is that one. Should anything
+/// fail, `old` is still there.
+fn swap_file(new: &Path, old: &Path, version: Option<&str>) -> Result<()> {
+    // (Two BadTerms updating at once each have their own.)
+    let part = beside(old, &format!("new-{}", std::process::id()));
     let copied = std::fs::copy(new, &part)
         .and_then(|_| std::fs::set_permissions(&part, std::fs::metadata(old)?.permissions()))
         .and_then(|_| std::fs::File::options().append(true).open(&part)?.sync_all())
         .with_context(|| format!("writing beside {}", old.display()));
-    let swapped = copied.and_then(|_| swap(&part, old));
+    let tried = copied.and_then(|_| version.map_or(Ok(()), |v| trial(&part, v)));
+    let swapped = tried.and_then(|_| swap(&part, old));
     if swapped.is_err() {
         let _ = std::fs::remove_file(&part);
     }
     swapped
+}
+
+/// Run a new program before it takes the old one's place: one that cannot
+/// start here (it wants a newer system, say) would leave nothing that could
+/// update it again.
+fn trial(program: &Path, version: &str) -> Result<()> {
+    let start = || {
+        hidden(Command::new(program).arg("--version"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+    };
+    // Just written: another thread's program starting at that moment can
+    // hold it open for writing ("text file busy") for an instant.
+    let mut child = start();
+    for _ in 0..10 {
+        match &child {
+            Err(e) if e.raw_os_error() == Some(26) && cfg!(unix) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                child = start();
+            }
+            _ => break,
+        }
+    }
+    let mut child = child.context("trying the new version")?;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if std::time::Instant::now() > until => {
+                let _ = child.kill();
+                bail!("the new version did not start");
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    };
+    let mut said = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        std::io::Read::read_to_string(&mut out, &mut said)?;
+    }
+    if !status.success() || said.trim() != format!("badterm {version}") {
+        bail!("the new version does not start on this computer");
+    }
+    Ok(())
 }
 
 /// Put `new` where `old` is. A running program can be moved away on every
@@ -323,9 +433,12 @@ fn find_linux(exe: &Path, appimage: Option<std::ffi::OsString>, appdir: Option<s
             let out = Command::new(tool).arg(flag).arg(exe).output();
             out.is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"badterm"))
         };
+        // Fedora Atomic and its kin: /usr cannot be written, packages are
+        // layered by the system's own tool.
+        let atomic = Path::new("/run/ostree-booted").exists();
         return match on_path("pkexec") {
             true if owns("dpkg", "-S") => Some(Install::Deb),
-            true if owns("rpm", "-qf") => Some(Install::Rpm),
+            true if !atomic && owns("rpm", "-qf") => Some(Install::Rpm),
             _ => None,
         };
     }
@@ -416,6 +529,12 @@ fn path(p: &Path) -> String {
 
 /// The line about a newer version, for the dialing directory: one, quiet,
 /// and only there. And whether U does something.
+/// Whether an update found is only waiting for the user: a newer one found
+/// later can take its place.
+pub fn waiting(state: &State) -> bool {
+    matches!(state, State::Available | State::Failed(_))
+}
+
 pub fn line(version: &str, state: &State, can: bool) -> (String, bool) {
     match state {
         State::Available if can => (format!("BadTerm {version} is available: U updates"), true),
@@ -435,6 +554,42 @@ pub fn line(version: &str, state: &State, can: bool) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another BadTerm open: U on Windows says so rather than have the
+    /// installer close it, and its waiting installer is not cleared away.
+    #[test]
+    fn other_badterms_are_known_and_their_files_kept() {
+        let dir = Dir::new("running");
+        let _me = running(&dir.0);
+        assert!(others_running(&dir.0).is_empty());
+        // One that is running (here, a lock held), and one that has gone.
+        let theirs = std::fs::File::create(dir.0.join("4242.running")).unwrap();
+        theirs.lock().unwrap();
+        dir.file("4343.running", "");
+        assert_eq!(others_running(&dir.0), ["4242"]);
+        assert!(!dir.0.join("4343.running").exists());
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 60 * 60);
+        for folder in ["4242", "4343"] {
+            let f = dir.file(&format!("{folder}/badterm-setup.exe"), "x");
+            std::fs::File::open(f.parent().unwrap()).unwrap().set_modified(long_ago).unwrap();
+        }
+        clean_up(&dir.0);
+        assert!(dir.0.join("4242/badterm-setup.exe").exists() && !dir.0.join("4343").exists());
+        drop(theirs);
+        assert!(others_running(&dir.0).is_empty());
+    }
+
+    /// Windows: Setup, and BadTerm again if it fails or is refused.
+    #[test]
+    fn a_failed_install_starts_badterm_again() {
+        let args = ["C:\\Users\\Jo Doe\\update\\1\\badterm-v1.0.1-windows-x64-setup.exe", "/SILENT", "/RELAUNCH=1"];
+        let line = relaunch_after(&args.map(String::from), Path::new("C:\\Program Files\\BadTerm\\badterm.exe"));
+        assert_eq!(
+            line,
+            "/d /s /c \"\"C:\\Users\\Jo Doe\\update\\1\\badterm-v1.0.1-windows-x64-setup.exe\" /SILENT /RELAUNCH=1 || \
+             start \"\" \"C:\\Program Files\\BadTerm\\badterm.exe\"\""
+        );
+    }
 
     struct Dir(PathBuf);
 
@@ -478,15 +633,15 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o751)).unwrap();
-            swap_file(&new, &old).unwrap();
+            swap_file(&new, &old, None).unwrap();
             assert_eq!(std::fs::metadata(&old).unwrap().permissions().mode() & 0o777, 0o751);
         }
         #[cfg(not(unix))]
-        swap_file(&new, &old).unwrap();
+        swap_file(&new, &old, None).unwrap();
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "new");
         assert_eq!(d.list("bin"), ["badterm"], "nothing left beside it");
         // What cannot be read changes nothing.
-        assert!(swap_file(&d.0.join("missing"), &old).is_err());
+        assert!(swap_file(&d.0.join("missing"), &old, None).is_err());
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "new");
         assert_eq!(d.list("bin"), ["badterm"]);
         // Nor does a second half that fails (here, nothing to move in).
@@ -497,6 +652,30 @@ mod tests {
         assert_eq!(d.list("Apps"), ["BadTerm.app"]);
     }
 
+    /// A new version that does not start, or says it is another, is not
+    /// put in place.
+    #[test]
+    #[cfg(unix)]
+    fn a_new_version_must_run_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = Dir::new("trial");
+        let old = d.file("bin/badterm", "#!/bin/sh\necho badterm 1.0.0\n");
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (script, ok) in [
+            ("#!/bin/sh\necho badterm 1.0.1\n", true),
+            ("#!/bin/sh\nexit 1\n", false),
+            ("#!/bin/sh\necho badterm 1.0.2\n", false),
+            ("not a program", false),
+        ] {
+            let new = d.file("new", script);
+            let before = std::fs::read_to_string(&old).unwrap();
+            assert_eq!(swap_file(&new, &old, Some("1.0.1")).is_ok(), ok, "{script}");
+            let want = if ok { script.to_string() } else { before };
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), want);
+            assert_eq!(d.list("bin"), ["badterm"], "nothing left beside it");
+        }
+    }
+
     /// The package of this system's plain program, made as CI makes it.
     #[test]
     #[cfg(any(target_os = "linux", windows))]
@@ -504,23 +683,31 @@ mod tests {
         let d = Dir::new("package");
         let exe = if cfg!(windows) { "badterm.exe" } else { "badterm" };
         let name = "badterm-v9.8.7-x64";
-        d.file(&format!("dist/{name}/{exe}"), "the new one");
+        // On Linux it is run before it is put in place: a program, then.
+        let new = if cfg!(windows) { "the new one" } else { "#!/bin/sh\necho badterm 9.8.7\n" };
+        let program = d.file(&format!("dist/{name}/{exe}"), new);
+        #[cfg(unix)]
+        std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        #[cfg(not(unix))]
+        let _ = program;
         d.file(&format!("dist/{name}/README.md"), "words");
         let file = d.0.join(if cfg!(windows) { "p.zip" } else { "p.tar.gz" });
         let tar = if cfg!(windows) { system32("tar.exe") } else { "tar".into() };
         // -a: the kind of file its name says.
         run(Command::new(tar).arg("-acf").arg(&file).arg("-C").arg(d.0.join("dist")).arg(name)).unwrap();
         let old = d.file(&format!("bin/{exe}"), "the old one");
+        #[cfg(unix)]
+        std::fs::set_permissions(&old, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let work = d.0.join("work");
         std::fs::create_dir_all(&work).unwrap();
-        let next = Install::Program(old.clone()).put(&file, &work).unwrap();
-        assert_eq!(std::fs::read_to_string(&old).unwrap(), "the new one");
+        let next = Install::Program(old.clone()).put(&file, &work, "9.8.7").unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), new);
         assert_eq!(next, Next::Start(vec![path(&old)]));
         // One with no program in it changes nothing.
         let work = d.0.join("work2");
         std::fs::create_dir_all(&work).unwrap();
-        assert!(Install::Program(old.clone()).put(&old, &work).is_err());
-        assert_eq!(std::fs::read_to_string(&old).unwrap(), "the new one");
+        assert!(Install::Program(old.clone()).put(&old, &work, "9.8.7").is_err());
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), new);
     }
 
     /// A disk image like a release's, and an app to replace with it.
@@ -546,7 +733,7 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         let exe = old.join("Contents/MacOS/badterm");
         assert_eq!(find_mac(&exe), Some(Install::App(old.clone())));
-        Install::App(old.clone()).put(&file, &work).unwrap();
+        Install::App(old.clone()).put(&file, &work, "9.8.7").unwrap();
         assert_eq!(Command::new(&exe).output().unwrap().stdout, b"new\n");
         assert_eq!(d.list("Applications"), ["BadTerm.app"]);
         assert!(d.list("work/image").is_empty(), "the image is put away");
@@ -554,7 +741,7 @@ mod tests {
         d.file("image/BadTerm.app/Contents/MacOS/badterm", "#!/bin/sh\necho bad\n");
         std::fs::remove_file(&file).unwrap();
         run(Command::new("/usr/bin/hdiutil").args(make).arg(d.0.join("image")).arg(&file)).unwrap();
-        assert!(Install::App(old.clone()).put(&file, &work).is_err());
+        assert!(Install::App(old.clone()).put(&file, &work, "9.8.7").is_err());
         assert_eq!(Command::new(&exe).output().unwrap().stdout, b"new\n");
     }
 

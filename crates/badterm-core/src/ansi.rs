@@ -438,6 +438,21 @@ impl Terminal {
         }
     }
 
+    /// How the bytes the BBS sends read as text, for scripts and text
+    /// captures (copying reads the screen: [`Terminal::text_codepage`]).
+    pub fn charset(&self) -> crate::codepage::Charset {
+        use crate::codepage::{Charset, screen_codes};
+        let font = self.screen.look.fonts[0];
+        match self.encoding {
+            Encoding::Utf8 => Charset::Utf8,
+            Encoding::Petscii | Encoding::C128 => {
+                screen_codes(font).or(screen_codes(32)).map_or(Charset::Pc(None), Charset::Petscii)
+            }
+            Encoding::Atascii => screen_codes(36).map_or(Charset::Pc(None), Charset::Atascii),
+            _ => Charset::Pc(self.codepage()),
+        }
+    }
+
     /// Text typed or pasted, as the BBS expects its bytes.
     pub fn encode_text(&self, text: &str) -> Vec<u8> {
         match self.codepage() {

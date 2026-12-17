@@ -200,10 +200,9 @@ pub fn check_pin(pins: &Path, host: &str, port: u16, fingerprint: &str, ca_ok: b
         let mut lines: Vec<String> =
             text.lines().filter(|l| l.split_once(' ').is_none_or(|(k, _)| k != key)).map(String::from).collect();
         lines.push(format!("{key} {value}"));
-        if let Some(dir) = pins.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
-        fs::write(pins, lines.join("\n") + "\n").map_err(|e| format!("saving {}: {e}", pins.display()))
+        // Whole or not at all: a cut-short file would forget every pin.
+        crate::files::write_private(pins, (lines.join("\n") + "\n").as_bytes())
+            .map_err(|e| format!("saving {}: {e}", pins.display()))
     };
     match (pinned, ca_ok) {
         (Some(CA_VERIFIED), true) => Ok(None),

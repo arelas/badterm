@@ -160,7 +160,8 @@ impl App {
     }
 
     pub(super) fn dialer_key(&mut self, event_loop: &ActiveEventLoop, key: Key, mods: Mods) {
-        let mut template = Entry::default();
+        // Ins during a call to a BBS that isn't listed: that one.
+        let mut template = self.call_to_keep().unwrap_or_default();
         self.new_entry_defaults(&mut template);
         self.dialer.new_entry = template;
         self.dialer.global_macros = self.settings.macros.clone();
@@ -260,6 +261,9 @@ impl App {
                 return true;
             }
             KeyCode::KeyM => {
+                if self.next_own_music() {
+                    return true;
+                }
                 self.settings.music = self.settings.music.next();
                 self.apply_sound();
                 let msg = self.settings.music.name();

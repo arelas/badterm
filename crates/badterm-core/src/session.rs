@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 
 use crate::ansi::{TermEvent, Terminal};
 use crate::autologin::{AutoLogin, Step};
+use crate::codepage::Charset;
 use crate::dialer::Entry;
 use crate::screen::Screen;
 use crate::telnet::Telnet;
@@ -296,8 +297,9 @@ impl Session {
         self.events.extend(self.term.take_events().into_iter().map(SessionEvent::Term));
     }
 
-    /// Send the next part of the stored login (Alt-L): the user name, then
-    /// the password. False when there is nothing (more) to send.
+    /// Send the next part of the stored login (Alt-L): the user name, the
+    /// password, then the system password. False when there is nothing
+    /// (more) to send.
     pub fn send_login(&mut self) -> bool {
         match self.login.next_step() {
             Some(step) => {
@@ -317,6 +319,7 @@ impl Session {
         let (text, what) = match step {
             Step::User(u) => (u, "user name"),
             Step::Password(p) => (p, "password"),
+            Step::System(p) => (p, "system password"),
         };
         let bytes = self.term.encoding.encode_text(&format!("{text}\r"));
         self.send(&bytes);
@@ -382,7 +385,7 @@ impl Session {
             return;
         }
         if let Some(c) = &mut self.capture {
-            c.write(data, self.term.encoding);
+            c.write(data, self.term.charset());
         }
         if let Some(t) = &mut self.tap {
             t.extend_from_slice(data);
@@ -771,33 +774,39 @@ struct Capture {
 }
 
 impl Capture {
-    fn write(&mut self, data: &[u8], encoding: crate::ansi::Encoding) {
+    /// Keep `data`: all of it, or its text, read in `charset` as the screen
+    /// shows it.
+    fn write(&mut self, data: &[u8], charset: Charset) {
         if self.kind == CaptureKind::Raw {
             let _ = self.file.write_all(data);
             return;
         }
-        let utf8 = encoding == crate::ansi::Encoding::Utf8;
+        let (utf8, ansi) = (matches!(charset, Charset::Utf8), charset.ansi());
         let mut out = Vec::with_capacity(data.len());
         for &b in data {
             self.text = match (self.text, b) {
-                (_, 0x18 | 0x1A) => TextState::Ground,
-                (TextState::Ground, 0x1B) => TextState::Escape,
-                (TextState::Ground, b'\n' | b'\t') => {
+                (_, 0x18 | 0x1A) if ansi => TextState::Ground,
+                (TextState::Ground, 0x1B) if ansi => TextState::Escape,
+                (TextState::Ground, _) if charset.line_end(b) => {
+                    out.push(b'\n');
+                    TextState::Ground
+                }
+                (TextState::Ground, b'\t') if ansi => {
                     out.push(b);
                     TextState::Ground
                 }
-                (TextState::Ground, 0x0C) => {
+                (TextState::Ground, 0x0C) if ansi => {
                     out.extend_from_slice(b"\n\n");
                     TextState::Ground
                 }
-                (TextState::Ground, 0x00..=0x1F | 0x7F) => TextState::Ground,
-                (TextState::Ground, _) if utf8 || b < 0x80 => {
+                (TextState::Ground, 0x80..) if utf8 => {
                     out.push(b);
                     TextState::Ground
                 }
                 (TextState::Ground, _) => {
-                    let mut buf = [0; 4];
-                    out.extend_from_slice(crate::cp437::to_unicode(b).encode_utf8(&mut buf).as_bytes());
+                    if let Some(c) = charset.char(b) {
+                        out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                    }
                     TextState::Ground
                 }
                 (TextState::Escape, b'[') => TextState::Csi,
@@ -836,10 +845,46 @@ mod tests {
         let mut c =
             Capture { path: path.clone(), file: BufWriter::new(f), kind: CaptureKind::Text, text: TextState::Ground };
         // Colors, a title, CR LF and a CP437 box character, split mid-sequence.
-        c.write(b"\x1b[1;3", Encoding::Cp437);
-        c.write(b"1mHello\x1b]2;title\x07\r\n\xc4\xc4 bye\x07", Encoding::Cp437);
+        c.write(b"\x1b[1;3", Charset::Pc(None));
+        c.write(b"1mHello\x1b]2;title\x07\r\n\xc4\xc4 bye\x07", Charset::Pc(None));
         c.file.flush().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "Hello\n\u{2500}\u{2500} bye");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A C64's, an Atari's and a Russian board's text log reads as their
+    /// screens did.
+    #[test]
+    fn text_captures_in_each_computers_characters() {
+        let path = std::env::temp_dir().join(format!("badterm-capture-cs-{}.txt", std::process::id()));
+        let log = |bytes: &[u8], encoding: Encoding, font: u8| {
+            let mut term = Terminal::new(80, 25, 0);
+            term.encoding = encoding;
+            term.screen.look.fonts[0] = font;
+            let _ = std::fs::remove_file(&path);
+            let f = File::create(&path).unwrap();
+            let mut c = Capture {
+                path: path.clone(),
+                file: BufWriter::new(f),
+                kind: CaptureKind::Text,
+                text: TextState::Ground,
+            };
+            c.write(bytes, term.charset());
+            c.file.flush().unwrap();
+            std::fs::read_to_string(&path).unwrap()
+        };
+        // "LOGIN:" typed with Shift in the C64's lower/upper case set; a
+        // color code; RETURN; then unshifted, which is lower case there.
+        assert_eq!(log(b"\x05\xcc\xcf\xc7\xc9\xce:\x0dNAME", Encoding::Petscii, 33), "LOGIN:\nname");
+        // In the upper case set, the same letters are capitals.
+        assert_eq!(log(b"LOGIN:\x0d", Encoding::Petscii, 32), "LOGIN:\n");
+        // The Atari's EOL, and its clear-screen code.
+        assert_eq!(log(b"\x7dLOGIN:\x9bOK", Encoding::Atascii, 36), "LOGIN:\nOK");
+        // CP866: "Привет".
+        assert_eq!(
+            log(b"\x8f\xe0\xa8\xa2\xa5\xe2\r\n", Encoding::Cp437, 5),
+            "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}\n"
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

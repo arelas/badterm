@@ -6,8 +6,8 @@
 //! sending. "Login:", "User name:", "Handle?", Synchronet's "NN:" and the
 //! like get the user name; "Password:" (or "PW:") gets the password, but
 //! only after the user name, so a new-user form asking for a password is
-//! never answered. Each is sent once, and only in the first few minutes of a
-//! call.
+//! never answered. A sysop's system password, if the entry has one, is
+//! third. Each is sent once, and only in the first few minutes of a call.
 
 use std::time::{Duration, Instant};
 
@@ -21,16 +21,20 @@ const WINDOW: Duration = Duration::from_secs(120);
 pub enum Step {
     User(String),
     Password(String),
+    /// The system password a sysop is asked for after logging in.
+    System(String),
 }
 
 #[derive(Debug)]
 pub struct AutoLogin {
     user: String,
     password: String,
+    system: String,
     /// Answer prompts without being asked.
     automatic: bool,
     sent_user: bool,
     sent_password: bool,
+    sent_system: bool,
     until: Option<Instant>,
 }
 
@@ -39,10 +43,16 @@ impl AutoLogin {
         AutoLogin {
             user: entry.username.clone(),
             password: entry.password.clone(),
-            // SSH and RLogin log in as part of the protocol.
-            automatic: entry.auto_login && (entry.protocol.is_telnet() || entry.protocol == Protocol::Raw),
+            system: entry.system_password.clone(),
+            // SSH and RLogin log in as part of the protocol; unless SSH has a
+            // login name of its own, and the BBS then asks for its own.
+            automatic: entry.auto_login
+                && (entry.protocol.is_telnet()
+                    || entry.protocol == Protocol::Raw
+                    || entry.protocol == Protocol::Ssh && !entry.ssh_user.is_empty()),
             sent_user: false,
             sent_password: false,
+            sent_system: false,
             until: None,
         }
     }
@@ -63,10 +73,14 @@ impl AutoLogin {
         if self.sent_user && !self.sent_password && !self.password.is_empty() && is_password_prompt(prompt) {
             return self.next_step();
         }
+        let system = is_password_prompt(prompt) && prompt.to_ascii_lowercase().contains("system");
+        if self.sent_password && !self.sent_system && !self.system.is_empty() && system {
+            return self.next_step();
+        }
         None
     }
 
-    /// The next step, whatever is on the screen: Alt-L. `None` once both
+    /// The next step, whatever is on the screen: Alt-L. `None` once all
     /// have been sent (or there is nothing stored).
     pub fn next_step(&mut self) -> Option<Step> {
         if !self.sent_user && !self.user.is_empty() {
@@ -78,12 +92,17 @@ impl AutoLogin {
             self.sent_password = true;
             return Some(Step::Password(self.password.clone()));
         }
+        self.sent_password = true;
+        if !self.sent_system && !self.system.is_empty() {
+            self.sent_system = true;
+            return Some(Step::System(self.system.clone()));
+        }
         None
     }
 
     /// Whether there is anything stored to log in with.
     pub fn has_login(&self) -> bool {
-        !self.user.is_empty() || !self.password.is_empty()
+        !self.user.is_empty() || !self.password.is_empty() || !self.system.is_empty()
     }
 }
 
@@ -169,5 +188,34 @@ mod tests {
         a.connected();
         assert_eq!(a.answer("Login:"), None);
         assert!(a.has_login());
+    }
+
+    /// A sysop's system password is the third thing sent.
+    #[test]
+    fn the_system_password_comes_third() {
+        let sysop = Entry {
+            username: "sysop".into(),
+            password: "secret".into(),
+            system_password: "sys".into(),
+            ..Entry::default()
+        };
+        let mut a = AutoLogin::new(&sysop);
+        a.connected();
+        assert_eq!(a.answer("System Password: "), None, "not before the others");
+        assert_eq!(a.answer("Login: "), Some(Step::User("sysop".into())));
+        assert_eq!(a.answer("Password: "), Some(Step::Password("secret".into())));
+        assert_eq!(a.answer("System Password: "), Some(Step::System("sys".into())));
+        assert_eq!(a.next_step(), None);
+        // By hand, Alt-L three times.
+        let mut a = AutoLogin::new(&sysop);
+        assert_eq!(a.next_step(), Some(Step::User("sysop".into())));
+        assert_eq!(a.next_step(), Some(Step::Password("secret".into())));
+        assert_eq!(a.next_step(), Some(Step::System("sys".into())));
+        // Over SSH with a login name of SSH's own, the BBS's prompts are
+        // answered as over telnet.
+        let ssh = Entry { protocol: Protocol::Ssh, ssh_user: "bbs".into(), ..sysop };
+        let mut a = AutoLogin::new(&ssh);
+        a.connected();
+        assert_eq!(a.answer("Login: "), Some(Step::User("sysop".into())));
     }
 }
