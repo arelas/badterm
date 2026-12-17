@@ -115,7 +115,7 @@ jobs:
         env:
           BADTERM_REQUIRE_LRZSZ: '1'
           BADTERM_REQUIRE_KERMIT: '1'
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
       # Against glibc 2.28 (cargo-zigbuild), not the runner's own, which is
       # far newer (2.43): a package built against that would not install
@@ -249,7 +249,7 @@ jobs:
       - name: Test
         shell: powershell
         run: |
-          cargo test --locked
+          cargo test --locked --no-fail-fast
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Release build
@@ -452,7 +452,7 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
       - name: Release build
         run: |

@@ -363,9 +363,9 @@ struct Pipe {
 impl Pipe {
     /// A callback that takes nothing for this long has stopped, whether or
     /// not the system said so.
-    const STALLED: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 500 });
+    const STALLED: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 500 });
     /// The first can take much longer (wireless headphones waking up).
-    const STARTING: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
+    const STARTING: Duration = Duration::from_millis(if cfg!(test) { 1000 } else { 5000 });
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<f32>> {
         self.waiting.lock().unwrap_or_else(|e| e.into_inner())
@@ -1552,12 +1552,13 @@ mod tests {
         let q = p.clone();
         p.take().clear();
         // (Well inside the patience, however busy the machine: it takes some
-        // each time until it is told to stop.)
+        // every few milliseconds until it is told to stop, so only a stall of
+        // the whole patience, not a late wake-up, fails this.)
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let finished = done.clone();
         let slow = thread::spawn(move || {
             while !finished.load(std::sync::atomic::Ordering::Relaxed) {
-                thread::sleep(Pipe::STALLED / 5);
+                thread::sleep(Duration::from_millis(5));
                 let mut w = q.take();
                 let n = w.len().min(5);
                 w.drain(..n);
