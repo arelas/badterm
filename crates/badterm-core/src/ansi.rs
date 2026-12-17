@@ -214,6 +214,10 @@ pub struct Terminal {
     /// `CSI ? 2004 h`: pasted text comes between `ESC [ 200 ~` and
     /// `ESC [ 201 ~`, so the BBS can tell it from typing.
     pub bracketed_paste: bool,
+    /// DECBKM (`CSI ? 67 h`, set at the start): Backspace sends BS and
+    /// Delete DEL. Reset, Backspace sends DEL and Delete `ESC [ 3 ~`, as in
+    /// CTerm.
+    pub backarrow_bs: bool,
     private: u8,
     intermediate: u8,
     params: Vec<u32>,
@@ -290,6 +294,7 @@ impl Terminal {
             mouse: Default::default(),
             keys: Default::default(),
             bracketed_paste: false,
+            backarrow_bs: true,
             private: 0,
             intermediate: 0,
             params: Vec::with_capacity(MAX_PARAMS),
@@ -1055,6 +1060,7 @@ impl Terminal {
                 self.mouse = Default::default();
                 self.keys.reset();
                 self.bracketed_paste = false;
+                self.backarrow_bs = true;
                 self.music = Default::default();
                 self.music_asked = None;
                 self.font_result = 99;
@@ -1329,7 +1335,10 @@ impl Terminal {
             // The DEC ones (`CSI ? Ps $ p`): set, reset, or not known here.
             if self.intermediate == b'$' && b == b'p' && self.private == b'?' {
                 let mode = self.params.first().copied().unwrap_or(0);
+                // (DECBKM is known, but not among the modes `CSI = 2 n`
+                // reports, as in CTerm.)
                 let known = self.dec_modes().into_iter().find(|m| m.0 == mode).map(|m| m.1).or(self.mouse.state(mode));
+                let known = known.or((mode == 67).then_some(self.backarrow_bs));
                 let state = known.map_or(0, |on| if on { 1 } else { 2 });
                 return self.replies.extend_from_slice(format!("\x1b[?{mode};{state}$y").as_bytes());
             }
@@ -1601,6 +1610,7 @@ impl Terminal {
             33 => s.ice_colors,
             34 => l.blink_font,
             35 => l.blink_steady,
+            67 => self.backarrow_bs,
             80 => self.sixel_display_mode,
             2004 => self.bracketed_paste,
             9 | 1000 | 1002 | 1003 | 1006 | 1016 => self.mouse.set_modes().contains(&mode),
@@ -1610,7 +1620,7 @@ impl Terminal {
 
     /// CTSMS: the modes asked for (all of them, if none is) are kept.
     fn save_modes(&mut self) {
-        const ALL: [u32; 16] = [6, 7, 25, 31, 32, 33, 34, 35, 80, 2004, 9, 1000, 1002, 1003, 1006, 1016];
+        const ALL: [u32; 17] = [6, 7, 25, 31, 32, 33, 34, 35, 67, 80, 2004, 9, 1000, 1002, 1003, 1006, 1016];
         let modes = if self.params.is_empty() { ALL.to_vec() } else { self.params.clone() };
         let mut saved = self.saved_modes.take().unwrap_or_default();
         for mode in modes {
@@ -1663,6 +1673,7 @@ impl Terminal {
             1070 => self.sixel_private_registers = on,
             2004 => self.bracketed_paste = on,
             25 => self.screen.cursor_visible = on,
+            67 => self.backarrow_bs = on,
             // CTerm: blink attribute selects bright background (iCE colors).
             // CTerm: bright and blink select fonts, and need not
             // brighten or blink.
@@ -2758,6 +2769,14 @@ mod tests {
         // Origin mode, as CTerm answers it (and its report of the modes set).
         assert_eq!(asked(b"\x1b[?6$p\x1b[?6h\x1b[?6$p"), "\x1b[?6;2$y\x1b[?6;1$y");
         assert_eq!(asked(b"\x1b[=2n"), "\x1b[=2;6;7;25;2004;1000n");
+        // DECBKM: set at the start, as CTerm has it (cterm_dec.c), and not in
+        // the report of the modes set, as there.
+        assert_eq!(asked(b"\x1b[?67$p\x1b[?67l\x1b[?67$p"), "\x1b[?67;1$y\x1b[?67;2$y");
+        assert_eq!(asked(b"\x1b[=2n"), "\x1b[=2;6;7;25;2004;1000n");
+        // Kept and put back by CTSMS and CTRMS; set again by a reset.
+        assert_eq!(asked(b"\x1b[?67s\x1b[?67h\x1b[?67u\x1b[?67$p"), "\x1b[?67;2$y");
+        assert_eq!(asked(b"\x1b[?s\x1b[?67h\x1b[?u\x1b[?67$p"), "\x1b[?67;2$y");
+        assert_eq!(asked(b"\x1bc\x1b[?67$p"), "\x1b[?67;1$y");
     }
 
     /// DoorWay mode (BANSI's, in CTerm since SyncTERM 0.9.1): a NUL puts the
