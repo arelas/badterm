@@ -836,6 +836,32 @@ fn a_window_at_the_edge_keeps_its_place() {
     assert!(title_bar_on((-1900, 40), 640, ((-1920, 0), (1920, 1080))));
 }
 
+/// The bar answers the key just pressed: a notice about something over
+/// ("choose a BBS", the directory closed again) leaves the bar, and the same
+/// one twice is shown once, not twice in turn.
+#[test]
+fn stale_and_repeated_notices_leave_the_bar() {
+    let mut s = Seat::new("stale");
+    let bar = |app: &mut App| {
+        app.draw_status();
+        Screen::row_text(app.status.row(0)).trim_end().to_string()
+    };
+    for _ in 0..4 {
+        s.key(HOT, ch('n'));
+        assert!(s.app.dialer_open && bar(&mut s.app).contains("Choose a BBS to call in a new tab"));
+        s.key(NONE, named(NamedKey::Escape, KeyCode::Escape));
+        assert!(!s.app.dialer_open);
+    }
+    assert!(!bar(&mut s.app).contains("Choose a BBS"), "{}", bar(&mut s.app));
+    assert!(s.app.notices.is_empty(), "{:?}", s.app.notices);
+    // The same twice: once, for longer; another after it still waits its turn.
+    s.app.notify("Copied");
+    s.app.notify("Copied");
+    s.app.notify("Pasted");
+    s.app.notify("Pasted");
+    assert_eq!((bar(&mut s.app).as_str(), s.app.notices.len()), (" Copied", 1));
+}
+
 /// Two notices at once (a new SSH host key, and the old encryption its
 /// board has) both show, each for long enough to read; one longer than the
 /// bar shows a bar at a time, so a fingerprint is seen whole.

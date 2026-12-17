@@ -64,7 +64,7 @@ impl App {
             return self.notify(format!("{} calls are open, the most there can be: hang one up first", tabs::MAX_TABS));
         }
         self.dialer_open = false;
-        self.new_tab_dial = false;
+        self.end_new_tab_dial();
         let tab = self.start_call(entry, index);
         let t = match replace {
             Some(t) => {
