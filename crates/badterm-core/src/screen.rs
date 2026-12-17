@@ -51,17 +51,25 @@ pub struct Cell {
     /// The web address the BBS made the text a link to (OSC 8): an ID in the
     /// screen's [`Links`], or 0 for none.
     pub link: u16,
+    /// The CTerm font the cell keeps, whatever the slots hold later: set
+    /// on every cell on the screen and in the scrollback when the BBS
+    /// changes the fonts (`CSI SP D`, `CSI ?31h`, `CSI ?34h`), so text keeps
+    /// the font it was written in, as SyncTERM keeps a font in every cell.
+    /// `None` is drawn in the font the slots give it now: what was written
+    /// since, and a screen whose font is changed whole (a C64's case, the
+    /// entry's font).
+    pub font: Option<u8>,
 }
 
 impl Default for Cell {
     fn default() -> Self {
-        Cell { ch: b' ', fg: DEFAULT_FG, bg: DEFAULT_BG, flags: 0, tile: 0, link: 0 }
+        Cell { ch: b' ', fg: DEFAULT_FG, bg: DEFAULT_BG, flags: 0, tile: 0, link: 0, font: None }
     }
 }
 
 impl Cell {
     pub fn new(ch: u8, fg: Color, bg: Color) -> Self {
-        Cell { ch, fg, bg, flags: 0, tile: 0, link: 0 }
+        Cell { ch, fg, bg, flags: 0, tile: 0, link: 0, font: None }
     }
 
     /// Drawn by the front end, not the BBS: in its own colors.
@@ -200,8 +208,11 @@ impl Look {
         }
     }
 
-    /// The CTerm font a cell is drawn in.
+    /// The CTerm font a cell is drawn in: its own, or the slot's.
     pub fn font_for(&self, cell: &Cell) -> u8 {
+        if let Some(font) = cell.font {
+            return font;
+        }
         let bright = self.bright_font && cell.flags & flags::BOLD != 0;
         let blink = self.blink_font && cell.flags & flags::BLINK != 0;
         self.fonts[bright as usize | (blink as usize) << 1]
@@ -341,6 +352,9 @@ pub struct Screen {
     /// Whether a reset leaves iCE colors on: the entry's choice.
     pub base_ice: bool,
     scrollback: VecDeque<Vec<Cell>>,
+    /// How many of the scrollback's newest lines came in since the cells
+    /// were last given their fonts ([`Screen::keep_fonts`]).
+    scrollback_unkept: usize,
     /// Which scrollback lines show any pictures, so looking for the tiles
     /// in use skips the (many) lines of text.
     scrollback_pictured: VecDeque<bool>,
@@ -397,6 +411,7 @@ impl Screen {
             base_font: 0,
             base_ice: false,
             scrollback: VecDeque::new(),
+            scrollback_unkept: 0,
             scrollback_pictured: VecDeque::new(),
             scrollback_limit,
             tiles: Tiles::default(),
@@ -455,6 +470,11 @@ impl Screen {
         self.wrap = if self.wrap_forced { Wrap::Vt } else { self.base_wrap };
         self.cursor_visible = true;
         self.ice_colors = self.base_ice;
+        // The scrollback keeps the fonts it was written in.
+        let l = &self.look;
+        if l.fonts != [self.base_font, 0, 0, 0] || l.bright_font || l.blink_font {
+            self.keep_fonts();
+        }
         // A reset keeps the fonts the BBS loaded, as CTerm does.
         let loaded = std::mem::take(&mut self.look.loaded);
         self.look = Look { loaded, ..Look::default() };
@@ -730,10 +750,27 @@ impl Screen {
         }
     }
 
+    /// Every cell keeps the font it is drawn in now, before the BBS changes
+    /// the fonts: a font selection applies to what is written after it.
+    /// (SyncTERM fixes a cell's font when it is written.)
+    pub fn keep_fonts(&mut self) {
+        let look = &self.look;
+        let keep = |c: &mut Cell| {
+            if c.font.is_none() {
+                c.font = Some(look.font_for(c));
+            }
+        };
+        self.cells.iter_mut().for_each(keep);
+        let n = self.scrollback_unkept.min(self.scrollback.len());
+        self.scrollback.iter_mut().rev().take(n).flatten().for_each(keep);
+        self.scrollback_unkept = 0;
+    }
+
     fn push_scrollback(&mut self, line: Vec<Cell>) {
         if self.scrollback_limit == 0 {
             return;
         }
+        self.scrollback_unkept += 1;
         if self.scrollback.len() >= self.scrollback_limit {
             self.scrollback.pop_front();
             self.scrollback_pictured.pop_front();
@@ -1221,8 +1258,7 @@ mod tests {
 
     #[test]
     fn ice_colors_resolve() {
-        let c =
-            Cell { ch: b'A', fg: Color::Pc(1), bg: Color::Pc(4), flags: flags::BOLD | flags::BLINK, tile: 0, link: 0 };
+        let c = Cell { flags: flags::BOLD | flags::BLINK, ..Cell::new(b'A', Color::Pc(1), Color::Pc(4)) };
         assert_eq!(c.resolve(false), (VGA[9], VGA[4], true));
         assert_eq!(c.resolve(true), (VGA[9], VGA[12], false));
     }

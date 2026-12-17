@@ -1238,7 +1238,8 @@ impl Terminal {
                 if slot < 4 {
                     let have = font <= LAST_BUILT_IN_FONT
                         || u8::try_from(font).is_ok_and(|f| self.screen.look.loaded_font(f).is_some());
-                    if have {
+                    if have && self.screen.look.fonts[slot] != font as u8 {
+                        self.screen.keep_fonts();
                         self.screen.look.fonts[slot] = font as u8;
                     }
                     self.font_result = if have { 0 } else { 1 };
@@ -1608,10 +1609,17 @@ impl Terminal {
             // CTerm: blink attribute selects bright background (iCE colors).
             // CTerm: bright and blink select fonts, and need not
             // brighten or blink.
-            31 => self.screen.look.bright_font = on,
+            // Text already written keeps its font.
+            31 | 34 => {
+                let l = &self.screen.look;
+                if on != if mode == 31 { l.bright_font } else { l.blink_font } {
+                    self.screen.keep_fonts();
+                    let l = &mut self.screen.look;
+                    if mode == 31 { l.bright_font = on } else { l.blink_font = on }
+                }
+            }
             32 => self.screen.look.bright_plain = on,
             33 => self.screen.ice_colors = on,
-            34 => self.screen.look.blink_font = on,
             35 => self.screen.look.blink_steady = on,
             _ => log::debug!("unhandled DEC mode {mode} {on}"),
         }
@@ -2521,6 +2529,38 @@ mod tests {
         assert!(std::ptr::eq(a.data, b.data));
     }
 
+    /// A font selection is for what is written after it: a board can draw
+    /// its logo in CP437, a line of Russian in CP866 and go back, and
+    /// every line keeps its font on screen, in the scrollback and copied
+    /// (as SyncTERM keeps a font in each cell).
+    #[test]
+    fn text_keeps_the_font_it_was_written_in() {
+        let mut t = Terminal::new(80, 3, 10);
+        let font = |t: &Terminal, x: usize, y: usize| t.screen.look.font_for(&t.screen.row(y)[x]);
+        t.feed(b"gone\r\n");
+        t.feed(b"\xc9\xcd\xbb\r\n\x1b[0;5 D");
+        t.feed(&[0x8F, 0xE0, 0xA8, 0xA2, 0xA5, 0xE2]);
+        t.feed(b"\r\n\x1b[0;0 D\xc9\xcd\xbb");
+        assert_eq!((font(&t, 0, 0), font(&t, 0, 1), font(&t, 0, 2)), (0, 5, 0));
+        let rows: Vec<&[Cell]> = (0..3).map(|y| t.screen.row(y)).collect();
+        let box_ = "\u{2554}\u{2550}\u{2557}";
+        let text = format!("{box_}\n\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}\n{box_}\n");
+        assert_eq!(crate::export::text_in(&rows, t.text_codepage()), text);
+        // What has scrolled away since keeps its font too.
+        t.feed(b"\r\nlive\r\n\r\n\r\n\x1b[0;42 D");
+        let sb = |i: usize| t.screen.look.font_for(&t.screen.scrollback_line(t.screen.scrollback_len() - i)[0]);
+        assert_eq!((sb(1), sb(2), sb(3)), (0, 0, 5));
+        // Bright text in slot 1's font stays in it when the mode goes off.
+        t.feed(b"\x1b[1;40 D\x1b[?31h\x1b[1mB\x1b[?31l");
+        assert_eq!(font(&t, 0, 2), 40);
+        // A whole screen's font set by its system still turns it all (a
+        // C64's case): cells are given theirs only when a BBS switches.
+        let mut c64 = Terminal::new(40, 25, 0);
+        c64.feed(b"A");
+        c64.screen.look.fonts[0] = 33;
+        assert_eq!(c64.screen.look.font_for(&c64.screen.row(0)[0]), 33);
+    }
+
     #[test]
     fn typing_in_the_bbs_code_page() {
         let mut t = term();
@@ -2591,8 +2631,8 @@ mod tests {
         assert!(t.screen.row(0).iter().all(|c| c.link == 0));
         t.feed(b"\x1b[=6n");
         assert_eq!(t.take_replies(), b"\x1b[=6;1n");
-        // A link costs a cell nothing.
-        assert_eq!(std::mem::size_of::<Cell>(), 24);
+        // A link costs a cell nothing (the font it keeps, four bytes).
+        assert_eq!(std::mem::size_of::<Cell>(), 28);
     }
 
     /// DECRQM, as Synchronet asks at every connect.

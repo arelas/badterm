@@ -150,6 +150,7 @@ fn attr_cell(s: &Screen, attr: u8) -> Cell {
         flags: flags_,
         tile: 0,
         link: s.pen.link,
+        font: None,
     }
 }
 

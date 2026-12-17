@@ -127,7 +127,7 @@ fn rows_used(term: &Terminal) -> usize {
 /// colors, a bright background) in the top one.
 fn pc_cell(ch: u8, attr: u8) -> Cell {
     let flags = if attr & 0x80 != 0 { badterm_core::screen::flags::BLINK } else { 0 };
-    Cell { ch, fg: Color::Pc(attr & 0x0F), bg: Color::Pc((attr >> 4) & 7), flags, tile: 0, link: 0 }
+    Cell { flags, ..Cell::new(ch, Color::Pc(attr & 0x0F), Color::Pc((attr >> 4) & 7)) }
 }
 
 /// A terminal as wide as the art and as tall as `cells` fill.
