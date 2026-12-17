@@ -49,6 +49,11 @@ pub fn account(e: &Entry) -> String {
     format!("{}@{}", e.username, e.system_id())
 }
 
+/// And for its system password: `system:guest@ssh://bbs.example.com:22`.
+pub fn system_account(e: &Entry) -> String {
+    format!("system:{}", account(e))
+}
+
 /// The entry's password: from the file, or else from the store.
 pub fn password(e: &Entry, store: &dyn Store) -> Result<String, String> {
     if !e.password.is_empty() || !e.keychain {
@@ -57,23 +62,58 @@ pub fn password(e: &Entry, store: &dyn Store) -> Result<String, String> {
     Ok(store.get(&account(e))?.unwrap_or_default())
 }
 
+/// The entry's system password, the same way.
+pub fn system_password(e: &Entry, store: &dyn Store) -> Result<String, String> {
+    if !e.system_password.is_empty() || !e.system_keychain {
+        return Ok(e.system_password.clone());
+    }
+    Ok(store.get(&system_account(e))?.unwrap_or_default())
+}
+
+/// The entry with both its passwords in it, from wherever they are.
+pub fn with_passwords(e: &Entry, store: &dyn Store) -> Result<Entry, String> {
+    let mut e = e.clone();
+    e.password = password(&e, store)?;
+    e.system_password = system_password(&e, store)?;
+    (e.keychain, e.system_keychain) = (false, false);
+    Ok(e)
+}
+
 /// Move passwords held in the file into the store. On failure the rest stay
 /// in the file, and the store's error is returned.
 pub fn migrate(dir: &mut Directory, store: &dyn Store) -> Result<(), String> {
-    for e in dir.entries.iter_mut().filter(|e| !e.password.is_empty()) {
-        store.set(&account(e), &e.password)?;
-        e.password.clear();
-        e.keychain = true;
+    for e in &mut dir.entries {
+        if !e.password.is_empty() {
+            store.set(&account(e), &e.password)?;
+            e.password.clear();
+            e.keychain = true;
+        }
+        if !e.system_password.is_empty() {
+            store.set(&system_account(e), &e.system_password)?;
+            e.system_password.clear();
+            e.system_keychain = true;
+        }
     }
     Ok(())
 }
 
-/// Remove an entry's stored password, if it has one.
-pub fn forget(e: &Entry, store: &dyn Store) {
-    if e.keychain
-        && let Err(err) = store.delete(&account(e))
-    {
-        log::warn!("removing the password for {} from the keychain: {err}", e.name);
+/// Remove an entry's stored passwords, if it has some and no other entry of
+/// `dir` has them too: two entries for one account on one board (for two
+/// emulations, say) share them.
+pub fn forget(e: &Entry, dir: &Directory, store: &dyn Store) {
+    // (`dir` may still have the entry itself, as it was.)
+    let others = || dir.entries.iter().filter(|x| x.id != e.id);
+    let mut gone = Vec::new();
+    if e.keychain && !others().any(|x| x.keychain && account(x) == account(e)) {
+        gone.push(account(e));
+    }
+    if e.system_keychain && !others().any(|x| x.system_keychain && system_account(x) == system_account(e)) {
+        gone.push(system_account(e));
+    }
+    for account in gone {
+        if let Err(err) = store.delete(&account) {
+            log::warn!("removing a password for {} from the keychain: {err}", e.name);
+        }
     }
 }
 
@@ -135,7 +175,30 @@ pub mod tests {
         assert!(!dir.entries[1].keychain);
         assert_eq!(password(&dir.entries[1], &store).unwrap(), "");
 
-        forget(e, &store);
+        forget(e, &Directory::default(), &store);
+        assert!(store.map.borrow().is_empty());
+    }
+
+    /// Two entries for one account on one board (two emulations, say):
+    /// removing one leaves the other its passwords.
+    #[test]
+    fn a_shared_password_stays_while_another_entry_has_it() {
+        let store = Memory::default();
+        let mut one = ssh("guest", "pw");
+        one.system_password = "sys".into();
+        let two = Entry { id: "2".into(), encoding: badterm_core::Encoding::Utf8, ..one.clone() };
+        let mut dir = Directory { entries: vec![Entry { id: "1".into(), ..one }, two], ..Directory::default() };
+        migrate(&mut dir, &store).unwrap();
+        let gone = dir.entries.remove(0);
+        forget(&gone, &dir, &store);
+        let left = &dir.entries[0];
+        assert_eq!(
+            (password(left, &store).unwrap().as_str(), system_password(left, &store).unwrap().as_str()),
+            ("pw", "sys")
+        );
+        // The last one takes them with it.
+        let gone = dir.entries.remove(0);
+        forget(&gone, &dir, &store);
         assert!(store.map.borrow().is_empty());
     }
 

@@ -206,10 +206,16 @@ fonts and colors of a host terminal.
   [The Vortex BBS](telnet://vortexbbs.com), the project's home BBS.
 - **Passwords in the OS keychain** (Keychain on macOS, Credential Manager on
   Windows, the Secret Service on Linux) rather than the directory file. Where
-  no keychain is available, they stay in the file.
-- **Import/export** of SyncTERM `.lst`, CSV, JSON and TOML directories, and
-  import from NetRunner, EtherTerm, MagiTerm and Qodem (`fonebook.txt`).
-  Use the dialer, the command line, or drag a file onto the window.
+  no keychain is available, they stay in the file, which only you can read.
+- **Import/export** of SyncTERM `.lst` (every setting SyncTERM writes, there
+  and back), CSV, JSON and TOML directories, and import from icy_term's
+  `phonebook.toml`, NetRunner, EtherTerm, MagiTerm and Qodem (`fonebook.txt`).
+  Use the dialer, the command line, or drag a file onto the window. Boards
+  from another program's list arrive in a group named after the file, and
+  `U` takes an import back.
+- **Several BadTerms at once** share the directory and the settings: what
+  each changes is kept, and a file damaged by a full disk or a power cut is
+  read for what it has, and kept beside it as `.bad-<date>`.
 - **ANSI music**: BBS tunes in the BASIC `PLAY` language (`ESC [ N` or
   `ESC [ |` up to Ctrl-N) play as PC-speaker square waves. As in BASIC and
   SyncTERM, a tune plays in the foreground (`MF`) unless the BBS says `MB`:
@@ -306,10 +312,13 @@ badterm bbs.example.org         connect directly (also host:port,
                                  rlogin://user@host, raw://host:port,
                                  ssh://user@host:port)
 badterm --import syncterm.lst   add entries from a SyncTERM, NetRunner (.phn),
-                                 Qodem (fonebook.txt), MagiTerm or EtherTerm
-                                 directory, a CSV list (ours, or the Telnet BBS
-                                 Guide's bbslist.csv), JSON or TOML
-badterm --export bbses.csv      write the directory (format from extension)
+                                 icy_term (phonebook.toml), Qodem (fonebook.txt),
+                                 MagiTerm or EtherTerm directory, a CSV list
+                                 (ours, or the Telnet BBS Guide's bbslist.csv),
+                                 JSON or TOML; add --mine for a list of your own
+badterm --export bbses.toml     write the directory (format from extension;
+                                 .toml keeps everything); add --with-passwords
+                                 for a copy of your own
 badterm --paths                 show where data is stored (settings,
                                  directory, captures, downloads, themes,
                                  bezels, known hosts, the BBS file cache)
@@ -336,7 +345,7 @@ whether to call it in a new tab (`T`) or hang up and dial it (`Y`); see
 | `Enter` | Dial the selected entry |
 | `Ins` / `A` | Add an entry |
 | `E` / `F2` | Edit the selected entry |
-| `Del` / `D` | Remove the selected entry |
+| `Del` / `D` | Remove the selected entry (in a group's list, `G` at the question removes the whole group) |
 | `P` | Pin or unpin the entry (pinned entries are listed first) |
 | `/`, `F3`, `Ctrl-F` | Search by name, address, comment or group (`Enter` dials, `Esc` clears) |
 | `S` | Sort by name, last called, or number of calls |
@@ -377,7 +386,7 @@ characters there). Every `Ctrl` key, `Ctrl-D` included, always goes to the BBS.
 | `Alt-T` | Show the next tab (`Shift-Alt-T`: the one before) |
 | `Alt-H` | Hang up (or clear a finished call from the screen), closing its tab |
 | `Alt-R` | Call again (after a hang-up, or now while a redial is waiting) |
-| `Alt-L` | Send the entry's user name; again for the password |
+| `Alt-L` | Send the entry's user name; again for the password, and again for its system password |
 | `Alt-1` ... `Alt-0` | Keyboard macros (set them in Settings, `Alt-O`, or an entry's own with `M` in the directory) |
 | `Alt-J` | Run a script, or stop the one running |
 | `Alt-B`, `Shift-PgUp`, mouse wheel | Scrollback (arrows, `PgUp`/`PgDn`, `Home`; any other key returns) |
@@ -549,7 +558,15 @@ Entries with a user name log in by themselves over telnet (the entry's
 `User name:` or Synchronet's `NN:`, BadTerm sends the user name, and then
 the password at `Password:`. It answers each once, only in the first two
 minutes of a call, and never sends the password before the user name.
-`Alt-L` sends them by hand instead, one press each.
+`Alt-L` sends them by hand instead, one press each; a third press sends the
+entry's system password, the one a sysop is asked for. An SSH entry with an
+"SSH login" of its own (a BBS where everybody logs in to SSH as, say, `bbs`)
+answers the BBS's own prompts the same way.
+
+A BBS called by its address (a link, the command line or `Q`) is offered a
+place in the directory when the call ends; `Ins` in the directory adds it
+during the call. "Offer to keep BBSes" in the settings turns the question
+off.
 
 A BBS that can't be reached, or that answers and hangs up straight away
 saying it is busy, is called again every 15 seconds, up to 10 times; `Esc`
@@ -595,8 +612,13 @@ Viewdata (Prestel: Enter is the `#` key), Mode 7 (BBC Micro), IGS (Atari
 ST) or SkyPix (Amiga).
 
 Passwords you enter in the directory, remember from the login dialog, or
-import with a SyncTERM list are moved into the OS keychain when the
-directory is saved. Exported directories don't include them.
+import with a list are moved into the OS keychain when the directory is
+saved. An export asks whether to include them, and leaves them out unless
+you say yes; `badterm --export` leaves them out without `--with-passwords`.
+
+A list from somebody else may say where captures and downloads go, or what
+script runs. That is left out of an import unless you say the list is your
+own (the dialer asks; `--mine` on the command line).
 
 Keys are sent the way ANSI-BBS software expects: arrows as `ESC [ A..D`,
 `Home`/`End` as `ESC [ H` / `ESC [ K`, `PgUp`/`PgDn` as `ESC [ V` / `ESC [ U`,

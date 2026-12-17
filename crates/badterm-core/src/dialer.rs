@@ -444,9 +444,12 @@ fn new_id(e: &Entry) -> String {
     hash(&format!("{}\n{nanos}\n{}\n{nth}", e.system_id(), std::process::id()))
 }
 
+/// FNV-1a, 64 bits: the same in every BadTerm, of every version and build
+/// (the web one has no cryptography in it, and needs none here).
 fn hash(text: &str) -> String {
-    let sum = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
-    sum.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect()
+    let sum =
+        text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+    format!("{sum:016x}")
 }
 
 fn no_macros(m: &[String]) -> bool {
@@ -875,6 +878,16 @@ mod tests {
                 ..Entry::default()
             },
         ]
+    }
+
+    /// Ids made from an entry are the same wherever they are made: these
+    /// are in files already.
+    #[test]
+    fn ids_are_the_same_everywhere() {
+        assert_eq!(hash(""), "cbf29ce484222325");
+        assert_eq!(hash("a"), "af63dc4c8601ec8c");
+        let e = Entry { name: "A".into(), host: "a.example".into(), ..Entry::default() };
+        assert_eq!(id_of(&e, 0), hash("A\ntelnet://a.example:23\n\n0"));
     }
 
     #[test]

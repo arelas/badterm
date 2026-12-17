@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 
 use rhai::{Array, Dynamic, Engine, EvalAltResult};
 
+use crate::codepage::Charset;
+
 /// How long `wait` waits when no time is given.
 const WAIT: f64 = 30.0;
 /// The most text kept for `wait` to search.
@@ -36,8 +38,8 @@ const KEEP: usize = 16 * 1024;
 
 /// From the front end to the script.
 pub enum ToScript {
-    /// What the BBS sent.
-    Data(Vec<u8>),
+    /// What the BBS sent, and how it reads as text.
+    Data(Vec<u8>, Charset),
     /// The screen's text, asked for with [`FromScript::WantScreen`].
     Screen(String),
 }
@@ -86,6 +88,7 @@ impl Script {
             stop: stop.clone(),
             text: String::new(),
             esc: Esc::None,
+            utf8: Vec::new(),
             info,
         };
         std::thread::Builder::new().name("script".into()).spawn(move || run(source, host)).expect("starting a thread");
@@ -93,9 +96,9 @@ impl Script {
     }
 
     /// What the BBS sent.
-    pub fn feed(&self, data: &[u8]) {
+    pub fn feed(&self, data: &[u8], charset: Charset) {
         if !data.is_empty() {
-            let _ = self.tx.send(ToScript::Data(data.to_vec()));
+            let _ = self.tx.send(ToScript::Data(data.to_vec(), charset));
         }
     }
 
@@ -149,6 +152,8 @@ struct Host {
     /// What arrived since the last match.
     text: String,
     esc: Esc,
+    /// The start of a UTF-8 character, the rest of which is yet to come.
+    utf8: Vec<u8>,
     info: CallInfo,
 }
 
@@ -164,19 +169,34 @@ impl Host {
         if self.stop.load(Ordering::Relaxed) { Err("stopped".into()) } else { Ok(()) }
     }
 
-    /// Take what the BBS sent as text: the ANSI codes and most control
-    /// characters go.
-    fn take(&mut self, data: &[u8]) {
+    /// Take what the BBS sent as text, as its screen shows it (a C64's
+    /// letters, a Russian board's code page): the ANSI codes and most
+    /// control characters go.
+    fn take(&mut self, data: &[u8], charset: Charset) {
+        let ansi = charset.ansi();
         for &b in data {
             self.esc = match (self.esc, b) {
-                (Esc::None, 0x1B) => Esc::Start,
-                (Esc::None, b'\r' | b'\n' | b'\t') => {
+                (Esc::None, 0x1B) if ansi => Esc::Start,
+                (Esc::None, _) if charset.line_end(b) => {
+                    self.text.push('\n');
+                    Esc::None
+                }
+                (Esc::None, b'\r' | b'\t') if ansi => {
                     self.text.push(b as char);
                     Esc::None
                 }
-                (Esc::None, 0..=0x1F | 0x7F) => Esc::None,
+                (Esc::None, 0x80..) if matches!(charset, Charset::Utf8) => {
+                    self.utf8.push(b);
+                    match std::str::from_utf8(&self.utf8) {
+                        Ok(c) => self.text.push_str(c),
+                        Err(e) if e.error_len().is_none() && self.utf8.len() < 4 => continue,
+                        Err(_) => self.text.push('\u{fffd}'),
+                    }
+                    self.utf8.clear();
+                    Esc::None
+                }
                 (Esc::None, _) => {
-                    self.text.push(crate::cp437::to_unicode(b));
+                    self.text.extend(charset.char(b));
                     Esc::None
                 }
                 (Esc::Start, b'[') => Esc::Csi,
@@ -210,8 +230,8 @@ impl Host {
                 return Ok(None);
             }
             match self.rx.recv_timeout(left.min(Duration::from_millis(100))) {
-                Ok(ToScript::Data(d)) => {
-                    self.take(&d);
+                Ok(ToScript::Data(d, charset)) => {
+                    self.take(&d, charset);
                     return Ok(Some(String::new()));
                 }
                 Ok(ToScript::Screen(s)) => return Ok(Some(s)),
@@ -336,9 +356,18 @@ mod tests {
     /// Run a script against a pretend BBS: each time the script sends
     /// something, the reply for it (if any) comes back.
     fn talk(source: &str, greeting: &[u8], replies: &[(&str, &[u8])]) -> (Vec<FromScript>, Result<(), String>) {
+        talk_in(source, greeting, replies, Charset::Pc(None))
+    }
+
+    fn talk_in(
+        source: &str,
+        greeting: &[u8],
+        replies: &[(&str, &[u8])],
+        charset: Charset,
+    ) -> (Vec<FromScript>, Result<(), String>) {
         let info = CallInfo { bbs: "Test BBS".into(), user: "sysop".into(), password: "secret".into() };
         let mut s = Script::start("test", source.to_string(), info, || {});
-        s.feed(greeting);
+        s.feed(greeting, charset);
         let mut seen = Vec::new();
         let until = Instant::now() + Duration::from_secs(10);
         while Instant::now() < until {
@@ -347,7 +376,7 @@ mod tests {
                     FromScript::Done(r) => return (seen, r),
                     FromScript::Send(ref t) => {
                         if let Some((_, r)) = replies.iter().find(|(k, _)| k == t) {
-                            s.feed(r);
+                            s.feed(r, charset);
                         }
                         seen.push(m);
                     }
@@ -387,6 +416,37 @@ mod tests {
                 FromScript::Send("ok".into()),
             ]
         );
+    }
+
+    /// A script waits for the words on the screen, whatever computer the
+    /// BBS is for.
+    #[test]
+    fn waits_for_the_words_each_computer_shows() {
+        use crate::ansi::{Encoding, Terminal};
+        let charset = |encoding, font| {
+            let mut term = Terminal::new(80, 25, 0);
+            term.encoding = encoding;
+            term.screen.look.fonts[0] = font;
+            term.charset()
+        };
+        let found = "if wait(\"LOGIN:\", 2) { send(\"yes\"); }";
+        for (bytes, cs) in [
+            // The C64 in its lower/upper case set: capitals are shifted.
+            (&b"\x93\x05\xcc\xcf\xc7\xc9\xce:"[..], charset(Encoding::Petscii, 33)),
+            (b"\x7dLOGIN:\x9b", charset(Encoding::Atascii, 36)),
+            (b"\xd0\x9f LOGIN:", charset(Encoding::Utf8, 0)),
+        ] {
+            let (seen, done) = talk_in(found, bytes, &[], cs);
+            assert_eq!((seen, done), (vec![FromScript::Send("yes".into())], Ok(())), "{cs:?}");
+        }
+        // A Russian board's word, in CP866.
+        let (seen, _) = talk_in(
+            "if wait(\"\u{41f}\u{440}\u{438}\", 2) { send(\"yes\"); }",
+            b"\x8f\xe0\xa8",
+            &[],
+            charset(Encoding::Cp437, 5),
+        );
+        assert_eq!(seen, [FromScript::Send("yes".into())]);
     }
 
     #[test]

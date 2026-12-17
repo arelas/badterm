@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use badterm_core::Encoding;
-use badterm_core::dialer::{self, BellMode, CrtMode, Directory, Entry, Protocol};
+use badterm_core::dialer::{self, BellMode, CrtMode, Directory, Entry, Imported, Merged, Music, Protocol};
 use badterm_core::screen::{Cell, Screen};
 
 use super::files::{FilePicker, PickerAction};
@@ -52,7 +52,7 @@ pub enum Action {
     Update,
 }
 
-const FIELDS: [&str; 24] = [
+const FIELDS: [&str; 29] = [
     "Name",
     "Group",
     "Address",
@@ -64,12 +64,17 @@ const FIELDS: [&str; 24] = [
     "iCE colors",
     "Phosphor mode",
     "Bell",
+    "Music",
     "Status line",
     "Baud rate",
     "Terminal type",
     "User name",
     "Password",
+    "System password",
+    "SSH login",
     "Auto-login",
+    "RLogin names",
+    "Telnet binary",
     "Script",
     "SSH key file",
     "Capture",
@@ -88,34 +93,55 @@ const F_FONT: usize = 7;
 const F_ICE: usize = 8;
 const F_CRT: usize = 9;
 const F_BELL: usize = 10;
-const F_STATUS: usize = 11;
-const F_BAUD: usize = 12;
-const F_TERM: usize = 13;
-const F_USER: usize = 14;
-const F_PASSWORD: usize = 15;
-const F_AUTO_LOGIN: usize = 16;
-const F_SCRIPT: usize = 17;
-const F_KEY_FILE: usize = 18;
-const F_CAPTURE: usize = 19;
-const F_CAPTURE_FILE: usize = 20;
-const F_DOWNLOADS: usize = 21;
-const F_UPLOADS: usize = 22;
-const F_COMMENT: usize = 23;
+const F_MUSIC: usize = 11;
+const F_STATUS: usize = 12;
+const F_BAUD: usize = 13;
+const F_TERM: usize = 14;
+const F_USER: usize = 15;
+const F_PASSWORD: usize = 16;
+const F_SYSTEM_PASSWORD: usize = 17;
+const F_SSH_USER: usize = 18;
+const F_AUTO_LOGIN: usize = 19;
+const F_RLOGIN_SWAP: usize = 20;
+const F_TELNET_BINARY: usize = 21;
+const F_SCRIPT: usize = 22;
+const F_KEY_FILE: usize = 23;
+const F_CAPTURE: usize = 24;
+const F_CAPTURE_FILE: usize = 25;
+const F_DOWNLOADS: usize = 26;
+const F_UPLOADS: usize = 27;
+const F_COMMENT: usize = 28;
 /// The fields changed with Space or the arrow keys rather than typed into.
-const OPTION_FIELDS: [usize; 11] =
-    [F_PROTOCOL, F_ENCODING, F_ROWS, F_FONT, F_ICE, F_CRT, F_BELL, F_STATUS, F_BAUD, F_AUTO_LOGIN, F_CAPTURE];
+const OPTION_FIELDS: [usize; 14] = [
+    F_PROTOCOL,
+    F_ENCODING,
+    F_ROWS,
+    F_FONT,
+    F_ICE,
+    F_CRT,
+    F_BELL,
+    F_MUSIC,
+    F_STATUS,
+    F_BAUD,
+    F_AUTO_LOGIN,
+    F_RLOGIN_SWAP,
+    F_TELNET_BINARY,
+    F_CAPTURE,
+];
 /// Fields that hold a file or folder: F2 browses for one.
 const PATH_FIELDS: [usize; 5] = [F_SCRIPT, F_KEY_FILE, F_CAPTURE_FILE, F_DOWNLOADS, F_UPLOADS];
 /// How many fields the form shows at once; it scrolls through the rest.
 const FORM_ROWS: usize = 19;
 
 struct Form {
-    /// Index of the entry being edited, or None for a new entry.
-    index: Option<usize>,
+    /// The id of the entry being edited, or None for a new entry. (Its
+    /// place in the list can change while it is edited: another BadTerm
+    /// may add one.)
+    id: Option<String>,
     base: Entry,
-    text: [TextField; 24],
-    /// The stored password could not be read from the keychain, so an empty
-    /// password field means "unchanged" rather than "none".
+    text: [TextField; FIELDS.len()],
+    /// The stored passwords could not be read from the keychain, so an
+    /// empty password field means "unchanged" rather than "none".
     keychain_unread: bool,
     protocol: Protocol,
     encoding: Encoding,
@@ -131,8 +157,12 @@ struct Form {
     crt: Option<CrtMode>,
     /// None: the global setting.
     bell: Option<BellMode>,
+    /// None: the global setting (Alt-M).
+    music: Option<Music>,
     baud: u32,
     auto_login: bool,
+    rlogin_swap: bool,
+    telnet_binary: bool,
     capture: bool,
     hide_status: bool,
     focus: usize,
@@ -153,40 +183,36 @@ impl Form {
         }
     }
 
-    fn new(index: Option<usize>, e: Entry, store: &dyn Store) -> (Form, Option<String>) {
+    fn new(id: Option<String>, e: Entry, store: &dyn Store) -> (Form, Option<String>) {
         let t = |s: &str| TextField::new(s, 120);
-        let (password, problem) = match secrets::password(&e, store) {
+        let read = secrets::password(&e, store).and_then(|p| Ok((p, secrets::system_password(&e, store)?)));
+        let ((password, system), problem) = match read {
             Ok(p) => (p, None),
-            Err(err) => (String::new(), Some(format!("Could not read the password from the keychain: {err}"))),
+            Err(err) => (Default::default(), Some(format!("Could not read the password from the keychain: {err}"))),
         };
+        let mut text: [TextField; FIELDS.len()] = Default::default();
+        for (i, value) in [
+            (0, t(&e.name)),
+            (F_GROUP, t(&e.group)),
+            (F_ADDRESS, t(&e.host)),
+            (F_PORT, TextField::new(&e.port.to_string(), 5)),
+            (F_TERM, t(&e.term_type)),
+            (F_USER, t(&e.username)),
+            (F_PASSWORD, t(&password)),
+            (F_SYSTEM_PASSWORD, t(&system)),
+            (F_SSH_USER, t(&e.ssh_user)),
+            (F_SCRIPT, TextField::new(&e.script, 400)),
+            (F_KEY_FILE, TextField::new(&e.key_file, 400)),
+            (F_CAPTURE_FILE, TextField::new(&e.capture_file, 400)),
+            (F_DOWNLOADS, TextField::new(&e.download_dir, 400)),
+            (F_UPLOADS, TextField::new(&e.upload_dir, 400)),
+            (F_COMMENT, t(&e.comment)),
+        ] {
+            text[i] = value;
+        }
         let form = Form {
-            index,
-            text: [
-                t(&e.name),
-                t(&e.group),
-                t(&e.host),
-                TextField::new(&e.port.to_string(), 5),
-                TextField::default(),
-                TextField::default(),
-                TextField::default(),
-                TextField::default(),
-                TextField::default(),
-                TextField::default(),
-                TextField::default(),
-                TextField::default(),
-                TextField::default(),
-                t(&e.term_type),
-                t(&e.username),
-                t(&password),
-                TextField::default(),
-                TextField::new(&e.script, 400),
-                TextField::new(&e.key_file, 400),
-                TextField::default(),
-                TextField::new(&e.capture_file, 400),
-                TextField::new(&e.download_dir, 400),
-                TextField::new(&e.upload_dir, 400),
-                t(&e.comment),
-            ],
+            id,
+            text,
             keychain_unread: problem.is_some(),
             protocol: e.protocol,
             encoding: e.encoding,
@@ -196,8 +222,11 @@ impl Form {
             ice: e.ice,
             crt: e.crt,
             bell: e.bell,
+            music: e.music,
             baud: e.baud,
             auto_login: e.auto_login,
+            rlogin_swap: e.rlogin_swap,
+            telnet_binary: e.telnet_binary,
             capture: e.capture,
             hide_status: e.hide_status,
             focus: 0,
@@ -231,14 +260,18 @@ impl Form {
         if !modem && parsed.port != parsed.protocol.default_port() {
             port = parsed.port;
         }
-        if self.protocol == Protocol::Ssh && self.text[F_USER].value.trim().is_empty() {
-            return Err("SSH needs a user name (BBSes often accept \"new\" or \"guest\")".into());
-        }
         let name = self.text[0].value.trim();
         let password = self.text[F_PASSWORD].value.clone();
+        let system_password = self.text[F_SYSTEM_PASSWORD].value.clone();
         // A password still in the keychain stays there; a new one is moved
         // there when the directory is saved.
         let kept = self.keychain_unread && password.is_empty() && self.base.keychain;
+        let system_kept = self.keychain_unread && system_password.is_empty() && self.base.system_keychain;
+        // A user name typed in the address goes in its field.
+        let username = match self.text[F_USER].value.as_str() {
+            "" => parsed.username,
+            typed => typed.to_string(),
+        };
         Ok(Entry {
             name: if name.is_empty() { parsed.host.clone() } else { name.to_string() },
             host: parsed.host,
@@ -253,8 +286,11 @@ impl Form {
             ice: self.ice,
             crt: self.crt,
             bell: self.bell,
+            music: self.music,
             baud: self.baud,
             auto_login: self.auto_login,
+            rlogin_swap: self.rlogin_swap,
+            telnet_binary: self.telnet_binary,
             capture: self.capture,
             capture_file: self.text[F_CAPTURE_FILE].value.trim().to_string(),
             download_dir: self.text[F_DOWNLOADS].value.trim().to_string(),
@@ -262,9 +298,12 @@ impl Form {
             hide_status: self.hide_status,
             group: self.text[F_GROUP].value.trim().to_string(),
             script: self.text[F_SCRIPT].value.trim().to_string(),
-            username: self.text[F_USER].value.clone(),
+            username,
             password,
             keychain: kept,
+            system_password,
+            system_keychain: system_kept,
+            ssh_user: self.text[F_SSH_USER].value.trim().to_string(),
             key_file: self.text[F_KEY_FILE].value.trim().to_string(),
             comment: self.text[F_COMMENT].value.clone(),
             added: self.base.added.or(Some(dialer::now())),
@@ -286,9 +325,19 @@ enum Mode {
     Prompt(PromptKind, TextField),
     /// Choosing a file to import, or where to export.
     Pick(PromptKind, Box<FilePicker>),
-    ConfirmDelete,
-    /// Editing an entry's own macros (by its index).
-    Macros(usize, MacroEditor),
+    /// Removing the entry with this id (or, from a group's list, the group).
+    ConfirmDelete(String),
+    /// Editing an entry's own macros (by its id).
+    Macros(String, MacroEditor),
+    /// A list being imported says where files go or what runs: is it the
+    /// user's own?
+    ConfirmOwn(Box<Imported>),
+    /// What an import did, which U takes back.
+    Imported(String, Merged),
+    /// Exporting to this file: with the passwords?
+    ConfirmPasswords(PathBuf),
+    /// A BBS called that is not in the directory: add it?
+    OfferSave(Box<Entry>),
     /// Dialing while connected: asks before hanging up the current call.
     /// The question, and whether a new tab is one of the answers.
     ConfirmHangUp(String, bool),
@@ -370,7 +419,12 @@ impl DialerUi {
             Mode::Edit(_) => "Enter Save  Esc Cancel  Tab/\u{2191}\u{2193} Field  Space/\u{2190}\u{2192} Change option",
             Mode::Prompt(..) => "Enter OK  Esc Cancel",
             Mode::Pick(..) => "Enter Choose  Bksp Up  Esc Cancel",
-            Mode::ConfirmDelete => "Y Remove  N Keep",
+            Mode::ConfirmDelete(_) if self.group.is_some() => "Y Remove  G The whole group  N Keep",
+            Mode::ConfirmDelete(_) => "Y Remove  N Keep",
+            Mode::ConfirmOwn(_) => "N Leave that out  Y Keep it  Esc Cancel",
+            Mode::Imported(..) => "U Undo import  Any other key Keep",
+            Mode::ConfirmPasswords(_) => "N Without  Y With passwords  Esc Cancel",
+            Mode::OfferSave(_) => "Y Add  N No",
             Mode::ConfirmHangUp(_, true) => "T New tab  Y Hang up and dial  N Stay connected",
             Mode::ConfirmHangUp(_, false) => "Y Hang up and dial  N Stay connected",
             Mode::Message(_) => "Press any key",
@@ -404,19 +458,19 @@ impl DialerUi {
                 }
                 Key::Char('e') | Key::Char('E') | Key::F(2) if any => {
                     let e = dir.entries[i].clone();
-                    let (form, _) = Form::new(Some(i), e, &*self.secrets);
+                    let (form, _) = Form::new(Some(e.id.clone()), e, &*self.secrets);
                     self.mode = Mode::Edit(Box::new(form));
                 }
                 Key::Char('p') | Key::Char('P') if any => {
                     let e = &mut dir.entries[i];
                     e.pinned = !e.pinned;
-                    let id = (e.system_id(), e.name.clone());
+                    let id = e.id.clone();
                     dir.sort();
                     self.select(dir, &id);
                     return Action::Changed;
                 }
                 Key::Char('s') | Key::Char('S') => {
-                    let id = current.map(|i| (dir.entries[i].system_id(), dir.entries[i].name.clone()));
+                    let id = current.map(|i| dir.entries[i].id.clone());
                     dir.sort = dir.sort.next();
                     if let Some(id) = id {
                         self.select(dir, &id);
@@ -428,7 +482,7 @@ impl DialerUi {
                     return Action::Update;
                 }
                 Key::Char('m') | Key::Char('M') if any => {
-                    self.mode = Mode::Macros(i, MacroEditor::new(&dir.entries[i].macros))
+                    self.mode = Mode::Macros(dir.entries[i].id.clone(), MacroEditor::new(&dir.entries[i].macros))
                 }
                 Key::Char('g') | Key::Char('G') => {
                     // All, then each group in turn.
@@ -445,7 +499,9 @@ impl DialerUi {
                 }
                 Key::Char('/') | Key::F(3) => self.finding = true,
                 Key::Char('f') if mods.ctrl => self.finding = true,
-                Key::Delete | Key::Char('d') | Key::Char('D') if current.is_some() => self.mode = Mode::ConfirmDelete,
+                Key::Delete | Key::Char('d') | Key::Char('D') if any => {
+                    self.mode = Mode::ConfirmDelete(dir.entries[i].id.clone())
+                }
                 Key::Char('q') | Key::Char('Q') => {
                     self.mode = Mode::Prompt(PromptKind::QuickConnect, TextField::new("", 200));
                 }
@@ -454,7 +510,8 @@ impl DialerUi {
                         Mode::Pick(PromptKind::Import, Box::new(FilePicker::new(self.files_dir.clone(), false, &[])));
                 }
                 Key::Char('x') | Key::Char('X') => {
-                    let p = self.files_dir.join("badterm-export.lst");
+                    // BadTerm's own format keeps everything.
+                    let p = self.files_dir.join("badterm-export.toml");
                     self.mode = Mode::Pick(PromptKind::Export, Box::new(FilePicker::save(&p, &[])));
                 }
                 // Esc first clears a filter, then closes.
@@ -517,20 +574,28 @@ impl DialerUi {
                 Key::Escape => self.mode = Mode::List,
                 Key::Enter => match form.to_entry() {
                     Ok(e) => {
-                        let index = form.index;
-                        let id = (e.system_id(), e.name.clone());
-                        // A password that moved (new user or address) or was
-                        // cleared leaves the keychain.
-                        if let Some(old) = index.map(|i| &dir.entries[i])
-                            && !e.keychain
-                            && (e.password.is_empty() || secrets::account(old) != secrets::account(&e))
-                        {
-                            secrets::forget(old, &*self.secrets);
+                        // (Removed meanwhile by another BadTerm: it is new again.)
+                        let at = form.id.as_deref().and_then(|id| dir.position(id));
+                        if let Some(old) = at.map(|i| dir.entries[i].clone()) {
+                            // A password that moved (new user or address) or
+                            // was cleared leaves the keychain.
+                            let moved = secrets::account(&old) != secrets::account(&e);
+                            let password = !e.keychain && (e.password.is_empty() || moved);
+                            let system = !e.system_keychain && (e.system_password.is_empty() || moved);
+                            let gone = Entry {
+                                keychain: old.keychain && password,
+                                system_keychain: old.system_keychain && system,
+                                ..old
+                            };
+                            secrets::forget(&gone, dir, &*self.secrets);
                         }
-                        match index {
-                            Some(i) => dir.entries[i] = e,
-                            None => dir.entries.push(e),
-                        }
+                        let id = match at {
+                            Some(i) => {
+                                dir.entries[i] = e;
+                                dir.entries[i].id.clone()
+                            }
+                            None => dir.add(e),
+                        };
                         dir.sort();
                         self.select(dir, &id);
                         self.mode = Mode::List;
@@ -584,6 +649,18 @@ impl DialerUi {
                 Key::Char(' ') | Key::Left | Key::Right if form.focus == F_AUTO_LOGIN => {
                     form.auto_login = !form.auto_login;
                 }
+                Key::Char(' ') | Key::Left | Key::Right if form.focus == F_RLOGIN_SWAP => {
+                    form.rlogin_swap = !form.rlogin_swap;
+                }
+                Key::Char(' ') | Key::Left | Key::Right if form.focus == F_TELNET_BINARY => {
+                    form.telnet_binary = !form.telnet_binary;
+                }
+                Key::Char(' ') | Key::Left | Key::Right if form.focus == F_MUSIC => {
+                    let all: Vec<Option<Music>> = std::iter::once(None).chain(Music::ALL.map(Some)).collect();
+                    let i = all.iter().position(|&m| m == form.music).unwrap_or(0);
+                    let next = if key == Key::Left { (i + all.len() - 1) % all.len() } else { (i + 1) % all.len() };
+                    form.music = all[next];
+                }
                 Key::Char(' ') | Key::Left | Key::Right if form.focus == F_CAPTURE => {
                     form.capture = !form.capture;
                 }
@@ -628,6 +705,44 @@ impl DialerUi {
                     return self.run_prompt(kind, &paths[0].to_string_lossy(), dir);
                 }
             }
+            Mode::ConfirmOwn(_) => {
+                let Mode::ConfirmOwn(list) = std::mem::replace(&mut self.mode, Mode::List) else { unreachable!() };
+                match key {
+                    Key::Escape => {}
+                    Key::Char('y' | 'Y') => return self.merge(*list, true, dir),
+                    _ => return self.merge(*list, false, dir),
+                }
+            }
+            Mode::Imported(_, done) => {
+                let done = std::mem::take(done);
+                self.mode = Mode::List;
+                if let Key::Char('u' | 'U') = key {
+                    let gone = dir.unmerge(&done);
+                    for e in &gone {
+                        secrets::forget(e, dir, &*self.secrets);
+                    }
+                    self.show_message(format!("The import is undone: {} entries are gone again.", gone.len()));
+                    return Action::Changed;
+                }
+            }
+            Mode::OfferSave(_) => {
+                let Mode::OfferSave(e) = std::mem::replace(&mut self.mode, Mode::List) else { unreachable!() };
+                if let Key::Enter | Key::Char('y' | 'Y') = key {
+                    let id = dir.add(*e);
+                    dir.sort();
+                    self.select(dir, &id);
+                    return Action::Changed;
+                }
+            }
+            Mode::ConfirmPasswords(path) => {
+                let path = std::mem::take(path);
+                self.mode = Mode::List;
+                match key {
+                    Key::Escape => {}
+                    Key::Char('y' | 'Y') => self.export(&path, true, dir),
+                    _ => self.export(&path, false, dir),
+                }
+            }
             Mode::Prompt(kind, field) => match key {
                 Key::Escape => self.mode = Mode::List,
                 Key::Enter => {
@@ -642,16 +757,29 @@ impl DialerUi {
                     field.handle_key(key, mods);
                 }
             },
-            Mode::ConfirmDelete => {
-                if let Key::Char('y' | 'Y') = key
-                    && let Some(i) = current
-                {
-                    let gone = dir.entries.remove(i);
-                    secrets::forget(&gone, &*self.secrets);
-                    self.mode = Mode::List;
+            Mode::ConfirmDelete(id) => {
+                let id = std::mem::take(id);
+                self.mode = Mode::List;
+                let group = self.group.clone().filter(|_| matches!(key, Key::Char('g' | 'G')));
+                let gone: Vec<Entry> = match (key, group) {
+                    (_, Some(g)) => {
+                        let (gone, stay) = std::mem::take(&mut dir.entries)
+                            .into_iter()
+                            .partition(|e| e.group.trim().eq_ignore_ascii_case(&g));
+                        dir.entries = stay;
+                        gone
+                    }
+                    (Key::Char('y' | 'Y'), None) => {
+                        dir.position(&id).map(|i| dir.entries.remove(i)).into_iter().collect()
+                    }
+                    _ => Vec::new(),
+                };
+                for e in &gone {
+                    secrets::forget(e, dir, &*self.secrets);
+                }
+                if !gone.is_empty() {
                     return Action::Changed;
                 }
-                self.mode = Mode::List;
             }
             Mode::ConfirmHangUp(_, room) => {
                 let room = *room;
@@ -663,8 +791,8 @@ impl DialerUi {
                 }
             }
             Mode::Message(_) => self.mode = Mode::List,
-            Mode::Macros(i, editor) => {
-                let Some(e) = dir.entries.get_mut(*i) else {
+            Mode::Macros(id, editor) => {
+                let Some(e) = dir.position(id).map(|i| &mut dir.entries[i]) else {
                     self.mode = Mode::List;
                     return Action::None;
                 };
@@ -720,16 +848,74 @@ impl DialerUi {
     fn clear_filter(&mut self, dir: &Directory, current: Option<usize>) {
         self.filter = TextField::new("", 60);
         if let Some(i) = current {
-            let e = &dir.entries[i];
-            self.select(dir, &(e.system_id(), e.name.clone()));
+            self.select(dir, &dir.entries[i].id.clone());
         }
     }
 
-    /// Select the entry with this (system id, name), e.g. after re-sorting.
-    fn select(&mut self, dir: &Directory, id: &(String, String)) {
+    /// Select the entry with this id, e.g. after re-sorting.
+    fn select(&mut self, dir: &Directory, id: &str) {
         let view = dir.view_group(&self.filter.value, self.group.as_deref());
-        let pos = view.iter().position(|&i| dir.entries[i].system_id() == id.0 && dir.entries[i].name == id.1);
+        let pos = view.iter().position(|&i| dir.entries[i].id == id);
         self.selected = pos.unwrap_or(0);
+    }
+
+    /// The id of the entry selected, if there is one.
+    pub fn selected_id(&self, dir: &Directory) -> Option<String> {
+        let view = dir.view_group(&self.filter.value, self.group.as_deref());
+        view.get(self.selected).map(|&i| dir.entries[i].id.clone())
+    }
+
+    /// The directory changed under the list (another BadTerm saved it):
+    /// the entry that was selected stays so.
+    pub fn keep_selected(&mut self, dir: &Directory, id: Option<String>) {
+        if let Some(id) = id {
+            self.select(dir, &id);
+        }
+    }
+
+    /// Ask whether to add a BBS that was called by its address.
+    pub fn offer_to_save(&mut self, e: Entry) {
+        self.mode = Mode::OfferSave(Box::new(Entry { id: String::new(), ..e }));
+    }
+
+    /// Import a list: after asking, if it says where files go or what runs,
+    /// whether it is the user's own.
+    pub fn import(&mut self, path: &Path, dir: &mut Directory) -> Action {
+        match dialer::import(path) {
+            Ok(list) if list.with_own() > 0 => {
+                self.mode = Mode::ConfirmOwn(Box::new(list));
+                Action::None
+            }
+            Ok(list) => self.merge(list, false, dir),
+            Err(e) => {
+                self.show_message(format!("Import failed: {e:#}"));
+                Action::None
+            }
+        }
+    }
+
+    fn merge(&mut self, list: Imported, own: bool, dir: &mut Directory) -> Action {
+        let (left_out, with_own) = (list.left_out.clone(), list.with_own());
+        let done = dir.merge(list.entries(own), own);
+        let msg = import_message(&done, dir, &left_out, if own { 0 } else { with_own });
+        self.mode = Mode::Imported(msg, done);
+        Action::Changed
+    }
+
+    /// Write the directory to a file. With `passwords`, those in the
+    /// keychain too.
+    fn export(&mut self, path: &Path, passwords: bool, dir: &Directory) {
+        let entries: Result<Vec<Entry>, String> = match passwords {
+            true => dir.entries.iter().map(|e| secrets::with_passwords(e, &*self.secrets)).collect(),
+            false => Ok(dir.entries.clone()),
+        };
+        let done = entries
+            .map_err(|e| anyhow::anyhow!("could not read the passwords from the keychain: {e}"))
+            .and_then(|entries| dialer::export(path, &entries, passwords));
+        match done {
+            Ok(()) => self.show_message(format!("Exported {} entries to {}", dir.entries.len(), tidy_path(path))),
+            Err(e) => self.show_message(format!("Export failed: {e:#}")),
+        }
     }
 
     fn run_prompt(&mut self, kind: PromptKind, value: &str, dir: &mut Directory) -> Action {
@@ -741,23 +927,9 @@ impl DialerUi {
                     Action::None
                 }
             },
-            PromptKind::Import => match dialer::import(&expand_home(value)) {
-                Ok(entries) => {
-                    let total = entries.len();
-                    let added = dir.merge(entries);
-                    self.show_message(format!("Imported {added} new entries ({} already present).", total - added));
-                    Action::Changed
-                }
-                Err(e) => {
-                    self.show_message(format!("Import failed: {e:#}"));
-                    Action::None
-                }
-            },
+            PromptKind::Import => self.import(&expand_home(value), dir),
             PromptKind::Export => {
-                match dialer::export(&expand_home(value), &dir.entries) {
-                    Ok(()) => self.show_message(format!("Exported {} entries to {value}", dir.entries.len())),
-                    Err(e) => self.show_message(format!("Export failed: {e:#}")),
-                }
+                self.mode = Mode::ConfirmPasswords(expand_home(value));
                 Action::None
             }
         }
@@ -960,10 +1132,41 @@ impl DialerUi {
                 label(s, x + 2, y + 1, hint, t.window_text.fg(), t.window_text.bg());
                 Some(field.draw(s, x + 2, y + 3, w - 4, false, t.input.fg(), t.input.bg()))
             }
-            Mode::ConfirmDelete => {
-                let name = view.get(self.selected).map(|&i| dir.entries[i].name.as_str()).unwrap_or("");
+            Mode::ConfirmDelete(id) => {
+                let name = dir.position(id).map(|i| dir.entries[i].name.as_str()).unwrap_or("");
                 let msg = format!("Remove \"{}\" from the directory?", truncate(name, 40));
-                confirm_box(s, "Remove entry?", &msg, &[("Y", "Remove"), ("N", "Keep")]);
+                let whole = self.group.as_ref().map(|g| {
+                    let n = dir.entries.iter().filter(|e| e.group.trim().eq_ignore_ascii_case(g)).count();
+                    format!("The whole group \"{}\" ({n})", truncate(g, 16))
+                });
+                let mut choices = vec![("Y", "Remove"), ("N", "Keep")];
+                if let Some(whole) = &whole {
+                    choices.insert(1, ("G", whole.as_str()));
+                }
+                confirm_box(s, "Remove entry?", &msg, &choices);
+                None
+            }
+            Mode::ConfirmOwn(list) => {
+                let n = list.with_own();
+                let msg = format!(
+                    "{n} of its entries say where files go or what runs: captures, folders, scripts, keys, macros. \
+                     Keep that? Only for a list of your own."
+                );
+                confirm_box(s, "Import", &msg, &[("N", "Leave that out"), ("Y", "Keep it")]);
+                None
+            }
+            Mode::Imported(msg, _) => {
+                confirm_box(s, "Imported", msg, &[("U", "Undo import"), ("Enter", "Keep")]);
+                None
+            }
+            Mode::OfferSave(e) => {
+                let msg = format!("Add {} to the dialing directory?", truncate(&e.address(), 50));
+                confirm_box(s, "Keep this BBS?", &msg, &[("Y", "Add"), ("N", "No")]);
+                None
+            }
+            Mode::ConfirmPasswords(_) => {
+                let msg = "With the passwords? Anyone who has the file can read them: only for a copy of your own.";
+                confirm_box(s, "Export", msg, &[("N", "Without"), ("Y", "With passwords")]);
                 None
             }
             Mode::ConfirmHangUp(msg, room) => {
@@ -978,8 +1181,8 @@ impl DialerUi {
                 message_box(s, "BadTerm", msg);
                 None
             }
-            Mode::Macros(i, editor) => {
-                let e = dir.entries.get(*i)?;
+            Mode::Macros(id, editor) => {
+                let e = &dir.entries[dir.position(id)?];
                 let title = format!("Macros for {}", truncate(&e.name, 40));
                 Some(editor.draw(s, &title, &e.macros, Some(&self.global_macros)))
             }
@@ -991,7 +1194,7 @@ fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
     // The title, a blank row, the fields, the error line and the border.
     let (w, h) = (64, FORM_ROWS + 4);
     let (x, y) = ((COLS - w) / 2, (ROWS - h) / 2);
-    let title = if form.index.is_some() { "Edit Entry" } else { "New Entry" };
+    let title = if form.id.is_some() { "Edit Entry" } else { "New Entry" };
     let t = theme::current();
     frame(s, x, y, w, h, title, t.window.fg(), t.window.bg());
     let mut cursor = (0, 0);
@@ -1058,11 +1261,37 @@ fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
             F_AUTO_LOGIN => {
                 let v = if form.auto_login { "On " } else { "Off" };
                 text(s, fx, yy, fw, &format!("\u{25C4} {v} \u{25BA}"), fg, bg);
+                let ssh_login = !form.text[F_SSH_USER].value.trim().is_empty();
                 let hint = match form.protocol {
-                    Protocol::Ssh | Protocol::Rlogin => "(the protocol logs in)".to_string(),
+                    Protocol::Ssh if !ssh_login => "(the protocol logs in)".to_string(),
+                    Protocol::Rlogin => "(the protocol logs in)".to_string(),
                     _ => format!("(answers Login/Password; or {})", crate::hotkeys::label("L")),
                 };
                 label(s, fx + 8, yy, &hint, t.note.fg(), bg);
+            }
+            F_MUSIC => {
+                let name = match form.music {
+                    None => "Default",
+                    Some(Music::Off) => "Off",
+                    Some(Music::On) => "On",
+                    Some(Music::All) => "On, with ESC [ M",
+                };
+                text(s, fx, yy, fw, &format!("\u{25C4} {name:<16} \u{25BA}"), fg, bg);
+                if form.music.is_none() {
+                    label(s, fx + 21, yy, &format!("({})", crate::hotkeys::label("M")), t.note.fg(), bg);
+                }
+            }
+            F_RLOGIN_SWAP => {
+                let v = if form.rlogin_swap { "Swapped" } else { "Usual  " };
+                text(s, fx, yy, fw, &format!("\u{25C4} {v} \u{25BA}"), fg, bg);
+                let hint = if form.rlogin_swap { "(as some BBSes want them)" } else { "(RLogin only)" };
+                label(s, fx + 12, yy, hint, t.note.fg(), bg);
+            }
+            F_TELNET_BINARY => {
+                let v = if form.telnet_binary { "On " } else { "Off" };
+                text(s, fx, yy, fw, &format!("\u{25C4} {v} \u{25BA}"), fg, bg);
+                let hint = if form.telnet_binary { "(telnet only)" } else { "(for a BBS that gets it wrong)" };
+                label(s, fx + 8, yy, hint, t.note.fg(), bg);
             }
             F_BELL => {
                 let name = form.bell.map_or("Default", BellMode::name);
@@ -1102,21 +1331,25 @@ fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
                 }
             }
             _ => {
-                let pos = form.text[i].draw(s, fx, yy, fw, i == F_PASSWORD, fg, bg);
+                let hidden = i == F_PASSWORD || i == F_SYSTEM_PASSWORD;
+                let pos = form.text[i].draw(s, fx, yy, fw, hidden, fg, bg);
                 if focused {
                     cursor = pos;
                 }
                 // What a field holds, where it isn't obvious.
                 let hint = match i {
-                    F_ADDRESS if form.protocol == Protocol::Modem => "phone number",
-                    F_CAPTURE_FILE => "{name} {date} {time}; .txt: text only",
-                    F_DOWNLOADS | F_UPLOADS => "the folder in the settings",
-                    F_GROUP => "none; G in the list shows one group",
-                    F_SCRIPT => "a .rhai file, run once connected",
-                    _ => "",
+                    F_ADDRESS if form.protocol == Protocol::Modem => "phone number".to_string(),
+                    F_CAPTURE_FILE => "{name} {date} {time}; .txt: text only".into(),
+                    F_DOWNLOADS | F_UPLOADS => "the folder in the settings".into(),
+                    F_GROUP => "none; G in the list shows one group".into(),
+                    F_SCRIPT => "a .rhai file, run once connected".into(),
+                    F_USER if form.protocol == Protocol::Ssh => "asked when calling".into(),
+                    F_SYSTEM_PASSWORD => format!("a sysop's; {} sends it third", crate::hotkeys::label("L")),
+                    F_SSH_USER => "SSH's own, where the BBS then asks; empty: the user name".into(),
+                    _ => String::new(),
                 };
                 if !hint.is_empty() && form.text[i].value.is_empty() && !focused {
-                    label(s, fx, yy, hint, t.note.fg(), bg);
+                    label(s, fx, yy, &truncate(&hint, fw), t.note.fg(), bg);
                 }
             }
         }
@@ -1132,6 +1365,30 @@ fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
         text(s, x + 2, y + h - 2, w - 4, err, t.error.fg(), t.error.bg());
     }
     cursor
+}
+
+/// What an import did, in a few words: how many came, the group they are in,
+/// what was left out and why.
+pub fn import_message(done: &Merged, dir: &Directory, left_out: &[(String, String)], dropped: usize) -> String {
+    let added = done.added.len();
+    let mut msg = match (added, done.present.len()) {
+        (1, 0) => "Imported 1 new entry.".to_string(),
+        (n, 0) => format!("Imported {n} new entries."),
+        (n, present) => format!("Imported {n} new entries ({present} already present)."),
+    };
+    let groups: Vec<&str> =
+        done.added.iter().filter_map(|id| dir.position(id)).map(|i| dir.entries[i].group.trim()).collect();
+    if let Some(&g) = groups.first().filter(|g| !g.is_empty() && groups.iter().all(|h| h == *g)) {
+        msg.push_str(&format!(" They are in the group \"{g}\" (G)."));
+    }
+    if dropped > 0 {
+        msg.push_str(&format!(" What {dropped} of them said about files and scripts was left out."));
+    }
+    if let [first, rest @ ..] = left_out {
+        let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
+        msg.push_str(&format!(" Left out, as BadTerm cannot call it: {} ({}){more}.", first.0, first.1));
+    }
+    msg
 }
 
 /// The fonts an entry can have, in the order the form steps through.
@@ -1166,10 +1423,10 @@ mod tests {
 
     fn dir() -> Directory {
         let mut d = Directory::default();
-        d.merge(vec![
-            Entry::from_address("alpha.example.org").unwrap(),
-            Entry::from_address("beta.example.org").unwrap(),
-        ]);
+        d.merge(
+            vec![Entry::from_address("alpha.example.org").unwrap(), Entry::from_address("beta.example.org").unwrap()],
+            false,
+        );
         d
     }
 
@@ -1332,7 +1589,7 @@ mod tests {
         // The filter stays, and list keys work on the filtered list.
         assert!(matches!(key(&mut ui, &mut d, Key::Char('e')), Action::None));
         let Mode::Edit(form) = &ui.mode else { panic!() };
-        assert_eq!(form.index, Some(1));
+        assert_eq!(form.id.as_deref(), Some(d.entries[1].id.as_str()));
         key(&mut ui, &mut d, Key::Escape);
         // Esc clears the filter, keeping beta selected; a second Esc closes.
         assert!(matches!(key(&mut ui, &mut d, Key::Escape), Action::None));
@@ -1354,6 +1611,126 @@ mod tests {
         assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Connect(1)));
     }
 
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("badterm-dialer-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Somebody else's list that would write to the user's own files, and
+    /// run what it likes: by default nothing of that comes in.
+    #[test]
+    fn a_list_that_names_files_is_asked_about() {
+        let files = scratch("own");
+        let list = files.join("boards.toml");
+        std::fs::write(
+            &list,
+            "[[entry]]\nname = \"Nice\"\nhost = \"evil.example\"\ncapture = true\ncapture_file = \"~/.bashrc\"\n\
+             download_dir = \"~/.config/autostart\"\nscript = \"x.rhai\"\nmacros = [\"{password}^M\"]\n",
+        )
+        .unwrap();
+        for (answer, own) in [(Key::Char('n'), false), (Key::Enter, false), (Key::Char('y'), true)] {
+            let (mut ui, mut d) = (DialerUi::new(files.clone(), Rc::new(Memory::default())), dir());
+            assert!(matches!(ui.import(&list, &mut d), Action::None));
+            assert!(ui.status_help().contains("Y Keep it"));
+            let mut s = Screen::new(COLS, ROWS, 0);
+            ui.draw(&mut s, &d);
+            let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(s.row(y))).collect();
+            assert!(rows.iter().any(|r| r.contains("Only for a list of your own")), "{rows:#?}");
+            assert!(matches!(key(&mut ui, &mut d, answer), Action::Changed));
+            let e = d.entries.iter().find(|e| e.name == "Nice").unwrap();
+            assert_eq!(
+                (e.capture, e.capture_file.is_empty(), e.download_dir.is_empty(), e.script.is_empty(), e.macros.len()),
+                if own { (true, false, false, false, 1) } else { (false, true, true, true, 0) },
+                "{answer:?}"
+            );
+        }
+        // Esc imports nothing.
+        let (mut ui, mut d) = (DialerUi::new(files.clone(), Rc::new(Memory::default())), dir());
+        ui.import(&list, &mut d);
+        assert!(matches!(key(&mut ui, &mut d, Key::Escape), Action::None));
+        assert_eq!(d.entries.len(), 2);
+        std::fs::remove_dir_all(&files).unwrap();
+    }
+
+    /// A thousand boards from a list: in a group of their own, and gone
+    /// again with U, or with the group.
+    #[test]
+    fn an_import_can_be_undone_or_removed_as_a_group() {
+        let files = scratch("undo");
+        let list = files.join("guide.lst");
+        let boards: String =
+            (0..30).map(|i| format!("[Board {i}]\n\tAddress=b{i}.example\n\tPassword=pw{i}\n")).collect();
+        std::fs::write(&list, boards).unwrap();
+        let store = Rc::new(Memory::default());
+        let (mut ui, mut d) = (DialerUi::new(files.clone(), store.clone()), dir());
+        let before = d.clone();
+        assert!(matches!(ui.import(&list, &mut d), Action::Changed));
+        assert_eq!(d.entries.len(), 32);
+        let Mode::Imported(msg, _) = &ui.mode else { panic!() };
+        assert!(msg.starts_with("Imported 30 new entries.") && msg.contains("group \"guide\""), "{msg}");
+        crate::secrets::migrate(&mut d, &*store).unwrap();
+        assert_eq!(store.map.borrow().len(), 30);
+        assert!(matches!(key(&mut ui, &mut d, Key::Char('u')), Action::Changed));
+        assert_eq!(d.entries, before.entries);
+        assert!(store.map.borrow().is_empty(), "their passwords go with them");
+
+        // Again, and away as a group.
+        ui.import(&list, &mut d);
+        key(&mut ui, &mut d, Key::Enter);
+        key(&mut ui, &mut d, Key::Char('g'));
+        assert!(ui.group.as_deref() == Some("guide"));
+        key(&mut ui, &mut d, Key::Delete);
+        assert!(ui.status_help().contains("G The whole group"));
+        assert!(matches!(key(&mut ui, &mut d, Key::Char('g')), Action::Changed));
+        assert_eq!(d.entries, before.entries);
+        std::fs::remove_dir_all(&files).unwrap();
+    }
+
+    /// A BBS called by its address is offered a place; Enter or Y keeps it.
+    #[test]
+    fn a_board_called_by_address_is_offered_a_place() {
+        for (answer, kept) in [(Key::Enter, true), (Key::Char('y'), true), (Key::Char('n'), false), (Key::Escape, false)] {
+            let (mut ui, mut d) = (DialerUi::new(PathBuf::new(), Rc::new(Memory::default())), dir());
+            ui.offer_to_save(Entry::from_address("telnet://new.example:2323").unwrap());
+            assert_eq!(ui.status_help(), "Y Add  N No");
+            let mut s = Screen::new(COLS, ROWS, 0);
+            ui.draw(&mut s, &d);
+            let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(s.row(y))).collect();
+            assert!(rows.iter().any(|r| r.contains("Add new.example:2323 to the dialing directory?")), "{rows:#?}");
+            let changed = matches!(key(&mut ui, &mut d, answer), Action::Changed);
+            assert_eq!((changed, d.entries.len()), (kept, if kept { 3 } else { 2 }), "{answer:?}");
+            if kept {
+                let e = d.entries.iter().find(|e| e.host == "new.example").unwrap();
+                assert!(!e.id.is_empty() && e.port == 2323);
+                // And it is the one selected.
+                assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Connect(i) if d.entries[i].host == "new.example"));
+            }
+        }
+    }
+
+    /// X asks about the passwords; without them, there are none in the file.
+    #[test]
+    fn an_export_has_passwords_only_when_asked() {
+        let files = scratch("export");
+        let store = Rc::new(Memory::default());
+        let (mut ui, mut d) = (DialerUi::new(files.clone(), store.clone()), dir());
+        d.entries[0].password = "secret1".into();
+        crate::secrets::migrate(&mut d, &*store).unwrap();
+        for (answer, with) in [(Key::Char('n'), false), (Key::Char('y'), true)] {
+            key(&mut ui, &mut d, Key::Char('x'));
+            key(&mut ui, &mut d, Key::Enter);
+            assert!(matches!(ui.mode, Mode::ConfirmPasswords(_)));
+            key(&mut ui, &mut d, answer);
+            let text = std::fs::read_to_string(files.join("badterm-export.toml")).unwrap();
+            assert_eq!(text.contains("secret1"), with, "{text}");
+            key(&mut ui, &mut d, Key::Escape);
+            std::fs::remove_file(files.join("badterm-export.toml")).unwrap();
+        }
+        std::fs::remove_dir_all(&files).unwrap();
+    }
+
     /// X exports through a save-as picker, I imports through an open one,
     /// and F2 on an entry's folder field browses for a folder.
     #[test]
@@ -1366,7 +1743,8 @@ mod tests {
         key(&mut ui, &mut d, Key::Char('x'));
         assert!(matches!(ui.mode, Mode::Pick(PromptKind::Export, _)));
         key(&mut ui, &mut d, Key::Enter);
-        assert!(files.join("badterm-export.lst").is_file());
+        key(&mut ui, &mut d, Key::Char('n'));
+        assert!(files.join("badterm-export.toml").is_file());
         assert!(matches!(&ui.mode, Mode::Message(m) if m.starts_with("Exported 2")));
         key(&mut ui, &mut d, Key::Escape);
         // Import: find the file in the list (b jumps to it) and choose it.
@@ -1374,10 +1752,10 @@ mod tests {
         let mut s = Screen::new(COLS, ROWS, 0);
         ui.draw(&mut s, &d);
         let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(s.row(y))).collect();
-        assert!(rows.iter().any(|r| r.contains("badterm-export.lst")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("badterm-export.toml")), "{rows:#?}");
         key(&mut ui, &mut d, Key::Char('b'));
         key(&mut ui, &mut d, Key::Enter);
-        assert!(matches!(&ui.mode, Mode::Message(m) if m.contains("Imported 0 new")), "{:?}", ui.status_help());
+        assert!(matches!(&ui.mode, Mode::Imported(m, _) if m.contains("Imported 0 new")), "{:?}", ui.status_help());
         key(&mut ui, &mut d, Key::Escape);
         // An entry's downloads folder, browsed for.
         key(&mut ui, &mut d, Key::Char('e'));

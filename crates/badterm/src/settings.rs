@@ -4,43 +4,16 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub use badterm_core::dialer::BellMode;
+use anyhow::{Context as _, Result};
+pub use badterm_core::dialer::{BellMode, Music};
+use badterm_core::files;
 pub use badterm_core::modem::ModemConfig;
 use serde::{Deserialize, Serialize};
+use toml::{Table, Value};
 
 use crate::crt::{CrtMode, Curvature, Glow, Scanlines};
 use crate::ui::metal::Art;
 use crate::ui::theme::Theme;
-
-/// Which sound to play (Alt-M): ANSI music, and SyncTERM's audio.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Music {
-    Off,
-    /// Music started by `ESC [ N` or `ESC [ |`.
-    #[default]
-    On,
-    /// Also `ESC [ M` without a parameter, which otherwise deletes a line.
-    All,
-}
-
-impl Music {
-    pub fn next(self) -> Music {
-        match self {
-            Music::Off => Music::On,
-            Music::On => Music::All,
-            Music::All => Music::Off,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Music::Off => "BBS sound and music off",
-            Music::On => "BBS sound and music on",
-            Music::All => "BBS sound and music on, including ESC[M",
-        }
-    }
-}
 
 /// The shape the text area is shown at.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +176,9 @@ pub struct Settings {
     pub bell: BellMode,
     /// Call a busy or unreachable BBS again, a few times.
     pub redial: bool,
+    /// After a call to a BBS that is not in the dialing directory, ask
+    /// whether to add it.
+    pub offer_to_save: bool,
     /// The colors of BadTerm's own screens.
     pub colors: Theme,
     /// The monitor bezel drawn around the screen, by name; empty for none.
@@ -265,6 +241,7 @@ impl Default for Settings {
             volume: 100,
             bell: BellMode::default(),
             redial: true,
+            offer_to_save: true,
             colors: Theme::default(),
             bezel: String::new(),
             macros: vec![String::new(); crate::macros::COUNT],
@@ -282,29 +259,120 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// How a call's sound is set.
-    pub fn sound_for(&self, term: &mut badterm_core::Terminal) {
-        term.music_on_csi_m = self.music == Music::All;
+    /// How a call's sound is set: `music` is the call's own choice, or the
+    /// settings'.
+    pub fn sound_for(music: Music, term: &mut badterm_core::Terminal) {
+        term.music_on_csi_m = music == Music::All;
         term.audio_delay = crate::sound::DELAY;
-        term.play_music(self.music != Music::Off);
+        term.play_music(music != Music::Off);
     }
 
-    /// Load the settings; a missing or unreadable file gives the defaults.
-    pub fn load(path: &Path) -> Settings {
-        match std::fs::read_to_string(path) {
-            Ok(s) => toml::from_str(&s).unwrap_or_else(|e| {
-                log::warn!("ignoring {}: {e}", path.display());
-                Settings::default()
-            }),
-            Err(_) => Settings::default(),
-        }
+    /// The settings a file's table says, as far as this BadTerm can read
+    /// them; the rest are the defaults.
+    fn from_table(table: &Table) -> Settings {
+        Value::Table(files::readable::<Settings>(table)).try_into().unwrap_or_default()
     }
 
-    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+    fn to_table(&self) -> Table {
+        // (Nothing in the settings is beyond TOML.)
+        Table::try_from(self).unwrap_or_default()
+    }
+}
+
+/// What kind of settings file this is, for BadTerms to come.
+const VERSION: i64 = 1;
+
+/// `settings.toml`, which every BadTerm that is running shares. A save
+/// writes what was changed in this one, setting by setting, into the file as
+/// it is by then: what another window changed stays, and so does what this
+/// version cannot read (a newer one's settings, or a value it does not
+/// know), unless it is changed here.
+pub struct SettingsFile {
+    path: PathBuf,
+    /// The settings as they were last read or saved here.
+    base: Table,
+    /// The settings the file had then: one gone since was taken out by
+    /// another window, and is not put back.
+    had: Vec<String>,
+    /// Something to tell the user about the file, once.
+    problem: Option<String>,
+}
+
+impl SettingsFile {
+    /// Read the settings. A file that is not there, or cannot be read, gives
+    /// the defaults; one that is damaged gives what can be read of it, and
+    /// is kept as it was beside it.
+    pub fn open(path: &Path) -> (SettingsFile, Settings) {
+        files::make_private(path);
+        let mut file = SettingsFile { path: path.to_path_buf(), base: Table::new(), had: Vec::new(), problem: None };
+        let table = match file.read() {
+            Ok(t) => t,
+            Err(e) => {
+                file.problem = Some(format!("Could not read the settings: {e:#}. The defaults are used for now."));
+                Table::new()
+            }
+        };
+        let settings = Settings::from_table(&table);
+        file.base = settings.to_table();
+        (file, settings)
+    }
+
+    /// What there is to tell the user about the file, once.
+    pub fn problem(&mut self) -> Option<String> {
+        self.problem.take()
+    }
+
+    /// The file's table now; an empty one if it isn't there. One that could
+    /// not all be read is kept aside first.
+    fn read(&mut self) -> Result<Table> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.had.clear();
+                return Ok(Table::new());
+            }
+            Err(e) => return Err(e).with_context(|| format!("reading {}", self.path.display())),
+        };
+        let (table, whole) = files::read_toml(&String::from_utf8_lossy(&bytes));
+        if !whole {
+            let kept = match files::set_aside(&self.path, &bytes) {
+                Ok(to) => format!("it is kept as {}", to.display()),
+                Err(e) => format!("it could not be kept: {e}"),
+            };
+            log::warn!("{} was damaged; {kept}", self.path.display());
+            self.problem =
+                Some(format!("The settings file was damaged: what could be read of it is used, and {kept}."));
         }
-        std::fs::write(path, toml::to_string_pretty(self)?)?;
+        self.had = table.keys().cloned().collect();
+        Ok(table)
+    }
+
+    /// Save what was changed in `settings` since they were last read or
+    /// saved here. A file that cannot be read is not written over.
+    pub fn save(&mut self, settings: &Settings) -> Result<()> {
+        let _turn = files::lock(&self.path);
+        let had = std::mem::take(&mut self.had);
+        let mut table = self.read()?;
+        let before = table.clone();
+        let now = settings.to_table();
+        files::put_changes(&mut table, &self.base, &now);
+        // Settings the file has never had are written out, so that it says
+        // them all.
+        for (key, value) in &now {
+            if !table.contains_key(key) && !had.contains(key) {
+                table.insert(key.clone(), value.clone());
+            }
+        }
+        if !table.contains_key("version") {
+            table = Table::from_iter([("version".to_string(), Value::Integer(VERSION))].into_iter().chain(table));
+        }
+        if table != before || !self.path.exists() {
+            let text = files::toml_text(table.clone())?;
+            files::write_private(&self.path, text.as_bytes())
+                .with_context(|| format!("writing {}", self.path.display()))?;
+        }
+        self.had = table.keys().cloned().collect();
+        self.base = now;
         Ok(())
     }
 }
@@ -329,6 +397,7 @@ mod tests {
             volume: 40,
             bell: BellMode::Visual,
             redial: false,
+            offer_to_save: false,
             colors,
             bezel: "Beige".into(),
             macros: vec!["{user}^M".into(); 10],
@@ -356,6 +425,189 @@ mod tests {
         assert_eq!((s.aspect, s.scaling), (Aspect::Square, ScaleMode::Stretch));
         let s: Settings = toml::from_str("aspect = \"16:9\"").unwrap();
         assert_eq!(s.aspect, Aspect::SixteenNine);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("badterm-settings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("settings.toml")
+    }
+
+    fn set_aside(path: &Path) -> Vec<Vec<u8>> {
+        let dir = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten();
+        dir.filter(|e| e.file_name().to_string_lossy().contains(".bad-"))
+            .map(|e| std::fs::read(e.path()).unwrap())
+            .collect()
+    }
+
+    /// Settings nobody would have by chance.
+    fn chosen() -> Settings {
+        Settings {
+            crt: CrtMode::Green,
+            volume: 40,
+            check_updates: false,
+            macros: vec!["{user}^M".into(); 10],
+            folders: Folders { downloads: Some("/tmp/dl".into()), ..Folders::default() },
+            modem: ModemConfig { device: "/dev/ttyUSB0".into(), init: "AT&F".into(), ..ModemConfig::default() },
+            entry_screen: (80, 50),
+            hotkeys: [("D".to_string(), "Y".to_string())].into(),
+            window: WindowState { width: Some(1280), height: Some(800), ..WindowState::default() },
+            ..Settings::default()
+        }
+    }
+
+    /// Open, move the window, close: what happens at every exit.
+    fn open_and_close(path: &Path) -> Settings {
+        let (mut file, mut s) = SettingsFile::open(path);
+        s.window.width = Some(1000);
+        file.save(&s).unwrap();
+        s
+    }
+
+    /// One value a later version might write, of a setting this one has,
+    /// and one setting it has not: they cost themselves and no more.
+    #[test]
+    fn a_value_from_a_newer_badterm_costs_only_itself() {
+        let path = scratch("newer");
+        let text = files::toml_text(chosen().to_table()).unwrap();
+        let text = text.replace("scaling = \"fit\"", "scaling = \"pixel-perfect\"") + "\nfuture = \"x\"\n";
+        std::fs::write(&path, &text).unwrap();
+        open_and_close(&path);
+        let (_, s) = SettingsFile::open(&path);
+        assert_eq!(s, Settings { window: WindowState { width: Some(1000), ..chosen().window }, ..chosen() });
+        let now = std::fs::read_to_string(&path).unwrap();
+        assert!(now.contains("scaling = \"pixel-perfect\"") && now.contains("future = \"x\""), "{now}");
+        assert!(set_aside(&path).is_empty());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// Each setting in turn with a value that cannot be read: the others
+    /// are all there after a load, a save and a load, and so is that one.
+    #[test]
+    fn one_unreadable_value_per_key() {
+        let path = scratch("each");
+        let table = chosen().to_table();
+        for key in table.keys() {
+            let mut bad = table.clone();
+            bad.insert(key.clone(), Value::String("\u{1f47d}".into()));
+            std::fs::write(&path, files::toml_text(bad).unwrap()).unwrap();
+            let s = open_and_close(&path);
+            let back = SettingsFile::open(&path).1.to_table();
+            for (k, v) in &table {
+                let want = if k == "window" { &s.to_table()[k] } else { v };
+                if k != key {
+                    assert_eq!(&back[k], want, "{key} unreadable: {k}");
+                }
+            }
+            // Kept, unless it was changed here: the window's size is, at each
+            // exit.
+            let now: Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+            if key != "window" {
+                assert_eq!(now[key.as_str()].as_str(), Some("\u{1f47d}"), "{key}");
+            }
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// The file cut short at every byte (a full disk, a power cut): every
+    /// setting whole before the cut is still there after a load, a save
+    /// and a load, and the file as it was is kept beside it.
+    #[test]
+    fn every_cut_of_a_saved_file() {
+        let path = scratch("cut");
+        let text = files::toml_text(chosen().to_table()).unwrap();
+        let table = chosen().to_table();
+        // Where each setting starts: its line at the top, or its table's
+        // first header. It ends where the next one starts.
+        let mut starts: Vec<(usize, String)> = Vec::new();
+        let (mut at, mut in_tables) = (0, false);
+        for line in text.split_inclusive('\n') {
+            let name = match line.strip_prefix('[') {
+                Some(header) => {
+                    in_tables = true;
+                    header.split(['.', ']']).next()
+                }
+                None if !in_tables && !line.starts_with([' ', ']']) => line.split_once(" = ").map(|(k, _)| k),
+                None => None,
+            };
+            if let Some(name) = name.filter(|n| !starts.iter().any(|(_, s)| s == n)) {
+                starts.push((at, name.to_string()));
+            }
+            at += line.len();
+        }
+        assert_eq!(starts.len(), table.len(), "{starts:?}");
+        let end_of = |k: &str| {
+            let start = starts.iter().find(|(_, n)| n == k).unwrap().0;
+            starts.iter().map(|(s, _)| *s).filter(|&s| s > start).min().unwrap_or(text.len())
+        };
+        for cut in 0..text.len() {
+            std::fs::write(&path, &text[..cut]).unwrap();
+            let s = open_and_close(&path);
+            let back = SettingsFile::open(&path).1;
+            assert_eq!(back, s, "{cut}: what was read is what was saved");
+            let back = back.to_table();
+            for (k, v) in &table {
+                if k != "window" && end_of(k) <= cut {
+                    assert_eq!(&back[k], v, "{cut}: {k}");
+                }
+            }
+            let whole = text[..cut].parse::<Table>().is_ok();
+            assert!(whole || set_aside(&path) == [text.as_bytes()[..cut].to_vec()], "{cut}: kept");
+            // (The next cut's own copy is the one looked for.)
+            for e in std::fs::read_dir(path.parent().unwrap()).unwrap().flatten() {
+                if e.file_name().to_string_lossy().contains(".bad-") {
+                    std::fs::remove_file(e.path()).unwrap();
+                }
+            }
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_no_settings_is_kept() {
+        let path = scratch("html");
+        std::fs::write(&path, "<html>\n").unwrap();
+        let (mut file, s) = SettingsFile::open(&path);
+        assert_eq!(s, Settings::default());
+        assert!(file.problem().unwrap().contains(".bad-"));
+        file.save(&chosen()).unwrap();
+        assert_eq!(set_aside(&path), [b"<html>\n".to_vec()]);
+        assert_eq!(SettingsFile::open(&path).1, chosen());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// Two BadTerms: what each changes is in the file afterwards.
+    #[test]
+    fn two_windows_keep_each_others_settings() {
+        let path = scratch("two");
+        let (mut fa, mut a) = SettingsFile::open(&path);
+        let (mut fb, mut b) = SettingsFile::open(&path);
+        a.crt = CrtMode::Amber;
+        a.macros[0] = "hello".into();
+        fa.save(&a).unwrap();
+        b.window.width = Some(700);
+        b.hotkeys.insert("D".into(), "Y".into());
+        fb.save(&b).unwrap();
+        a.volume = 10;
+        fa.save(&a).unwrap();
+        let (_, now) = SettingsFile::open(&path);
+        assert_eq!((now.crt, now.macros[0].as_str(), now.volume), (CrtMode::Amber, "hello", 10));
+        assert_eq!((now.window.width, now.hotkeys.len()), (Some(700), 1));
+        // A setting the other removed is not put back.
+        b.hotkeys.clear();
+        fb.save(&b).unwrap();
+        a.volume = 20;
+        fa.save(&a).unwrap();
+        assert!(SettingsFile::open(&path).1.hotkeys.is_empty());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("version = 1\n"), "{text}");
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o077,
+            0
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

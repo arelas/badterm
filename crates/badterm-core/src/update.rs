@@ -17,7 +17,9 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 const HOST: &str = "git.badcluster.dev";
-const PATH: &str = "/api/v1/repos/arelas/badterm/releases?limit=1";
+/// The newest few: the newest one made may be a fix for an older line, a
+/// test, or one without every system's files.
+const PATH: &str = "/api/v1/repos/arelas/badterm/releases?limit=20";
 /// Where people download BadTerm.
 pub const DOWNLOAD_PAGE: &str = "https://badterm.com/";
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -32,37 +34,72 @@ pub struct Release {
     pub version: String,
 }
 
-/// Ask for the newest release. Blocks; run it on its own thread.
-pub fn latest(current: &str) -> Result<Release> {
+/// Ask for the newest release this BadTerm can update to. `file` names the
+/// release's file it would need of a version (None: it needs none), and a
+/// release without it is passed over. Blocks; run it on its own thread.
+pub fn latest(current: &str, file: &dyn Fn(&str) -> Option<String>) -> Result<Release> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let body = rt
         .block_on(async {
             tokio::time::timeout(TIMEOUT, async { get(&mut connect().await?, PATH, current).await }).await
         })
         .map_err(|_| anyhow!("timed out"))??;
-    parse(&body)
+    parse(&body, current, file)
 }
 
-/// Whether `candidate` ("0.1.8") is a later version than `current`.
+/// Whether `candidate` ("0.1.8", "1.1.0-rc1") is a later version than
+/// `current`.
 pub fn is_newer(candidate: &str, current: &str) -> bool {
-    match (version(candidate), version(current)) {
+    match (order(candidate), order(current)) {
         (Some(a), Some(b)) => a > b,
         _ => false,
     }
 }
 
+/// Only digits and dots.
 fn version(v: &str) -> Option<Vec<u64>> {
     v.trim().trim_start_matches('v').split('.').map(|n| n.parse().ok()).collect()
 }
 
-fn parse(body: &[u8]) -> Result<Release> {
+/// A version's numbers, and what follows a `-` in it: "rc1".
+fn semver(v: &str) -> Option<(Vec<u64>, Option<&str>)> {
+    let v = v.trim().trim_start_matches('v');
+    let (numbers, test) = match v.split_once('-') {
+        Some((n, t)) => (n, Some(t)),
+        None => (v, None),
+    };
+    Some((version(numbers)?, test))
+}
+
+/// How versions follow one another: 1.1.0-rc1 before 1.1.0.
+fn order(v: &str) -> Option<(Vec<u64>, bool, String)> {
+    semver(v).map(|(n, test)| (n, test.is_none(), test.unwrap_or_default().to_string()))
+}
+
+fn parse(body: &[u8], current: &str, file: &dyn Fn(&str) -> Option<String>) -> Result<Release> {
     let releases: serde_json::Value = serde_json::from_slice(body).context("reading the release list")?;
-    let tag = releases
-        .get(0)
-        .and_then(|r| r.get("tag_name"))
-        .and_then(|t| t.as_str())
-        .ok_or_else(|| anyhow!("no releases listed"))?;
-    Ok(Release { version: tag.trim_start_matches('v').to_string() })
+    let mine = semver(current);
+    // Before 1.0 every release is marked a test one; after it, the tests are
+    // for whoever runs one.
+    let tester = mine.as_ref().is_none_or(|(n, test)| n.first() < Some(&1) || test.is_some());
+    let flag = |r: &serde_json::Value, key| r.get(key).and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let usable = |r: &serde_json::Value| -> Option<String> {
+        let tag = r.get("tag_name")?.as_str()?.trim_start_matches('v');
+        let (_, test) = semver(tag)?;
+        if flag(r, "draft") || (flag(r, "prerelease") || test.is_some()) && !tester {
+            return None;
+        }
+        if test.is_some() && mine.as_ref().is_some_and(|(_, t)| t.is_none()) {
+            return None;
+        }
+        let files = r.get("assets").and_then(serde_json::Value::as_array);
+        let has =
+            |name: &str| files.is_some_and(|f| f.iter().any(|a| a.get("name").and_then(|n| n.as_str()) == Some(name)));
+        file(tag).is_none_or(|name| has(&name)).then(|| tag.to_string())
+    };
+    let all = releases.as_array().map(Vec::as_slice).unwrap_or_default();
+    let best = all.iter().filter_map(usable).max_by_key(|v| order(v));
+    best.map(|version| Release { version }).ok_or_else(|| anyhow!("no releases listed"))
 }
 
 /// Get the file `name` of the release `version` into `to`, and check it
@@ -109,7 +146,19 @@ async fn connect() -> Result<TlsStream<TcpStream>> {
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let tcp = TcpStream::connect((HOST, 443)).await.with_context(|| format!("connecting to {HOST}"))?;
+    // Each address a few seconds: a dead IPv6 route must leave time for IPv4.
+    let mut tcp = Err(anyhow!("no address"));
+    for addr in tokio::net::lookup_host((HOST, 443)).await? {
+        tcp = match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => Ok(s),
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => Err(anyhow!("timed out")),
+        };
+        if tcp.is_ok() {
+            break;
+        }
+    }
+    let tcp = tcp.with_context(|| format!("connecting to {HOST}"))?;
     let name = ServerName::try_from(HOST)?;
     Ok(TlsConnector::from(Arc::new(config)).connect(name, tcp).await?)
 }
@@ -238,6 +287,41 @@ mod tests {
         assert!(!is_newer("0.1.7", "0.1.7"));
         assert!(!is_newer("0.1.6", "0.1.7"));
         assert!(!is_newer("nightly", "0.1.7"));
+        assert!(is_newer("1.1.0-rc1", "1.0.0") && is_newer("1.1.0", "1.1.0-rc1") && is_newer("1.1.0-rc2", "1.1.0-rc1"));
+    }
+
+    /// The newest made is not always the one to take.
+    #[test]
+    fn which_release() {
+        let release = |tag: &str, test: bool, draft: bool, files: &[&str]| {
+            let files: Vec<_> =
+                files.iter().map(|f| serde_json::json!({ "name": format!("badterm-{tag}-{f}") })).collect();
+            serde_json::json!({ "tag_name": tag, "prerelease": test, "draft": draft, "assets": files })
+        };
+        let all = ["x.deb", "x.dmg"];
+        let list = serde_json::json!([
+            release("v1.0.2", false, true, &all),     // a draft
+            release("v1.2.0-rc1", true, false, &all), // a test
+            release("v1.0.1", false, false, &all),    // a fix for the line before
+            release("v1.1.0", false, false, &["x.deb"]),
+            release("v0.9.0", true, false, &all),
+        ]);
+        let body = serde_json::to_vec(&list).unwrap();
+        let newest = |current: &str, kind: &str| {
+            let kind = kind.to_string();
+            parse(&body, current, &move |v: &str| (!kind.is_empty()).then(|| format!("badterm-v{v}-{kind}")))
+                .map(|r| r.version)
+        };
+        assert_eq!(newest("1.0.0", "x.deb").unwrap(), "1.1.0");
+        // No disk image in 1.1.0: a Mac is told of 1.0.1.
+        assert_eq!(newest("1.0.0", "x.dmg").unwrap(), "1.0.1");
+        assert_eq!(newest("1.0.0", "").unwrap(), "1.1.0");
+        // One who runs a test is told of the next.
+        assert_eq!(newest("1.1.0-rc0", "x.deb").unwrap(), "1.2.0-rc1");
+        // Before 1.0 the releases are all marked tests.
+        let early = serde_json::to_vec(&serde_json::json!([release("v0.4.18", true, false, &all)])).unwrap();
+        assert_eq!(parse(&early, "0.4.17", &|_| None).unwrap().version, "0.4.18");
+        assert!(newest("1.0.0", "x.exe").is_err());
     }
 
     /// What a server that answers `reply` is asked, and what is saved.
@@ -315,7 +399,7 @@ mod tests {
     #[test]
     #[ignore]
     fn the_real_server() {
-        let v = latest("test").unwrap().version;
+        let v = latest("test", &|_| None).unwrap().version;
         let to = std::env::temp_dir().join(format!("badterm-real-{}", std::process::id()));
         let name = format!("badterm-v{v}-windows-x64.msi");
         download(&v, &name, &to, "test", &|_, _| {}).unwrap();
@@ -327,7 +411,7 @@ mod tests {
     fn responses() {
         let json = br#"[{"tag_name":"v0.1.8","name":"v0.1.8"}]"#;
         let plain = [b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n".as_slice(), json].concat();
-        assert_eq!(parse(&body(&plain).unwrap()).unwrap().version, "0.1.8");
+        assert_eq!(parse(&body(&plain).unwrap(), "0.1.7", &|_| None).unwrap().version, "0.1.8");
         let chunked = [
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
             format!("{:x}\r\n", 10).as_bytes(),
@@ -340,6 +424,6 @@ mod tests {
         .concat();
         assert_eq!(body(&chunked).unwrap(), json);
         assert!(body(b"HTTP/1.1 404 Not Found\r\n\r\n").is_err());
-        assert!(parse(b"[]").is_err());
+        assert!(parse(b"[]", "0.1.7", &|_| None).is_err());
     }
 }

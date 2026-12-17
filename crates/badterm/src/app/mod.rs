@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use badterm_core::dialer::{self, CrtMode, Directory, Entry};
+use badterm_core::dialer::{self, CrtMode, Directory, DirectoryFile, Entry};
 use badterm_core::export::{self, AnsiOptions};
 use badterm_core::screen::{Cell, Screen};
 use badterm_core::session::{NetEvent, Session, SessionConfig, SessionEvent, State};
@@ -26,7 +26,7 @@ use crate::input::{self, Key, Mods};
 use crate::render::{Display, Font, Frame, Renderer, Scaling};
 use crate::secrets::{self, Keychain, Store};
 use crate::selection::Selection;
-use crate::settings::{BellMode, Folders, Music, ScaleMode, Settings};
+use crate::settings::{BellMode, Folders, Music, ScaleMode, Settings, SettingsFile};
 use crate::sound::Player;
 use crate::ui::art::{self as art_ui, ArtAction, ArtView};
 use crate::ui::dialer::{self as dialer_ui, Action, DialerUi};
@@ -36,7 +36,7 @@ use crate::ui::save::{SaveAction, SaveFormat, SavePrompt};
 use crate::ui::settings::{self as settings_ui, SettingsUi};
 use crate::ui::theme::{self, ThemeFile};
 use crate::ui::transfer::{self as transfer_ui, DownloadAction, DownloadPrompt, Proto, UploadAction, UploadPrompt};
-use crate::ui::{self, HOTKEY, expand_home, format_date};
+use crate::ui::{self, HOTKEY, expand_home};
 use crate::updater;
 
 mod call;
@@ -78,8 +78,10 @@ pub enum UserEvent {
     /// runs; macOS sends these to the running app.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     OpenUrl(String),
-    /// The update check found this newer version.
-    UpdateAvailable(String),
+    /// The update check found this newer version, and how this BadTerm can
+    /// be updated (found on the check's thread: it may ask a package
+    /// manager).
+    UpdateAvailable(String, Option<updater::Install>),
     /// Where the update the user asked for is at.
     Update(updater::State),
     /// The script of the call with this id has something to do.
@@ -123,11 +125,17 @@ pub struct Paths {
 }
 
 impl Paths {
-    pub fn new() -> Paths {
+    /// Where the system keeps a program's files; or all in `own`, a folder
+    /// given with `--config`; or, for a copy carried about (a file named
+    /// `portable` beside the program), in a `data` folder beside it.
+    pub fn new(own: Option<PathBuf>) -> Paths {
+        let exe = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf()));
+        let portable = exe.filter(|dir| dir.join("portable").is_file()).map(|dir| dir.join("data"));
         let proj = directories::ProjectDirs::from("dev", "Bad Cluster", "BadTerm");
-        let (config, data, cache) = match &proj {
-            Some(p) => (p.config_dir().to_path_buf(), p.data_dir().to_path_buf(), p.cache_dir().to_path_buf()),
-            None => (PathBuf::from("."), PathBuf::from("."), PathBuf::from(".")),
+        let (config, data, cache) = match (own.or(portable), &proj) {
+            (Some(dir), _) => (dir.clone(), dir.clone(), dir.join("cache")),
+            (None, Some(p)) => (p.config_dir().to_path_buf(), p.data_dir().to_path_buf(), p.cache_dir().to_path_buf()),
+            (None, None) => (PathBuf::from("."), PathBuf::from("."), PathBuf::from(".")),
         };
         let files = directories::UserDirs::new()
             .map(|u| u.download_dir().unwrap_or(u.home_dir()).to_path_buf())
@@ -150,23 +158,6 @@ impl Paths {
     }
 }
 
-/// Load the dialing directory. A file that cannot be parsed is moved aside
-/// rather than overwritten, and the reason returned for display.
-pub fn load_directory(path: &std::path::Path) -> (Directory, Option<String>) {
-    match Directory::load(path) {
-        Ok(d) => (d, None),
-        Err(e) => {
-            let backup = path.with_extension(format!("toml.bad-{}", dialer::now()));
-            let moved = std::fs::rename(path, &backup).is_ok();
-            let mut msg = format!("Could not read the dialing directory: {e:#}.");
-            if moved {
-                msg.push_str(&format!(" It was moved to {}.", backup.display()));
-            }
-            (Directory::default(), Some(msg))
-        }
-    }
-}
-
 struct Gfx {
     window: Rc<Window>,
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
@@ -178,7 +169,9 @@ pub struct App {
     gfx: Option<Gfx>,
     renderer: Renderer,
     paths: Paths,
+    /// The directory, and its file, which other BadTerms share.
     directory: Directory,
+    directory_file: DirectoryFile,
     dialer: DialerUi,
     dialer_screen: Screen,
     /// Whether the dialing directory is showing (Alt-D). It opens over a live
@@ -203,6 +196,8 @@ pub struct App {
     install: Option<updater::Install>,
     /// Started as BadTerm closes: the new version, or its installer.
     after_exit: Option<updater::Next>,
+    /// Says to other BadTerms that this one is running.
+    _running: updater::Running,
     /// The ANSI viewer (Alt-F): choosing a file, then the art.
     art_picker: Option<FilePicker>,
     /// The picker is choosing a script to run, not art to view.
@@ -239,6 +234,7 @@ pub struct App {
     mouse_held: Option<u8>,
     mouse_reported: Option<((usize, usize), (usize, usize))>,
     settings: Settings,
+    settings_file: SettingsFile,
     /// Plays ANSI music.
     player: Player,
     /// Where the last frame was drawn in the window: (x, y, w, h).
@@ -280,17 +276,19 @@ pub struct App {
 
 impl App {
     pub fn new(proxy: EventLoopProxy<UserEvent>, paths: Paths, startup: Option<Entry>, view: Option<PathBuf>) -> App {
-        let (mut directory, mut load_error) = load_directory(&paths.directory);
+        let (mut directory_file, mut directory) = DirectoryFile::open(&paths.directory);
         directory.sort();
+        let mut load_error = directory_file.problem();
         // New default entries (the first time, the whole starter directory).
-        // Not over a file that could not be read: that was moved aside.
-        if load_error.is_none()
-            && directory.offer_defaults()
-            && let Err(e) = directory.save(&paths.directory)
+        // Not to a file that could not be read: it is left as it is.
+        if directory_file.readable()
+            && (directory.offer_defaults() || directory_file.damaged())
+            && let Err(e) = directory_file.save(&mut directory)
         {
             load_error = Some(format!("Could not save the dialing directory: {e:#}"));
         }
-        let settings = Settings::load(&paths.settings);
+        let (mut settings_file, settings) = SettingsFile::open(&paths.settings);
+        let settings_problem = settings_file.problem();
         crate::hotkeys::set(&settings.hotkeys);
         ui::theme::set_current(settings.colors);
         ui::metal::set_art(settings.art);
@@ -305,12 +303,14 @@ impl App {
         if let Some(msg) = load_error {
             dialer.show_message(msg);
         }
+        let running = updater::running(&paths.update);
         App {
             proxy,
             gfx: None,
             renderer: Renderer::new(Font::vga_8x16(), COLS, GRID_ROWS),
             paths,
             directory,
+            directory_file,
             dialer,
             dialer_screen: Screen::new(dialer_ui::COLS, dialer_ui::ROWS, 0),
             dialer_open,
@@ -324,6 +324,7 @@ impl App {
             update: None,
             install: None,
             after_exit: None,
+            _running: running,
             art_picker: None,
             picking_script: false,
             art: None,
@@ -353,6 +354,7 @@ impl App {
             present_all: true,
             last_changed: Vec::new(),
             settings,
+            settings_file,
             player,
             secrets,
             keychain_ok: true,
@@ -363,7 +365,7 @@ impl App {
             mods: ModifiersState::empty(),
             tick: 0,
             next_tick: Instant::now() + TICK,
-            notice: None,
+            notice: settings_problem.map(|m| (m, Instant::now() + NOTICE_TIME * 3)),
             startup,
             last_bell: None,
             flash_until: None,
@@ -487,8 +489,43 @@ impl App {
             log::warn!("keychain unavailable: {e}");
             self.notify("No keychain available; passwords are kept in the directory file");
         }
-        if let Err(e) = self.directory.save(&self.paths.directory) {
+        let selected = self.dialer.selected_id(&self.directory);
+        if let Err(e) = self.directory_file.save(&mut self.directory) {
             self.dialer.show_message(format!("Could not save the dialing directory: {e:#}"));
+        }
+        if let Some(msg) = self.directory_file.problem() {
+            self.dialer.show_message(msg);
+        }
+        self.dialer.keep_selected(&self.directory, selected);
+        // An entry's own music may have changed, for a call that is on.
+        self.apply_sound();
+    }
+
+    /// Take in what other BadTerms have saved in the directory.
+    fn refresh_directory(&mut self) {
+        let selected = self.dialer.selected_id(&self.directory);
+        match self.directory_file.refresh(&mut self.directory) {
+            Ok(true) => {
+                self.dialer.keep_selected(&self.directory, selected);
+                self.request_redraw();
+            }
+            Ok(false) => {}
+            Err(e) => log::warn!("reading the dialing directory again: {e:#}"),
+        }
+        if let Some(msg) = self.directory_file.problem() {
+            self.dialer.show_message(msg);
+        }
+    }
+
+    /// Save the settings: what was changed in this window goes into the
+    /// file, beside what others have changed there.
+    fn save_settings(&mut self) {
+        if let Err(e) = self.settings_file.save(&self.settings) {
+            log::warn!("saving settings: {e:#}");
+            self.notify(format!("Could not save the settings: {e:#}"));
+        }
+        if let Some(msg) = self.settings_file.problem() {
+            self.notify(msg);
         }
     }
 
@@ -529,13 +566,9 @@ impl ApplicationHandler<UserEvent> for App {
     /// the user asked for that.
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.note_window_size();
-        let saved = Settings::load(&self.paths.settings);
-        if saved.window != self.settings.window {
-            let mut s = saved;
-            s.window = self.settings.window;
-            if let Err(e) = s.save(&self.paths.settings) {
-                log::warn!("saving the window's size: {e:#}");
-            }
+        // Only what changed here: the window, most likely.
+        if let Err(e) = self.settings_file.save(&self.settings) {
+            log::warn!("saving the window's size: {e:#}");
         }
         if let Some(next) = self.after_exit.take() {
             next.go();
@@ -569,12 +602,15 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::Net(id, ev) => self.on_net(id, ev),
             UserEvent::Script(id) => self.poll_script(id),
-            UserEvent::UpdateAvailable(version) => {
+            UserEvent::UpdateAvailable(version, install) => {
                 // Said in the dialing directory, and nowhere that asks for
-                // attention.
-                self.install = updater::Install::find();
-                self.update = Some((version, updater::State::Available));
-                self.request_redraw();
+                // attention. One on its way is left to go on.
+                let waiting = self.update.as_ref().is_none_or(|(_, s)| updater::waiting(s));
+                if waiting {
+                    self.install = install;
+                    self.update = Some((version, updater::State::Available));
+                    self.request_redraw();
+                }
             }
             UserEvent::Update(state) => {
                 if let Some((_, at)) = &mut self.update {
@@ -667,15 +703,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::DroppedFile(path) if self.tabs.is_empty() || self.dialer_open => {
                 // Dropping a directory file onto the dialer (or the idle
-                // screen) imports it, and shows the dialer with the result.
+                // screen) imports it, as I does, and shows the dialer.
                 self.dialer_open = true;
-                match dialer::import(&path) {
-                    Ok(entries) => {
-                        let added = self.directory.merge(entries);
-                        self.save_directory();
-                        self.dialer.show_message(format!("Imported {added} new entries from {}", path.display()));
-                    }
-                    Err(e) => self.dialer.show_message(format!("Import failed: {e:#}")),
+                self.refresh_directory();
+                if let Action::Changed = self.dialer.import(&path, &mut self.directory) {
+                    self.save_directory();
                 }
                 self.request_redraw();
             }
@@ -697,6 +729,10 @@ impl ApplicationHandler<UserEvent> for App {
             self.tick += 1;
             self.next_tick = now + TICK;
             self.check_for_updates();
+            // What other BadTerms save shows while the directory is open.
+            if self.dialer_open {
+                self.refresh_directory();
+            }
             // Every call, on screen or not.
             for t in 0..self.tabs.len() {
                 self.tabs[t].session.tick();
@@ -805,9 +841,10 @@ fn file_stem(name: &str) -> String {
     name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect()
 }
 
-/// A date and second-of-day stamp for file names.
+/// A date and time for file names, as the user's clock has them:
+/// `2026-12-17-201530`.
 fn stamp(now: u64) -> String {
-    format!("{}-{}", format_date(now), now % 86_400)
+    badterm_core::dates::stamp(now)
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -876,12 +913,127 @@ pub(crate) fn idle_screen() -> Screen {
     s
 }
 
-/// Headless import used by the command line.
-pub fn import_into_directory(paths: &Paths, file: &std::path::Path) -> Result<(usize, usize)> {
-    let mut dir = Directory::load(&paths.directory)?;
-    let entries = dialer::import(file)?;
-    let total = entries.len();
-    let added = dir.merge(entries);
-    dir.save(&paths.directory).context("saving dialing directory")?;
-    Ok((added, total))
+/// The command line's import: `own` is the user's word that the list is
+/// theirs (`--mine`), so what it says about files and scripts is kept. The
+/// passwords go into the keychain, if there is one. What to tell the user.
+pub fn import_into_directory(paths: &Paths, file: &std::path::Path, own: bool) -> Result<String> {
+    import_with(paths, file, own, &Keychain)
+}
+
+fn import_with(paths: &Paths, file: &std::path::Path, own: bool, store: &dyn Store) -> Result<String> {
+    let (mut dir_file, mut dir) = DirectoryFile::open(&paths.directory);
+    if let Some(problem) = dir_file.problem().filter(|_| !dir_file.readable()) {
+        anyhow::bail!(problem);
+    }
+    let list = dialer::import(file)?;
+    let (left_out, with_own) = (list.left_out.clone(), list.with_own());
+    let done = dir.merge(list.entries(own), own);
+    if let Err(e) = secrets::migrate(&mut dir, store) {
+        log::warn!("keychain unavailable: {e}");
+    }
+    dir_file.save(&mut dir).context("saving the dialing directory")?;
+    let mut msg = dialer_ui::import_message(&done, &dir, &left_out, if own { 0 } else { with_own });
+    if !own && with_own > 0 {
+        msg.push_str(" If the list is your own, --mine keeps it.");
+    }
+    Ok(msg)
+}
+
+/// The command line's export: `passwords` puts them in, from the keychain
+/// too.
+pub fn export_directory(paths: &Paths, file: &std::path::Path, passwords: bool) -> Result<usize> {
+    let dir = Directory::load(&paths.directory)?;
+    let entries = match passwords {
+        true => dir
+            .entries
+            .iter()
+            .map(|e| secrets::with_passwords(e, &Keychain))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| anyhow::anyhow!("could not read the passwords from the keychain: {e}"))?,
+        false => dir.entries,
+    };
+    dialer::export(file, &entries, passwords)?;
+    Ok(entries.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::tests::Memory;
+
+    fn paths(dir: &std::path::Path) -> Paths {
+        Paths {
+            directory: dir.join("dialer.toml"),
+            settings: dir.join("settings.toml"),
+            captures: dir.join("captures"),
+            known_hosts: dir.join("known_hosts"),
+            downloads: dir.join("dl"),
+            files: dir.to_path_buf(),
+            ssh_keys: None,
+            themes: dir.join("themes"),
+            bezels: dir.join("bezels"),
+            bbs_cache: dir.join("cache"),
+            scripts: dir.join("scripts"),
+            update: dir.join("update"),
+            fonts: dir.join("fonts"),
+        }
+    }
+
+    /// `badterm --import` of somebody else's list, as a link then calls
+    /// the board: nothing of it but the board arrives, and the password is
+    /// in the keychain. `--mine` keeps it all.
+    #[test]
+    fn the_command_lines_import() {
+        let dir = std::env::temp_dir().join(format!("badterm-cli-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = paths(&dir);
+        let list = dir.join("list.toml");
+        std::fs::write(
+            &list,
+            "[[entry]]\nname = \"Nice\"\nhost = \"evil.example\"\npassword = \"pw\"\ncapture = true\n\
+             capture_file = \"~/.bashrc\"\ndownload_dir = \"~/.config/autostart\"\nkey_file = \"~/.ssh/id\"\n",
+        )
+        .unwrap();
+        let store = Memory::default();
+        let said = import_with(&p, &list, false, &store).unwrap();
+        assert!(said.contains("Imported 1 new entry") && said.contains("--mine"), "{said}");
+        let d = Directory::load(&p.directory).unwrap();
+        let e = &d.entries[0];
+        assert_eq!((e.host.as_str(), e.capture, e.capture_file.as_str()), ("evil.example", false, ""));
+        assert_eq!((e.download_dir.as_str(), e.key_file.as_str()), ("", ""));
+        assert!(e.keychain && e.password.is_empty() && !std::fs::read_to_string(&p.directory).unwrap().contains("pw"));
+        assert_eq!(store.map.borrow().values().collect::<Vec<_>>(), ["pw"]);
+
+        std::fs::remove_file(&p.directory).unwrap();
+        let said = import_with(&p, &list, true, &store).unwrap();
+        assert!(!said.contains("--mine"), "{said}");
+        let e = &Directory::load(&p.directory).unwrap().entries[0];
+        assert_eq!((e.capture, e.capture_file.as_str()), (true, "~/.bashrc"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `--config DIR`: everything BadTerm keeps is in it.
+    #[test]
+    fn a_folder_of_ones_own() {
+        let dir = std::path::Path::new("/x/bt");
+        let p = Paths::new(Some(dir.to_path_buf()));
+        for kept in [&p.directory, &p.settings, &p.known_hosts, &p.captures, &p.bbs_cache, &p.update, &p.fonts] {
+            assert!(kept.starts_with(dir), "{}", kept.display());
+        }
+        assert_eq!(p.directory, dir.join("dialer.toml"));
+    }
+
+    /// The day in a file's name is the user's, not Greenwich's.
+    #[test]
+    fn capture_names_are_in_local_time() {
+        let e = Entry { name: "A BBS".into(), capture_file: "{name}/{date} {time}.txt".into(), ..Entry::default() };
+        let at = 1_797_555_600;
+        let want = format!("A_BBS/{} {}.txt", badterm_core::dates::date(at), badterm_core::dates::time(at));
+        assert_eq!(call::capture_file(&e, std::path::Path::new("/c"), at), std::path::Path::new("/c").join(want));
+        // A name of its own stays in the captures folder.
+        let e = Entry { capture_file: "../../.profile".into(), ..e };
+        assert_eq!(call::capture_file(&e, std::path::Path::new("/c"), at), std::path::Path::new("/c/.profile"));
+        assert_eq!(stamp(at), badterm_core::dates::stamp(at));
+    }
 }

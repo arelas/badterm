@@ -35,7 +35,7 @@ mod viewer;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use badterm_core::dialer::{self, Directory, Entry};
+use badterm_core::dialer::Entry;
 use winit::event_loop::EventLoop;
 
 const USAGE: &str = "\
@@ -48,12 +48,20 @@ the viewer.
 
 Options:
   --import FILE   Add the entries in FILE to the dialing directory and exit
-                  (SyncTERM .lst, NetRunner .phn, Qodem fonebook.txt, magiterm.ini,
-                  EtherTerm .xml, .csv such as the Telnet BBS Guide's, .json or .toml)
+                  (SyncTERM .lst, NetRunner .phn, icy_term's phonebook.toml,
+                  Qodem fonebook.txt, magiterm.ini, EtherTerm .xml, .csv such as
+                  the Telnet BBS Guide's, .json or .toml). What a list says about
+                  files, folders, scripts, keys and macros is left out, unless:
+    --mine          the list is your own (a backup, say): keep all of it
   --export FILE   Write the dialing directory to FILE and exit; the format
-                  follows the extension (.lst, .csv, .json or .toml)
+                  follows the extension (.toml keeps everything; .lst, .csv,
+                  .json). Without the passwords, unless:
+    --with-passwords  put them in, from the keychain too
   --paths         Print where the directory, captures and downloads are
                   stored and exit
+  --config DIR    Keep the directory, settings and the rest in DIR (a file
+                  named 'portable' beside the program keeps them in a 'data'
+                  folder beside it)
   --render IN OUT Draw the ANSI file IN to the PNG image OUT and exit. With:
     --screen        only the final 80x25 screen (for a captured session),
                     not the whole file
@@ -71,11 +79,20 @@ Options:
   -h, --help      Show this help
   -V, --version   Show the version";
 
+/// A folder given with `--config`, for everything BadTerm keeps.
+static CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn paths() -> app::Paths {
+    app::Paths::new(CONFIG.get().cloned())
+}
+
 enum Command {
     /// Start, calling an address or showing a file.
     Run(Option<Box<Entry>>, Option<PathBuf>),
-    Import(PathBuf),
-    Export(PathBuf),
+    /// The file, and whether the list is the user's own.
+    Import(PathBuf, bool),
+    /// The file, and whether with the passwords.
+    Export(PathBuf, bool),
     Paths,
     Render(PathBuf, PathBuf, viewer::RenderOptions),
 }
@@ -86,6 +103,8 @@ fn parse_args() -> Result<Command, String> {
     // The --render options may come before or after it.
     let mut render = viewer::RenderOptions::default();
     let mut render_files = None;
+    // (Either before or after the file.)
+    let (mut mine, mut passwords) = (false, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -96,9 +115,26 @@ fn parse_args() -> Result<Command, String> {
                 println!("badterm {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
-            "--import" => cmd = Command::Import(args.next().ok_or("--import needs a file")?.into()),
-            "--export" => cmd = Command::Export(args.next().ok_or("--export needs a file")?.into()),
+            "--import" => cmd = Command::Import(args.next().ok_or("--import needs a file")?.into(), mine),
+            "--export" => cmd = Command::Export(args.next().ok_or("--export needs a file")?.into(), passwords),
+            "--mine" => {
+                mine = true;
+                if let Command::Import(_, own) = &mut cmd {
+                    *own = true;
+                }
+            }
+            "--with-passwords" => {
+                passwords = true;
+                if let Command::Export(_, with) = &mut cmd {
+                    *with = true;
+                }
+            }
             "--paths" => cmd = Command::Paths,
+            "--config" => {
+                let dir = PathBuf::from(args.next().ok_or("--config needs a folder")?);
+                let dir = std::path::absolute(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                CONFIG.set(dir).map_err(|_| "--config once only")?;
+            }
             "--render" => {
                 let input = args.next().ok_or("--render needs an input and an output file")?;
                 let output = args.next().ok_or("--render needs an output file")?;
@@ -109,7 +145,7 @@ fn parse_args() -> Result<Command, String> {
             "--aspect" => render.aspect = true,
             "--bezel" => {
                 let name = args.next().ok_or("--bezel needs a bezel name")?;
-                let dir = app::Paths::new().bezels;
+                let dir = paths().bezels;
                 let bezel = bezel::Bezel::find(&name, &dir)
                     .map_err(|e| format!("{e:#} (bezels: {})", bezel::names(&dir).join(", ")))?;
                 render.bezel = Some(bezel);
@@ -181,7 +217,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let paths = app::Paths::new();
+    let paths = paths();
     let result = match cmd {
         Command::Paths => {
             println!("Dialing directory: {}", paths.directory.display());
@@ -196,11 +232,8 @@ fn main() -> ExitCode {
             println!("Fonts:             {}", paths.fonts.display());
             Ok(())
         }
-        Command::Import(file) => app::import_into_directory(&paths, &file).map(|(added, total)| {
-            println!("Imported {added} new entries ({} already present).", total - added);
-        }),
-        Command::Export(file) => Directory::load(&paths.directory)
-            .and_then(|d| dialer::export(&file, &d.entries).map(|()| d.entries.len()))
+        Command::Import(file, own) => app::import_into_directory(&paths, &file, own).map(|msg| println!("{msg}")),
+        Command::Export(file, passwords) => app::export_directory(&paths, &file, passwords)
             .map(|n| println!("Exported {n} entries to {}", file.display())),
         Command::Render(input, output, opts) => {
             viewer::render_file(&input, &output, opts).map(|(w, h)| println!("Wrote {} ({w}x{h})", output.display()))

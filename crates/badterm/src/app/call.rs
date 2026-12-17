@@ -13,8 +13,8 @@ pub(super) enum Slot {
 impl App {
     /// Dial `entry`, for a tab.
     fn start_call(&mut self, mut entry: Entry, index: Option<usize>) -> Tab {
-        match secrets::password(&entry, &*self.secrets) {
-            Ok(p) => entry.password = p,
+        match secrets::with_passwords(&entry, &*self.secrets) {
+            Ok(e) => entry = e,
             // The login asks instead.
             Err(e) => self.notify(format!("Could not read the password from the keychain: {e}")),
         }
@@ -32,9 +32,10 @@ impl App {
             Some((c, r)) => (c as u16, r as u16),
             None => entry.screen_mode(),
         };
+        let music = entry.music.unwrap_or(self.settings.music);
         let mut session = Session::new(entry, cols as usize, rows as usize, config);
         session.term.keys.available = true;
-        self.settings.sound_for(&mut session.term);
+        Settings::sound_for(music, &mut session.term);
         session.term.syncterm.cache_dir = Some(self.paths.bbs_cache.join(cache_folder(&session.entry)));
         session.term.download_dir = Some(downloads);
         session.term.fonts_dir = Some(self.paths.fonts.clone());
@@ -194,9 +195,16 @@ impl App {
         }
     }
 
-    /// Hang up the call on screen, and close its tab.
+    /// Hang up the call on screen, and close its tab; and for a BBS called
+    /// by its address, ask whether to keep it.
     pub(super) fn hang_up(&mut self) {
+        let answered = self.session().is_some_and(Session::was_connected) && self.settings.offer_to_save;
+        let keep = self.call_to_keep().filter(|_| answered);
         self.close_tab(self.active);
+        if let Some(e) = keep {
+            self.dialer.offer_to_save(e);
+            self.dialer_open = true;
+        }
     }
 
     pub(super) fn on_net(&mut self, id: u64, ev: NetEvent) {
@@ -240,6 +248,16 @@ impl App {
             }
             let was_on = tab.session.was_connected();
             self.stop_script(t, Some("stopped, as the call ended"));
+            // A BBS called by its address, that answered: worth keeping?
+            if was_on
+                && t == self.active
+                && self.settings.offer_to_save
+                && !self.dialer_open
+                && let Some(e) = self.call_to_keep()
+            {
+                self.dialer.offer_to_save(e);
+                self.dialer_open = true;
+            }
             self.schedule_redial(t);
             // Off screen, the end of a call is news (a busy one that will
             // be redialed is not yet).
@@ -302,13 +320,13 @@ impl App {
                 }
                 // (Only the call on screen is heard.)
                 SessionEvent::Term(TermEvent::Music(tones)) => {
-                    if self.settings.music != Music::Off {
+                    if self.music(t) != Music::Off {
                         self.player.play(self.tabs[t].id, tones);
                     }
                 }
                 // SyncTERM's audio; Alt-M's "off" silences it too.
                 SessionEvent::Term(TermEvent::Audio(op)) => {
-                    if self.settings.music != Music::Off {
+                    if self.music(t) != Music::Off {
                         self.player.audio(self.tabs[t].id, op);
                     }
                 }
@@ -443,23 +461,58 @@ impl App {
     }
 
     /// Where the entry tab `t`'s call was dialed from is in the directory
-    /// now: editing the directory can move it.
+    /// now, found by its id: editing the directory, here or in another
+    /// BadTerm, can move it, and one board can have two entries.
     pub(super) fn entry_index(&self, t: usize) -> Option<usize> {
         let tab = self.tabs.get(t)?;
-        let id = tab.session.entry.system_id();
-        let entries = &self.directory.entries;
-        let i = tab.index?;
-        if entries.get(i).is_some_and(|e| e.system_id() == id) {
-            Some(i)
-        } else {
-            entries.iter().position(|e| e.system_id() == id)
-        }
+        tab.index?;
+        self.directory.position(&tab.session.entry.id)
     }
 
     pub(super) fn entry_mut(&mut self, t: usize) -> Option<&mut Entry> {
         let i = self.entry_index(t)?;
         self.tabs[t].index = Some(i);
         self.directory.entries.get_mut(i)
+    }
+
+    /// Alt-M on a system with its own choice of music: the next one, for it.
+    /// False if it has none, and Alt-M is the settings'.
+    pub(super) fn next_own_music(&mut self) -> bool {
+        let t = self.active;
+        let Some(next) = self.own_music(t).map(Music::next) else { return false };
+        self.tabs[t].session.entry.music = Some(next);
+        if let Some(e) = self.entry_mut(t) {
+            e.music = Some(next);
+            self.save_directory();
+        }
+        self.apply_sound();
+        let name = self.tabs[t].session.entry.name.clone();
+        self.notify(format!("{} for {name}", next.name()));
+        true
+    }
+
+    /// The call on screen, if it is to a BBS the directory has not got: what
+    /// an entry for it would be.
+    pub(super) fn call_to_keep(&self) -> Option<Entry> {
+        let tab = self.tab().filter(|tab| tab.index.is_none())?;
+        let e = &tab.session.entry;
+        let known = self.directory.entries.iter().any(|x| x.system_id() == e.system_id() && x.username == e.username);
+        let now = Some(dialer::now());
+        (!known).then(|| Entry { id: String::new(), added: now, last_connected: now, calls: 1, ..e.clone() })
+    }
+
+    /// Tab `t`'s system's own choice of music, as it is in the directory (so
+    /// an edit made while connected is heard at once).
+    fn own_music(&self, t: usize) -> Option<Music> {
+        match self.entry_index(t) {
+            Some(i) => self.directory.entries[i].music,
+            None => self.tabs.get(t).and_then(|tab| tab.session.entry.music),
+        }
+    }
+
+    /// Which of tab `t`'s music plays: its system's own choice, or Alt-M's.
+    pub(super) fn music(&self, t: usize) -> Music {
+        self.own_music(t).unwrap_or(self.settings.music)
     }
 
     /// The phosphor mode the system on screen asks for, as it is in the
@@ -633,19 +686,25 @@ impl App {
 }
 
 /// Where an entry's capture goes: its own file name (with `{name}`,
-/// `{date}` and `{time}` filled in, relative names in the captures folder),
-/// or `name-date-seconds.ans` there.
+/// `{date}` and `{time}` filled in, as the user's clock has them; relative
+/// names in the captures folder), or `name-date-time.ans` there. A relative
+/// name stays in that folder: `..` in it goes nowhere.
 pub(super) fn capture_file(e: &Entry, captures: &std::path::Path, now: u64) -> PathBuf {
+    use badterm_core::dates;
     let pattern = e.capture_file.trim();
     if pattern.is_empty() {
         return captures.join(format!("{}-{}.ans", file_stem(&e.name), stamp(now)));
     }
-    let secs = now % 86_400;
-    let time = format!("{:02}{:02}{:02}", secs / 3600, secs / 60 % 60, secs % 60);
-    let name =
-        pattern.replace("{name}", &file_stem(&e.name)).replace("{date}", &format_date(now)).replace("{time}", &time);
+    let name = pattern
+        .replace("{name}", &file_stem(&e.name))
+        .replace("{date}", &dates::date(now))
+        .replace("{time}", &dates::time(now));
     let path = expand_home(&name);
-    if path.is_absolute() { path } else { captures.join(path) }
+    if path.is_absolute() {
+        return path;
+    }
+    let inside: PathBuf = path.components().filter(|c| matches!(c, std::path::Component::Normal(_))).collect();
+    captures.join(inside)
 }
 
 /// A BBS's cache folder: its address, made safe as a file name.

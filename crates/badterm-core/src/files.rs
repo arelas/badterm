@@ -126,7 +126,9 @@ pub fn make_private(path: &Path) {
 
 /// Held while one BadTerm reads a file, changes it and writes it, so that
 /// another doing the same waits its turn.
-pub struct Lock(#[allow(dead_code)] Option<File>);
+pub struct Lock {
+    _held: Option<File>,
+}
 
 /// Wait for the turn to change `path`. Where there are no locks (some
 /// network folders), or one is held for too long, it goes on without.
@@ -140,15 +142,15 @@ pub fn lock(path: &Path) -> Lock {
         std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
         how.open(&beside)
     });
-    let Ok(file) = file else { return Lock(None) };
+    let Ok(file) = file else { return Lock { _held: None } };
     let until = Instant::now() + LOCK_WAIT;
     loop {
         match file.try_lock() {
-            Ok(()) => return Lock(Some(file)),
+            Ok(()) => return Lock { _held: Some(file) },
             Err(TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
             Err(e) => {
                 log::warn!("{}: going on without a lock: {e}", path.display());
-                return Lock(None);
+                return Lock { _held: None };
             }
         }
     }

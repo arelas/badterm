@@ -32,7 +32,7 @@ pub enum Action {
     Export(String),
 }
 
-const ITEMS: [&str; 33] = [
+const ITEMS: [&str; 34] = [
     "Phosphor mode",
     "Scanlines",
     "Character cells",
@@ -66,6 +66,7 @@ const ITEMS: [&str; 33] = [
     "New entries' screen",
     "BadTerm's screens",
     "Volume",
+    "Offer to keep BBSes",
 ];
 const I_CRT: usize = 0;
 const I_SCANLINES: usize = 1;
@@ -97,6 +98,7 @@ const I_ENTRY_FONT: usize = 29;
 const I_ENTRY_SCREEN: usize = 30;
 const I_ART: usize = 31;
 const I_VOLUME: usize = 32;
+const I_OFFER_SAVE: usize = 33;
 /// Items typed in, like the folders: Enter opens a prompt.
 const TEXT_ITEMS: [usize; 3] = [I_PORT, I_INIT, I_DIAL];
 /// Items that open something rather than having a value.
@@ -107,7 +109,19 @@ const TABS: [(&str, &[usize]); 5] = [
     ("Display", &[I_CRT, I_GLOW, I_SCANLINES, I_CURVATURE, I_NINE_DOT, I_ASPECT, I_SCALING, I_BEZEL]),
     (
         "General",
-        &[I_SPLASH, I_MUSIC, I_VOLUME, I_BELL, I_REDIAL, I_UPDATES, I_ENTRY_FONT, I_ENTRY_SCREEN, I_MACROS, I_HOTKEYS],
+        &[
+            I_SPLASH,
+            I_MUSIC,
+            I_VOLUME,
+            I_BELL,
+            I_REDIAL,
+            I_OFFER_SAVE,
+            I_UPDATES,
+            I_ENTRY_FONT,
+            I_ENTRY_SCREEN,
+            I_MACROS,
+            I_HOTKEYS,
+        ],
     ),
     ("Folders", &[I_FOLDER, I_FOLDER + 1, I_FOLDER + 2, I_FOLDER + 3, I_FOLDER + 4]),
     ("Colors", &[I_SCHEME, I_ART, I_COLORS, I_IMPORT, I_EXPORT]),
@@ -506,6 +520,7 @@ impl SettingsUi {
                 s.entry_screen = all[step(i, all.len())];
             }
             I_REDIAL => s.redial = !s.redial,
+            I_OFFER_SAVE => s.offer_to_save = !s.offer_to_save,
             I_SPLASH => s.splash = !s.splash,
             I_VOLUME => {
                 let v = s.volume / 10;
@@ -729,6 +744,7 @@ impl SettingsUi {
             }
             .into(),
             I_REDIAL => if s.redial { "On" } else { "Off" }.into(),
+            I_OFFER_SAVE => if s.offer_to_save { "After a call" } else { "Off" }.into(),
             I_BELL => s.bell.name().into(),
             I_PORT if s.modem.device.is_empty() => "None chosen".into(),
             I_PORT => s.modem.device.clone(),
