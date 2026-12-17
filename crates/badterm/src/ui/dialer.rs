@@ -523,8 +523,12 @@ impl DialerUi {
                     self.mode = Mode::Prompt(PromptKind::QuickConnect, TextField::new("", 200));
                 }
                 Key::Char('i') | Key::Char('I') => {
-                    self.mode =
-                        Mode::Pick(PromptKind::Import, Box::new(FilePicker::new(self.files_dir.clone(), false, &[])));
+                    // SyncTERM's own list heads it, wherever SyncTERM keeps it.
+                    let places = directories::BaseDirs::new()
+                        .map(|b| syncterm_lists(b.home_dir(), b.config_dir()))
+                        .unwrap_or_default();
+                    let picker = FilePicker::new(self.files_dir.clone(), false, &[]).with_places(places);
+                    self.mode = Mode::Pick(PromptKind::Import, Box::new(picker));
                 }
                 Key::Char('x') | Key::Char('X') => {
                     // BadTerm's own format keeps everything.
@@ -1537,6 +1541,21 @@ pub fn import_message(done: &Merged, dir: &Directory, left_out: &[(String, Strin
     msg
 }
 
+/// SyncTERM's own dialing directory, where SyncTERM keeps it on this
+/// system (syncterm.c, `get_syncterm_filename`; `~/.syncterm` on Linux
+/// before its XDG move), if it is there: by what it is, and where.
+fn syncterm_lists(home: &Path, config: &Path) -> Vec<(String, PathBuf)> {
+    let at = if cfg!(target_os = "macos") {
+        vec![home.join("Library").join("Preferences").join("SyncTERM").join("SyncTERM.lst")]
+    } else if cfg!(windows) {
+        vec![config.join("SyncTERM").join("syncterm.lst")]
+    } else {
+        vec![config.join("syncterm").join("syncterm.lst"), home.join(".syncterm").join("syncterm.lst")]
+    };
+    let names = ["SyncTERM's list", "SyncTERM's older list"];
+    at.into_iter().zip(names).filter(|(p, _)| p.is_file()).map(|(p, name)| (name.to_string(), p)).collect()
+}
+
 /// The fonts an entry can have, in the order the form steps through.
 pub fn fonts() -> Vec<u8> {
     std::iter::once(0)
@@ -1578,6 +1597,35 @@ mod tests {
 
     fn key(ui: &mut DialerUi, d: &mut Directory, k: Key) -> Action {
         ui.handle_key(k, Mods::default(), d)
+    }
+
+    /// SyncTERM's list is found where SyncTERM keeps it, hidden folder or
+    /// not, so the import picker can offer it.
+    #[test]
+    fn syncterm_s_own_list_is_found() {
+        let home = std::env::temp_dir().join(format!("badterm-syncterm-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let config = home.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        assert!(syncterm_lists(&home, &config).is_empty());
+        let at = if cfg!(target_os = "macos") {
+            home.join("Library/Preferences/SyncTERM/SyncTERM.lst")
+        } else if cfg!(windows) {
+            config.join("SyncTERM").join("syncterm.lst")
+        } else {
+            config.join("syncterm").join("syncterm.lst")
+        };
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(&at, "[Vertrauen]\n").unwrap();
+        assert_eq!(syncterm_lists(&home, &config), [("SyncTERM's list".to_string(), at.clone())]);
+        // And the one an older SyncTERM kept in ~/.syncterm.
+        if cfg!(all(unix, not(target_os = "macos"))) {
+            let old = home.join(".syncterm").join("syncterm.lst");
+            std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+            std::fs::write(&old, "[Vertrauen]\n").unwrap();
+            assert_eq!(syncterm_lists(&home, &config)[1], ("SyncTERM's older list".to_string(), old));
+        }
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

@@ -81,8 +81,10 @@ fonts and colors of a host terminal.
   importing and exporting the directory, saving the scrollback, an entry's
   script, SSH key, capture file and folders, and the settings' folders and
   theme import. Browse folders, mark several files with `Space` (uploads),
-  make a folder with `F7`, or press `Tab` to type a path. In an entry's form,
-  `F2` (or `Ctrl-O`) browses for the field
+  make a folder with `F7`, show hidden ones with `Ctrl-H`, or press `Tab` to
+  type a path. Importing, SyncTERM's own list is at the top when it is where
+  SyncTERM keeps it. In an entry's form, `F2` (or `Ctrl-O`) browses for the
+  field
 - **An ANSI viewer** (`Alt-F`, `badterm file.ans`, or drop a file on the
   window when not in a call): scroll through art (`.ans`, `.bin`, `.xb`,
   `.avt` and the rest) in its own width, letter spacing, font and colors,
