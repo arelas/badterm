@@ -1686,6 +1686,10 @@ impl Terminal {
         if self.params.is_empty() {
             self.params.push(0);
         }
+        // An underline is drawn for a Unix host (UTF-8), where it means
+        // something; a BBS's screen has none, as a VGA in color had none,
+        // so CTerm and ansilove ignore SGR 4 (cterm.c apply_sgr).
+        let underline = self.encoding == Encoding::Utf8;
         let pen = &mut self.screen.pen;
         let mut i = 0;
         while i < self.params.len() {
@@ -1706,7 +1710,7 @@ impl Terminal {
                     (38, Some(c)) => pen.fg = c,
                     (48, Some(c)) => pen.bg = c,
                     (4, _) if subs.first() == Some(&0) => pen.flags &= !flags::UNDERLINE,
-                    (4, _) => pen.flags |= flags::UNDERLINE,
+                    (4, _) if underline => pen.flags |= flags::UNDERLINE,
                     _ => {}
                 }
                 i = end;
@@ -1717,7 +1721,7 @@ impl Terminal {
                 0 => *pen = Cell { ch: b' ', link: pen.link, ..Cell::default() },
                 1 => pen.flags = (pen.flags | flags::BOLD) & !flags::FAINT,
                 2 => pen.flags = (pen.flags | flags::FAINT) & !flags::BOLD,
-                4 => pen.flags |= flags::UNDERLINE,
+                4 if underline => pen.flags |= flags::UNDERLINE,
                 5 | 6 => pen.flags |= flags::BLINK,
                 7 => pen.flags |= flags::REVERSE,
                 8 => pen.flags |= flags::CONCEAL,
@@ -1885,6 +1889,19 @@ mod tests {
         );
     }
 
+    /// An underline on a Unix host; none on a BBS, as in SyncTERM.
+    #[test]
+    fn underline_only_for_a_unix_host() {
+        for (encoding, drawn) in [(Encoding::Cp437, false), (Encoding::Avatar, false), (Encoding::Utf8, true)] {
+            let mut t = term();
+            t.encoding = encoding;
+            t.feed(b"\x1b[4mA\x1b[4:3mB\x1b[24mC");
+            let row = t.screen.row(0);
+            let lines: Vec<bool> = row[..3].iter().map(|c| c.flags & flags::UNDERLINE != 0).collect();
+            assert_eq!(lines, [drawn, drawn, false], "{encoding:?}");
+        }
+    }
+
     /// One color, every way it is spelled; and what is not a color of ours.
     #[test]
     fn sgr_in_its_colon_forms() {
@@ -1894,6 +1911,7 @@ mod tests {
             assert_eq!(t.screen.row(0)[0].fg, Color::Rgb(0x0A141E), "{spelling}");
         }
         let mut t = term();
+        t.encoding = Encoding::Utf8;
         t.feed(b"\x1b[38:5:196;1mX\x1b[0;58;5;5;4:3mY\x1b[4:0mZ\x1b[58:2::1:2:3mW");
         let row = t.screen.row(0);
         assert_eq!((row[0].fg, row[0].flags), (Color::Xterm(196), flags::BOLD));
