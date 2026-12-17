@@ -99,10 +99,12 @@ fn download_from_c_kermit() {
     let rx = Transfer::Kermit(Kermit::receive(dst.clone()));
     let (outcome, mut child) = run(&["-s", "GAME.ZIP", "notes.txt"], &src, rx);
     let _ = child.kill();
-    // C-Kermit sends names in capitals, as DOS had them; they are kept.
-    assert_eq!(outcome, Outcome::Completed(vec![dst.join("GAME.ZIP"), dst.join("NOTES.TXT")]));
+    // The names as the BBS has them: told this side's system, C-Kermit
+    // keeps them, as it does for another C-Kermit or Kermit 95, rather
+    // than sending them in DOS's capitals.
+    assert_eq!(outcome, Outcome::Completed(vec![dst.join("GAME.ZIP"), dst.join("notes.txt")]));
     assert_eq!(std::fs::read(dst.join("GAME.ZIP")).unwrap(), data);
-    assert_eq!(std::fs::read(dst.join("NOTES.TXT")).unwrap(), b"line one\r\nline two\r\n");
+    assert_eq!(std::fs::read(dst.join("notes.txt")).unwrap(), b"line one\r\nline two\r\n");
 }
 
 #[test]
@@ -136,13 +138,15 @@ fn sliding_windows_with_c_kermit() {
     let _ = child.kill();
     assert_eq!(outcome, Outcome::Completed(vec![dst.join("BIG.DAT")]));
     assert_eq!(std::fs::read(dst.join("BIG.DAT")).unwrap(), data);
-    // Up: C-Kermit takes a larger one, so ours is used; it saves the
-    // name in lower case.
+    // Up: C-Kermit takes a larger one, so ours is used; it keeps the name
+    // as it is.
     let up = temp_dir("wup");
     let tx = Transfer::Kermit(Kermit::send(vec![src.join("BIG.DAT")]).unwrap());
     let (outcome, mut child) = run(&["-v", "31", "-r"], &up, tx);
     let status = child.wait().unwrap();
     assert_eq!(outcome, Outcome::Completed(vec![src.join("BIG.DAT")]));
     assert!(status.success(), "C-Kermit: {status}");
-    assert_eq!(std::fs::read(up.join("big.dat")).unwrap(), data);
+    let names: Vec<_> = std::fs::read_dir(&up).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names, ["BIG.DAT"]);
+    assert_eq!(std::fs::read(up.join("BIG.DAT")).unwrap(), data);
 }

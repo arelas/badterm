@@ -899,6 +899,14 @@ impl PartFile {
         &self.part
     }
 
+    /// The name it will be kept under once whole, as things stand now.
+    pub(crate) fn stored_as(&self) -> String {
+        unique_path(&self.dir, &self.name)
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| self.name.clone())
+    }
+
     /// The whole file: under its own name, dated `modified` (seconds since
     /// 1970) when the BBS said.
     pub(crate) fn finish(mut self, modified: Option<u64>) -> std::io::Result<PathBuf> {
