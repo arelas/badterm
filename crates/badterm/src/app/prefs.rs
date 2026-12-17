@@ -82,13 +82,16 @@ impl App {
         }
     }
 
-    /// Ask in the background for a newer version, once per run, if the
-    /// user has turned the check on. Failures are only logged.
+    /// Ask in the background for a newer version, as BadTerm starts and
+    /// once a day after that, unless the user has turned it off. Failures
+    /// are only logged.
     pub(super) fn check_for_updates(&mut self) {
-        if !self.settings.check_updates || self.update_checked {
+        let lately = self.update_checked.is_some_and(|at| at.elapsed() < UPDATE_CHECK_EVERY);
+        // One already found may be on its way: that one, then.
+        if !self.settings.check_updates || lately || self.update.is_some() {
             return;
         }
-        self.update_checked = true;
+        self.update_checked = Some(Instant::now());
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let current = env!("CARGO_PKG_VERSION");
@@ -102,6 +105,41 @@ impl App {
         });
     }
 
+    /// U in the dialing directory: get the newer version, or once it is
+    /// there, close BadTerm and start it.
+    pub(super) fn update_key(&mut self, event_loop: &ActiveEventLoop) {
+        let Some((version, state)) = &mut self.update else { return };
+        match state {
+            updater::State::Available | updater::State::Failed(_) => {
+                let Some(install) = self.install.clone() else { return };
+                *state = updater::State::Getting(0);
+                let (version, dir, proxy) =
+                    (version.clone(), updater::work_dir(&self.paths.update), self.proxy.clone());
+                std::thread::spawn(move || {
+                    let tell = |state| {
+                        let _ = proxy.send_event(UserEvent::Update(state));
+                    };
+                    match install.update(&version, &dir, &tell) {
+                        Ok(next) => tell(updater::State::Ready(next)),
+                        Err(e) => {
+                            log::warn!("updating to {version}: {e:#}");
+                            tell(updater::State::Failed(format!("{e}")));
+                        }
+                    }
+                });
+            }
+            updater::State::Ready(next) => {
+                self.after_exit = Some(next.clone());
+                // A call is never hung up unasked.
+                match self.in_call() {
+                    true => self.confirm_exit = true,
+                    false => event_loop.exit(),
+                }
+            }
+            updater::State::Getting(_) | updater::State::Installing => {}
+        }
+    }
+
     /// Put changed settings into effect, and save them.
     pub(super) fn apply_settings(&mut self) {
         // The pickers start in the chosen folders again.
@@ -113,7 +151,7 @@ impl App {
         self.load_bezel();
         crate::hotkeys::set(&self.settings.hotkeys);
         ui::theme::set_current(self.settings.colors);
-        self.idle_screen = idle_screen(self.update.as_deref());
+        self.idle_screen = idle_screen();
         if self.settings.music == Music::Off {
             self.player.stop();
         }

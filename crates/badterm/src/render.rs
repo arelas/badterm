@@ -1682,7 +1682,7 @@ mod tests {
         r.draw(&Frame::plain(rows, None, true), true, true);
         write_ppm(&mut r, &dir.join("hangup.ppm"));
 
-        let idle = crate::app::idle_screen(Some("9.9.9"));
+        let idle = crate::app::idle_screen();
         let rows: Vec<&[Cell]> = (0..25).map(|y| idle.row(y)).collect();
         r.draw(&Frame::plain(rows, None, true), true, true);
         write_ppm(&mut r, &dir.join("idle.ppm"));

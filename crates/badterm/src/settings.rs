@@ -210,8 +210,8 @@ pub struct Settings {
     pub folders: Folders,
     /// Show the splash screen at start.
     pub splash: bool,
-    /// Ask the project's server for a newer version at each start. Off
-    /// unless turned on, as it contacts the server.
+    /// Ask the project's server for a newer version, as BadTerm starts and
+    /// once a day. On unless turned off.
     pub check_updates: bool,
     /// The modem, for directory entries that dial out with one.
     pub modem: ModemConfig,
@@ -264,7 +264,7 @@ impl Default for Settings {
             macros: vec![String::new(); crate::macros::COUNT],
             folders: Folders::default(),
             splash: true,
-            check_updates: false,
+            check_updates: true,
             modem: ModemConfig::default(),
             entry_font: 0,
             entry_screen: (80, 25),
@@ -319,7 +319,7 @@ mod tests {
             macros: vec!["{user}^M".into(); 10],
             folders: Folders { downloads: Some("/tmp/dl".into()), ..Folders::default() },
             splash: false,
-            check_updates: true,
+            check_updates: false,
             modem: ModemConfig { device: "/dev/ttyUSB0".into(), init: "AT&F".into(), ..ModemConfig::default() },
             entry_font: 36,
             entry_screen: (80, 50),

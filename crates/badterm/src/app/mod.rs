@@ -37,6 +37,7 @@ use crate::ui::settings::{self as settings_ui, SettingsUi};
 use crate::ui::theme::{self, ThemeFile};
 use crate::ui::transfer::{self as transfer_ui, DownloadAction, DownloadPrompt, Proto, UploadAction, UploadPrompt};
 use crate::ui::{self, HOTKEY, expand_home, format_date};
+use crate::updater;
 
 mod call;
 mod draw;
@@ -58,8 +59,8 @@ const SCROLLBACK_LINES: usize = 10_000;
 /// Cursor blink half-period; text blinks at half this rate.
 const TICK: Duration = Duration::from_millis(267);
 const NOTICE_TIME: Duration = Duration::from_secs(4);
-/// The news of a newer version stays a while longer.
-const UPDATE_NOTICE_TIME: Duration = Duration::from_secs(20);
+/// How often to ask for a newer version, in a BadTerm left running.
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Between redials of a busy or unreachable BBS.
 const REDIAL_DELAY: Duration = Duration::from_secs(15);
 const MAX_REDIALS: u32 = 10;
@@ -79,6 +80,8 @@ pub enum UserEvent {
     OpenUrl(String),
     /// The update check found this newer version.
     UpdateAvailable(String),
+    /// Where the update the user asked for is at.
+    Update(updater::State),
     /// The script of the call with this id has something to do.
     Script(u64),
 }
@@ -113,6 +116,8 @@ pub struct Paths {
     pub bbs_cache: PathBuf,
     /// Scripts (`.rhai`).
     pub scripts: PathBuf,
+    /// Where an update is put while it is on its way.
+    pub update: PathBuf,
     /// Font files for directory entries.
     pub fonts: PathBuf,
 }
@@ -135,6 +140,7 @@ impl Paths {
             scripts: config.join("scripts"),
             fonts: config.join("fonts"),
             bbs_cache: cache.join("bbs"),
+            update: cache.join("update"),
             captures: data.join("captures"),
             known_hosts: config.join("known_hosts"),
             downloads: files.join("BadTerm"),
@@ -191,8 +197,12 @@ pub struct App {
     confirm_exit: bool,
     /// The splash screen shows until then (or a key).
     splash_until: Option<Instant>,
-    /// A newer version, if the update check found one.
-    update: Option<String>,
+    /// A newer version, if the update check found one, and where putting
+    /// it in place is at; and how this BadTerm can be updated, if it can.
+    update: Option<(String, updater::State)>,
+    install: Option<updater::Install>,
+    /// Started as BadTerm closes: the new version, or its installer.
+    after_exit: Option<updater::Next>,
     /// The ANSI viewer (Alt-F): choosing a file, then the art.
     art_picker: Option<FilePicker>,
     /// The picker is choosing a script to run, not art to view.
@@ -208,8 +218,8 @@ pub struct App {
     bezel_frame: Option<((usize, usize), bezel::Rendered)>,
     /// Goes up with each drawing of a bezel.
     bezel_no: u64,
-    /// Whether this run has checked for updates.
-    update_checked: bool,
+    /// When this run last asked for updates.
+    update_checked: Option<Instant>,
     /// Where the settings and help screens are drawn.
     page_screen: Screen,
     status: Screen,
@@ -297,13 +307,15 @@ impl App {
             dialer_screen: Screen::new(dialer_ui::COLS, dialer_ui::ROWS, 0),
             dialer_open,
             pending_dial: None,
-            idle_screen: idle_screen(None),
+            idle_screen: idle_screen(),
             settings_ui: SettingsUi::default(),
             settings_open: false,
             help_open: false,
             confirm_exit: false,
             splash_until: None,
             update: None,
+            install: None,
+            after_exit: None,
             art_picker: None,
             picking_script: false,
             art: None,
@@ -313,7 +325,7 @@ impl App {
             bezel_name: String::new(),
             bezel_frame: None,
             bezel_no: 0,
-            update_checked: false,
+            update_checked: None,
             page_screen: Screen::new(settings_ui::COLS, settings_ui::ROWS, 0),
             status: Screen::new(COLS, 1, 0),
             overlay: Screen::new(COLS, ROWS, 0),
@@ -489,7 +501,8 @@ impl App {
 }
 
 impl ApplicationHandler<UserEvent> for App {
-    /// Save the window's size for next time.
+    /// Save the window's size for next time, and start the new version if
+    /// the user asked for that.
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.note_window_size();
         let saved = Settings::load(&self.paths.settings);
@@ -499,6 +512,9 @@ impl ApplicationHandler<UserEvent> for App {
             if let Err(e) = s.save(&self.paths.settings) {
                 log::warn!("saving the window's size: {e:#}");
             }
+        }
+        if let Some(next) = self.after_exit.take() {
+            next.go();
         }
     }
 
@@ -511,6 +527,7 @@ impl ApplicationHandler<UserEvent> for App {
             return event_loop.exit();
         }
         self.load_bezel();
+        updater::clean_up(&self.paths.update);
         // Not when started to call a BBS or show a file: get on with it.
         if self.settings.splash && self.startup.is_none() && self.view_at_start.is_none() {
             self.splash_until = Some(Instant::now() + ui::splash::TIME);
@@ -529,10 +546,16 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Net(id, ev) => self.on_net(id, ev),
             UserEvent::Script(id) => self.poll_script(id),
             UserEvent::UpdateAvailable(version) => {
-                let msg = format!("BadTerm {version} is out: {}", badterm_core::update::DOWNLOAD_PAGE);
-                self.notice = Some((msg, Instant::now() + UPDATE_NOTICE_TIME));
-                self.update = Some(version);
-                self.idle_screen = idle_screen(self.update.as_deref());
+                // Said in the dialing directory, and nowhere that asks for
+                // attention.
+                self.install = updater::Install::find();
+                self.update = Some((version, updater::State::Available));
+                self.request_redraw();
+            }
+            UserEvent::Update(state) => {
+                if let Some((_, at)) = &mut self.update {
+                    *at = state;
+                }
                 self.request_redraw();
             }
             UserEvent::OpenUrl(url) => match Entry::from_address(&url) {
@@ -644,6 +667,7 @@ impl ApplicationHandler<UserEvent> for App {
         if now >= self.next_tick {
             self.tick += 1;
             self.next_tick = now + TICK;
+            self.check_for_updates();
             // Every call, on screen or not.
             for t in 0..self.tabs.len() {
                 self.tabs[t].session.tick();
@@ -778,7 +802,7 @@ fn macro_index(code: KeyCode) -> Option<usize> {
 
 /// The screen shown with no session and the dialer closed: blank, with a
 /// hint in the middle (the status bar repeats it).
-pub(crate) fn idle_screen(update: Option<&str>) -> Screen {
+pub(crate) fn idle_screen() -> Screen {
     let t = ui::theme::current();
     let mut s = Screen::new(COLS, ROWS, 0);
     s.fill_rect(0, 0, COLS, ROWS, Cell::new(b' ', t.help.fg(), t.help.bg()));
@@ -808,10 +832,6 @@ pub(crate) fn idle_screen(update: Option<&str>) -> Screen {
     ];
     for (i, (text, a)) in lines.iter().enumerate() {
         ui::label(&mut s, 0, i, text, a.fg(), a.bg());
-    }
-    if let Some(v) = update {
-        let text = format!("BadTerm {v} is out: {}", badterm_core::update::DOWNLOAD_PAGE);
-        ui::label(&mut s, 0, lines.len() + 1, &text, t.help_key.fg(), t.help_key.bg());
     }
     s
 }

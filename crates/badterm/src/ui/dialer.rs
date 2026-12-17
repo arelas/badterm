@@ -39,6 +39,8 @@ pub enum Action {
     Close,
     /// Open the settings screen.
     Settings,
+    /// U, where the line about a newer version says what it does.
+    Update,
 }
 
 const FIELDS: [&str; 24] = [
@@ -302,6 +304,9 @@ pub struct DialerUi {
     /// The settings' macros, shown where an entry has none of its own.
     pub global_macros: Vec<String>,
     mode: Mode,
+    /// The line about a newer version, if there is one, and whether U does
+    /// something about it.
+    pub news: Option<(String, bool)>,
     /// Default directory offered for import/export paths.
     pub files_dir: PathBuf,
     /// Where an entry's script is looked for (and browsed for).
@@ -321,6 +326,7 @@ impl DialerUi {
             font_files: Vec::new(),
             global_macros: Vec::new(),
             mode: Mode::List,
+            news: None,
             scripts_dir: files_dir.clone(),
             files_dir,
             secrets,
@@ -409,6 +415,9 @@ impl DialerUi {
                     return Action::Changed;
                 }
                 Key::Char('o') | Key::Char('O') => return Action::Settings,
+                Key::Char('u') | Key::Char('U') if self.news.as_ref().is_some_and(|(_, key)| *key) => {
+                    return Action::Update;
+                }
                 Key::Char('m') | Key::Char('M') if any => {
                     self.mode = Mode::Macros(i, MacroEditor::new(&dir.entries[i].macros))
                 }
@@ -836,6 +845,11 @@ impl DialerUi {
                 info.push_str(&format!("   {}", e.comment));
             }
             text(s, 0, 22, COLS, &info, t.info.fg(), t.info.bg());
+        }
+
+        // A newer version: a line like the others, for whoever looks.
+        if let Some((line, _)) = &self.news {
+            text(s, 1, 23, COLS - 2, line, t.help.fg(), t.help.bg());
         }
 
         // The bottom line: the search, or the keys the status bar has no

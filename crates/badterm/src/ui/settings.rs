@@ -515,8 +515,8 @@ impl SettingsUi {
     }
 
     /// Draw the screen; returns the text cursor, if a prompt shows one.
-    /// `own_crt`: the connected BBS's own phosphor mode; `update`: a newer
-    /// version, if a check found one.
+    /// `own_crt`: the connected BBS's own phosphor mode; `update`: the
+    /// line about a newer version, if a check found one.
     pub fn draw(
         &mut self,
         s: &mut Screen,
@@ -653,8 +653,8 @@ impl SettingsUi {
             text(s, x + 23, yy, 26, &v, a.fg(), a.bg());
         }
         let note = match (self.item, own_crt, update) {
-            (I_UPDATES, _, Some(v)) => format!("BadTerm {v} is out: {}", badterm_core::update::DOWNLOAD_PAGE),
-            (I_UPDATES, _, None) => "When on, asks git.badcluster.dev for the newest version".to_string(),
+            (I_UPDATES, _, Some(line)) => format!("In the dialing directory: {line}"),
+            (I_UPDATES, _, None) => "Asks git.badcluster.dev; a newer one is said in the directory".to_string(),
             (I_ENTRY_FONT | I_ENTRY_SCREEN, ..) => "For entries added from now on; each can change its own".to_string(),
             (I_HOTKEYS, ..) => format!("Which {HOTKEY} key does what"),
             (I_BELL, ..) => "Ctrl-G from the BBS; an entry in the directory can have its own".to_string(),
@@ -710,7 +710,7 @@ impl SettingsUi {
             I_INIT => s.modem.init.clone(),
             I_DIAL => s.modem.dial.clone(),
             I_SPLASH => if s.splash { "On, 2 seconds" } else { "Off" }.into(),
-            I_UPDATES => if s.check_updates { "On, at each start" } else { "Off" }.into(),
+            I_UPDATES => if s.check_updates { "On, once a day" } else { "Off" }.into(),
             I_SCHEME => self.scheme_name(&s.colors).unwrap_or("Custom").into(),
             I_ENTRY_FONT => crate::ui::dialer::font_name(s.entry_font).into(),
             I_ENTRY_SCREEN => format!("{}x{}", s.entry_screen.0, s.entry_screen.1),

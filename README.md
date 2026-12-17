@@ -514,11 +514,18 @@ own, put a PNG in the `bezels` folder, with the screen area see-through
 middle and draws the terminal there. A photo of your own old monitor works
 well.
 
-"Check for updates" is off unless you turn it on. When it is on, BadTerm
-asks git.badcluster.dev for the newest release once each time it starts
-(one HTTPS request, with nothing in it but BadTerm's version), and if
-there is a newer one says so on the status bar and the start screen, with
-a link to the website. It never downloads or installs anything itself.
+When there is a newer BadTerm, a line in the dialing directory says so, and
+nothing else does: `U` there gets it and puts it in place, and `U` again
+restarts into it (or it is there the next time you start). Nothing is
+downloaded until you press it. That works for the Windows installer and
+zip, the macOS app, and Linux's AppImage, tarball, .deb and .rpm (for those
+two your system asks for your password); the MSI is left to whoever manages
+it. Every file is checked against the release's SHA-256 sums, and on
+Windows and macOS must be signed by the same maker as the one you run.
+
+To know, BadTerm asks git.badcluster.dev for the newest release as it
+starts and once a day (one HTTPS request, with nothing in it but BadTerm's
+version). "Check for updates" in the settings turns that off.
 
 Downloads are saved to `Downloads/BadTerm`; `badterm --paths` shows every
 location BadTerm uses.

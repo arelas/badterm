@@ -85,3 +85,12 @@ Root: HKA; Subkey: "Software\Classes\rlogin\shell\open\command"; ValueType: stri
 
 [Run]
 Filename: "{app}\badterm.exe"; Description: "{cm:LaunchProgram,BadTerm}"; Flags: nowait postinstall skipifsilent
+; BadTerm updating itself runs this silently, with /RELAUNCH=1: it starts the
+; new one again, as the user and not as the administrator who said yes.
+Filename: "{app}\badterm.exe"; Flags: nowait skipifnotsilent runasoriginaluser; Check: Relaunch
+
+[Code]
+function Relaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;

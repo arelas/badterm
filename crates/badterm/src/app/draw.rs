@@ -93,6 +93,7 @@ impl App {
 
     pub(super) fn redraw(&mut self) {
         self.draw_status();
+        self.dialer.news = self.update.as_ref().map(|(v, at)| updater::line(v, at, self.install.is_some()));
         let dialer_cursor =
             if self.dialer_open { self.dialer.draw(&mut self.dialer_screen, &self.directory) } else { None };
         let mut page_cursor = None;
@@ -103,7 +104,12 @@ impl App {
             ui::help::draw(&mut self.page_screen);
         } else if self.settings_open {
             let own = self.own_crt_mode().map(|m| m.name());
-            page_cursor = self.settings_ui.draw(&mut self.page_screen, &self.settings, own, self.update.as_deref());
+            page_cursor = self.settings_ui.draw(
+                &mut self.page_screen,
+                &self.settings,
+                own,
+                self.dialer.news.as_ref().map(|(l, _)| l.as_str()),
+            );
         } else if let Some(picker) = self.art_picker.as_mut() {
             page_cursor = if self.picking_script {
                 art_ui::draw_picker_titled(&mut self.page_screen, picker, "Run a Script", "Enter run")

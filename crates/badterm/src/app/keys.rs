@@ -43,7 +43,11 @@ impl App {
         if self.confirm_exit {
             match key {
                 Key::Char('y') | Key::Char('Y') | Key::Enter => event_loop.exit(),
-                Key::Char('n') | Key::Char('N') | Key::Escape => self.confirm_exit = false,
+                Key::Char('n') | Key::Char('N') | Key::Escape => {
+                    self.confirm_exit = false;
+                    // Nor was the new version wanted just yet.
+                    self.after_exit = None;
+                }
                 _ => {}
             }
             return self.request_redraw();
@@ -61,7 +65,7 @@ impl App {
                 ArtAction::Open => self.open_art_picker(),
             }
         } else if self.dialer_open {
-            self.dialer_key(key, mods);
+            self.dialer_key(event_loop, key, mods);
         } else if let Some(tab) = self.tab() {
             // The call on screen, or the question it is asking.
             if tab.login.is_some() {
@@ -155,7 +159,7 @@ impl App {
         }
     }
 
-    pub(super) fn dialer_key(&mut self, key: Key, mods: Mods) {
+    pub(super) fn dialer_key(&mut self, event_loop: &ActiveEventLoop, key: Key, mods: Mods) {
         let mut template = Entry::default();
         self.new_entry_defaults(&mut template);
         self.dialer.new_entry = template;
@@ -180,6 +184,7 @@ impl App {
                 }
             }
             Action::Settings => self.open_settings(),
+            Action::Update => self.update_key(event_loop),
             Action::Close => {
                 self.dialer_open = false;
                 self.pending_dial = None;

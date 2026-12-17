@@ -29,6 +29,7 @@ mod selection;
 mod settings;
 mod sound;
 mod ui;
+mod updater;
 mod viewer;
 
 use std::path::PathBuf;
