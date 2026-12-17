@@ -369,7 +369,14 @@ impl App {
             Some(b) => b.shape(),
             None => nw / (nh * pixel_aspect),
         };
-        self.shape.want(want, self.settings.scaling == ScaleMode::Fit && !fill);
+        // BadTerm's own screens over a call leave the window the call's shape.
+        let own_screen = splash
+            || self.help_open
+            || self.settings_open
+            || self.art_picker.is_some()
+            || (self.dialer_open && self.art.is_none());
+        let over_call = own_screen && self.tabs.get(self.active).is_some();
+        self.shape.want(want, self.settings.scaling == ScaleMode::Fit && !fill, over_call);
         if let Some(b) = &self.bezel
             && self.bezel_frame.as_ref().is_none_or(|(size, _)| *size != (ww, wh))
         {

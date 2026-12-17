@@ -23,6 +23,14 @@ pub struct WindowShape {
     /// The size last asked for, so one the window manager refuses (a
     /// tiling one, or a minimum size) isn't asked for again and again.
     asked: Option<(u32, u32)>,
+    /// The size last asked for, kept when the shape changes: the window
+    /// becoming it is no drag.
+    requested: Option<(u32, u32)>,
+    /// The size the user gave the window (as it first was, or where a drag
+    /// left it), in shape: a new shape is made from it rather than from the
+    /// size the last shape left, so a window that changes shape and back is
+    /// the size it was, and does not shrink a step each time.
+    chosen: Option<(u32, u32)>,
     /// The window's smallest size.
     pub min: (u32, u32),
 }
@@ -37,7 +45,11 @@ impl WindowShape {
 
     /// The shape it should be, and whether to keep it in it, from each
     /// frame; a new shape (another aspect, bezel or width) applies at once.
-    pub fn want(&mut self, ratio: f64, on: bool) {
+    /// BadTerm's own screens over a call (`over_call`) are drawn in the
+    /// shape the window has, as SyncTERM draws its menus over its screen:
+    /// the window is not reshaped for them.
+    pub fn want(&mut self, ratio: f64, on: bool, over_call: bool) {
+        let ratio = if over_call && self.ratio > 0.0 { self.ratio } else { ratio };
         if on && (!self.on || (ratio - self.ratio).abs() > 1e-3) {
             self.at = Some(Instant::now());
             self.asked = None;
@@ -58,12 +70,21 @@ impl WindowShape {
         self.at = None;
         let prev = self.settled.unwrap_or(size);
         self.settled = Some(size);
-        let t = fit_shape(size, prev, self.ratio, self.min, max);
-        let close = t.0.abs_diff(size.0) <= 1 && t.1.abs_diff(size.1) <= 1;
+        let near = |a: (u32, u32), b: (u32, u32)| a.0.abs_diff(b.0) <= 1 && a.1.abs_diff(b.1) <= 1;
+        // A size BadTerm asked for, or the one it had, is not the user's.
+        let dragged = !near(size, prev) && !self.requested.is_some_and(|a| near(a, size));
+        let t = match self.chosen {
+            Some(c) if !dragged => fit_shape(c, c, self.ratio, self.min, max),
+            _ => fit_shape(size, prev, self.ratio, self.min, max),
+        };
+        if dragged || self.chosen.is_none() {
+            self.chosen = Some(t);
+        }
+        let close = near(t, size);
         if close || self.asked == Some(t) {
             return None;
         }
-        self.asked = Some(t);
+        (self.asked, self.requested) = (Some(t), Some(t));
         Some(t)
     }
 }
@@ -117,6 +138,48 @@ mod tests {
     fn stays_on_screen_and_above_the_minimum() {
         assert_eq!(fit_shape((1280, 2000), (1280, 800), 1.6, (640, 400), Some((1920, 1080))), (1555, 972));
         assert_eq!(fit_shape((640, 300), (640, 400), 16.0 / 9.0, (640, 400), None), (711, 400));
+    }
+
+    /// A window that changes shape for a call (a 40-column one, say) and
+    /// back is the size it was; one the user drags keeps the new size.
+    #[test]
+    fn back_in_its_shape_at_its_size() {
+        let screen = Some((1600, 1000));
+        let mut s = WindowShape { on: true, ratio: 640.0 / 416.0, min: (640, 416), ..Default::default() };
+        assert_eq!(s.target((1280, 832), screen), None);
+        let mut size = (1280, 832);
+        for ratio in [1.28, 1.6, 4.0 / 3.0, 16.0 / 9.0, 640.0 / 416.0] {
+            s.want(ratio, true, false);
+            if let Some(t) = s.target(size, screen) {
+                size = t;
+            }
+            // The window became that size; nothing more is asked.
+            assert_eq!(s.target(size, screen), None);
+        }
+        assert_eq!(size, (1280, 832));
+        // Dragged wider: that is the size now, and comes back after a call.
+        assert_eq!(s.target((1300, 832), screen), Some((1300, 845)));
+        size = (1300, 845);
+        assert_eq!(s.target(size, screen), None);
+        s.want(1.28, true, false);
+        size = s.target(size, screen).unwrap();
+        s.want(640.0 / 416.0, true, false);
+        assert_eq!(s.target(size, screen), Some((1300, 845)));
+    }
+
+    /// The directory, help or settings over a call leave the window the
+    /// call's shape; with no call under them, it takes theirs.
+    #[test]
+    fn own_screens_over_a_call_keep_its_shape() {
+        let mut s = WindowShape { on: true, min: (640, 416), ..Default::default() };
+        s.want(1.28, true, false);
+        assert_eq!(s.target((1280, 1000), None), None);
+        s.want(640.0 / 416.0, true, true);
+        assert_eq!(s.due(), None);
+        assert_eq!(s.target((1280, 1000), None), None);
+        s.want(640.0 / 416.0, true, false);
+        assert!(s.due().is_some());
+        assert_eq!(s.target((1280, 1000), None), Some((1280, 832)));
     }
 
     #[test]
