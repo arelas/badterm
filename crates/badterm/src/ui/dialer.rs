@@ -1691,7 +1691,9 @@ mod tests {
     /// A BBS called by its address is offered a place; Enter or Y keeps it.
     #[test]
     fn a_board_called_by_address_is_offered_a_place() {
-        for (answer, kept) in [(Key::Enter, true), (Key::Char('y'), true), (Key::Char('n'), false), (Key::Escape, false)] {
+        for (answer, kept) in
+            [(Key::Enter, true), (Key::Char('y'), true), (Key::Char('n'), false), (Key::Escape, false)]
+        {
             let (mut ui, mut d) = (DialerUi::new(PathBuf::new(), Rc::new(Memory::default())), dir());
             ui.offer_to_save(Entry::from_address("telnet://new.example:2323").unwrap());
             assert_eq!(ui.status_help(), "Y Add  N No");
@@ -1705,7 +1707,9 @@ mod tests {
                 let e = d.entries.iter().find(|e| e.host == "new.example").unwrap();
                 assert!(!e.id.is_empty() && e.port == 2323);
                 // And it is the one selected.
-                assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Connect(i) if d.entries[i].host == "new.example"));
+                assert!(
+                    matches!(key(&mut ui, &mut d, Key::Enter), Action::Connect(i) if d.entries[i].host == "new.example")
+                );
             }
         }
     }
