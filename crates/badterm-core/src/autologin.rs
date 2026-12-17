@@ -8,6 +8,10 @@
 //! only after the user name, so a new-user form asking for a password is
 //! never answered. A sysop's system password, if the entry has one, is
 //! third. Each is sent once, and only in the first few minutes of a call.
+//!
+//! RLogin, and SSH without a login name of its own, have logged the caller
+//! in already: then only the system password is left for Alt-L, as in
+//! SyncTERM (`connected.wren`, `sendLogin`).
 
 use std::time::{Duration, Instant};
 
@@ -36,10 +40,16 @@ pub struct AutoLogin {
     sent_password: bool,
     sent_system: bool,
     until: Option<Instant>,
+    /// RLogin, or SSH without a login name of its own: the protocol sent
+    /// the user name and password.
+    by_protocol: bool,
 }
 
 impl AutoLogin {
     pub fn new(entry: &Entry) -> AutoLogin {
+        // The user name and password went with the protocol's own login.
+        let by_protocol =
+            entry.protocol == Protocol::Rlogin || entry.protocol == Protocol::Ssh && entry.ssh_user.is_empty();
         AutoLogin {
             user: entry.username.clone(),
             password: entry.password.clone(),
@@ -50,10 +60,11 @@ impl AutoLogin {
                 && (entry.protocol.is_telnet()
                     || entry.protocol == Protocol::Raw
                     || entry.protocol == Protocol::Ssh && !entry.ssh_user.is_empty()),
-            sent_user: false,
-            sent_password: false,
+            sent_user: by_protocol,
+            sent_password: by_protocol,
             sent_system: false,
             until: None,
+            by_protocol,
         }
     }
 
@@ -103,6 +114,12 @@ impl AutoLogin {
     /// Whether there is anything stored to log in with.
     pub fn has_login(&self) -> bool {
         !self.user.is_empty() || !self.password.is_empty() || !self.system.is_empty()
+    }
+
+    /// Whether the protocol logged in with the user name and password, so
+    /// that only a system password is left to send.
+    pub fn by_protocol(&self) -> bool {
+        self.by_protocol
     }
 }
 
@@ -217,5 +234,35 @@ mod tests {
         let mut a = AutoLogin::new(&ssh);
         a.connected();
         assert_eq!(a.answer("Login: "), Some(Step::User("sysop".into())));
+    }
+
+    /// RLogin and SSH have logged in with the user name and password; Alt-L
+    /// sends the system password only (SyncTERM's `sendLogin`), and never
+    /// types the others into the BBS's menus.
+    #[test]
+    fn after_the_protocols_login_only_the_system_password() {
+        let sysop = Entry {
+            username: "bob".into(),
+            password: "bobpw".into(),
+            system_password: "sysop42".into(),
+            ..Entry::default()
+        };
+        for protocol in [Protocol::Rlogin, Protocol::Ssh] {
+            let mut a = AutoLogin::new(&Entry { protocol, ..sysop.clone() });
+            a.connected();
+            assert!(a.by_protocol() && a.has_login(), "{protocol}");
+            assert_eq!(a.next_step(), Some(Step::System("sysop42".into())), "{protocol}");
+            assert_eq!(a.next_step(), None, "{protocol}");
+            let mut a = AutoLogin::new(&Entry { protocol, system_password: String::new(), ..sysop.clone() });
+            assert_eq!(a.next_step(), None, "{protocol}");
+        }
+        // SSH with a login name of its own: the BBS asks for its own after.
+        let mut a = AutoLogin::new(&Entry { protocol: Protocol::Ssh, ssh_user: "bbs".into(), ..sysop.clone() });
+        assert!(!a.by_protocol());
+        assert_eq!(a.next_step(), Some(Step::User("bob".into())));
+        // Telnet sends all three, as before.
+        let mut a = AutoLogin::new(&sysop);
+        assert!(!a.by_protocol());
+        assert_eq!(a.next_step(), Some(Step::User("bob".into())));
     }
 }
