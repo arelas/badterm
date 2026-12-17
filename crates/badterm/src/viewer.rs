@@ -102,11 +102,13 @@ pub fn load_file(data: &[u8], name: &str, font: u8, screen_only: bool) -> Art {
         term.encoding = badterm_core::Encoding::Avatar;
     }
     if !screen_only {
-        // Art is read as art viewers and editors read it, not as a call
-        // shows it: a full row and CR LF are one row, and a file with no CR
-        // in it (written on Unix) has LF for a new line.
-        term.screen.wrap = Wrap::Document;
-        term.screen.base_wrap = Wrap::Document;
+        // Art is read as the scene's viewers read it (ansilove, icy_view):
+        // a full row and CR LF leave an empty row, as on a BBS, and only a
+        // bare LF takes the wrap's place; a file with no CR in it (written
+        // on Unix) has LF for a new line. A file narrower than the screen
+        // never wrapped at its own width: there, CR LF ends a full row too.
+        term.screen.wrap = Wrap::for_art(cols);
+        term.screen.base_wrap = term.screen.wrap;
         term.lf_newline = !content.contains(&b'\r');
     }
     term.screen.ice_colors = ice;
@@ -383,7 +385,7 @@ mod tests {
         assert_eq!(load_file(&file, "", 42, false).term.screen.look.fonts[0], 42);
     }
 
-    /// Art is drawn as art viewers and editors draw it, not as a call is.
+    /// Art is drawn as the scene's viewers draw it (ansilove, icy_view).
     #[test]
     fn art_is_read_as_a_document() {
         let at = |data: &[u8], ch: u8| {
@@ -394,9 +396,28 @@ mod tests {
         let full = [b'#'; 80];
         // A skip at the start of the next row, as PabloDraw writes it.
         assert_eq!(at(&[&full[..], b"\x1b[5CX"].concat(), b'X'), Some((5, 1)));
-        // A full row and CR LF are one row, as BadTerm 0.4 saved them.
-        assert_eq!(at(&[&full[..], b"\r\nX"].concat(), b'X'), Some((0, 1)));
+        // A full row and CR LF leave an empty row, as ansilove and a BBS
+        // show them; a full row and a bare LF are one row.
+        assert_eq!(at(&[&full[..], b"\r\nX"].concat(), b'X'), Some((0, 2)));
         assert_eq!(at(&[&full[..], b"\nX"].concat(), b'X'), Some((0, 1)));
+        assert_eq!(at(&[&full[..], b"\r\nab\nX"].concat(), b'X'), Some((2, 3)));
+        // Art drawn for DOS (acme1295's ACM_POLI.ANS, 1995): a glyph in the
+        // last column, CR LF, up one and on along the row the wrap made. The
+        // full row keeps its glyph and the next row gets the new one.
+        let poli = b"\x1b[79C\x1b[1m\xdf\x1b[0m\r\n\x1b[A\x1b[47m\xdb\xdb\r\n\x1b[A\x1b[2CZ";
+        let art = load_file(poli, "", 0, false);
+        let row = |y: usize| art.term.screen.row(y).iter().map(|c| c.ch).collect::<Vec<u8>>();
+        assert_eq!((row(0)[79], &row(1)[..3]), (0xDF, &b"\xdb\xdbZ"[..]));
+        // A file narrower than the screen: its full rows never wrapped on
+        // the 80 columns it was shown on, so CR LF ends one (a FILE_ID.DIZ).
+        let mut diz = [&[b'#'; 45][..], b"\r\nX"].concat();
+        diz.push(0x1A);
+        let mut r = vec![0u8; 128];
+        r[..7].copy_from_slice(b"SAUCE00");
+        r[94] = 1;
+        r[96..98].copy_from_slice(&45u16.to_le_bytes());
+        diz.extend(r);
+        assert_eq!(at(&diz, b'X'), Some((0, 1)));
         // A file written on Unix: LF alone is a new line, not a staircase.
         assert_eq!(at(b"a\nb\nc", b'c'), Some((0, 2)));
         // One with CR LF keeps a lone LF's column.

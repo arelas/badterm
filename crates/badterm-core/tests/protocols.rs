@@ -196,6 +196,44 @@ fn busy_and_unreachable_calls_are_worth_redialing() {
     assert!(session.should_redial(), "{:?}", session.error);
 }
 
+/// A BBS sets the speed itself with DECSCS, as Synchronet does for a file
+/// with `@BPS:2400@` in it (`CSI ; 4 * r`, then `CSI ; 0 * r` to put the
+/// old speed back): what follows the first comes at 2400, what follows the
+/// second at once, on an entry with no baud rate of its own.
+#[test]
+fn the_board_sets_the_speed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        // 240 bytes at 2400 (one second), then 1200 that would take five.
+        let mut data = b"go\r\n\x1b[;4*r".to_vec();
+        data.extend([b'x'; 240]);
+        data.extend(b"\x1b[;0*r");
+        data.extend([b'y'; 1200]);
+        sock.write_all(&data).unwrap();
+        thread::sleep(Duration::from_secs(4));
+    });
+    let (mut session, rx) = dial(telnet_entry(port), config("decscs"));
+    let shown = |s: &badterm_core::Session| (0..25).map(|y| row(s, y).len()).sum::<usize>();
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| row(s, 0) == "go");
+    let start = std::time::Instant::now();
+    let mut halfway = None;
+    pump_until(&mut session, &rx, &mut events, |s, _| {
+        if halfway.is_none() && start.elapsed() >= Duration::from_millis(400) {
+            halfway = Some(shown(s));
+        }
+        shown(s) == 2 + 240 + 1200
+    });
+    let took = start.elapsed();
+    assert!(took >= Duration::from_millis(800) && took < Duration::from_secs(3), "{took:?}");
+    let halfway = halfway.unwrap();
+    assert!((40..200).contains(&(halfway - 2)), "{halfway} bytes shown after 0.4 s");
+    assert_eq!(session.term.speed, 0);
+    drop(server);
+}
+
 #[test]
 fn baud_rate_emulation_paces_the_screen() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

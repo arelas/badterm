@@ -276,6 +276,9 @@ pub struct App {
     /// Terminal text selected with the mouse, and the drag selecting it.
     selection: Option<Selection>,
     drag: Option<mouse::Drag>,
+    /// A drag's selection as it shows, the whole of it, and its lines: what
+    /// the copy key copies while that selection is up.
+    selected: Option<(Selection, Selection, Vec<Vec<Cell>>)>,
     clicks: mouse::Clicks,
     wheel: mouse::Wheel,
     /// Mouse position in window pixels.
@@ -421,6 +424,7 @@ impl App {
             download_protocol: 0,
             selection: None,
             drag: None,
+            selected: None,
             clicks: Default::default(),
             wheel: Default::default(),
             mouse: (0.0, 0.0),
@@ -991,6 +995,15 @@ impl ApplicationHandler<UserEvent> for App {
             }
             // What a script waits for may have come in any of the above.
             self.feed_script(t);
+        }
+        // A drag held past the top or the bottom of the text scrolls on.
+        if let Some(at) = self.drag.as_ref().and_then(|d| d.scroll_at) {
+            if now >= at {
+                self.drag_autoscroll();
+            }
+            if let Some(at) = self.drag.as_ref().and_then(|d| d.scroll_at) {
+                wake = wake.min(at);
+            }
         }
         if self.moving() {
             if now >= self.next_picture {

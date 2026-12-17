@@ -454,6 +454,76 @@ fn what_is_copied_is_what_was_marked() {
     assert_eq!((s.copied().as_str(), s.app.selection), ("kept", None));
 }
 
+/// 60 numbered lines: the screen shows 37 to 60, the scrollback 1 to 36.
+fn sixty_lines(name: &str) -> Seat {
+    let mut s = Seat::new(name);
+    let text: String = (1..=60).map(|i| format!("line {i:02}\r\n")).collect();
+    s.says(&format!("\x1b[2J\x1b[H{text}"));
+    s
+}
+
+/// "line a" to "line b", and the first letter of the line after, as a drag
+/// from the start of one line to the start of another copies them.
+fn lines_copied(a: usize, b: usize) -> String {
+    let nl = if cfg!(windows) { "\r\n" } else { "\n" };
+    let mut text: Vec<String> = (a..=b).map(|i| format!("line {i:02}")).collect();
+    text.push("l".into());
+    text.join(nl)
+}
+
+/// A drag held above the window scrolls the scrollback down into it and
+/// selects on, as in desktop terminals, a line a step; the view stays where
+/// it took it, and the copy key copies all of it.
+#[test]
+fn a_drag_held_past_the_top_scrolls() {
+    let mut s = sixty_lines("dragtop");
+    s.down((0, 2));
+    // Half a row above the window: a line at once, then one a step.
+    s.app.on_mouse_move(20.0, 4.0);
+    for _ in 0..9 {
+        s.app.drag_autoscroll();
+    }
+    s.app.on_mouse_button(MouseButton::Left, ElementState::Released);
+    assert_eq!(s.copied(), lines_copied(27, 38));
+    assert_eq!(s.app.scroll(), 10);
+    s.has_to_paste("other");
+    s.key(ModifiersState::CONTROL | ModifiersState::SHIFT, ch('C'));
+    assert_eq!(s.copied(), lines_copied(27, 38));
+    // To the top of the scrollback and no further; back below the text,
+    // down to the screen, which is live again when the button is up.
+    s.down((0, 24));
+    s.app.on_mouse_move(20.0, 4.0);
+    for _ in 0..100 {
+        s.app.drag_autoscroll();
+    }
+    assert_eq!(s.app.scroll(), 36);
+    s.app.on_mouse_move(20.0, 20.0 + 26.0 * 32.0 + 1.0);
+    for _ in 0..100 {
+        s.app.drag_autoscroll();
+    }
+    s.app.on_mouse_button(MouseButton::Left, ElementState::Released);
+    assert_eq!(s.app.scroll(), 0);
+    // Inside the window it does not scroll.
+    s.down((0, 2));
+    s.point((0, 1));
+    s.app.drag_autoscroll();
+    s.up((0, 0));
+    assert_eq!((s.app.scroll(), s.copied()), (0, lines_copied(37, 38)));
+}
+
+/// The wheel turned during a drag scrolls it on too.
+#[test]
+fn the_wheel_scrolls_a_drag() {
+    let mut s = sixty_lines("dragwheel");
+    s.down((0, 23));
+    s.point((0, 0));
+    s.app.on_wheel(MouseScrollDelta::LineDelta(0.0, 1.0));
+    s.app.on_mouse_button(MouseButton::Left, ElementState::Released);
+    // Three lines a notch: from line 34, more than the window holds.
+    assert_eq!(s.copied(), lines_copied(34, 59));
+    assert_eq!(s.app.scroll(), 3);
+}
+
 #[test]
 fn double_clicks_and_rectangles() {
     let mut s = Seat::new("double");

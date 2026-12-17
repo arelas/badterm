@@ -128,6 +128,8 @@ pub struct Session {
     paced: VecDeque<u8>,
     pace_credit: f64,
     pace_at: Instant,
+    /// How far into a DECSCS sequence the data shown so far is.
+    speed_watch: SpeedWatch,
     /// The end of the last data chunk, so a ZMODEM header split across two
     /// reads is still recognized.
     scan_tail: Vec<u8>,
@@ -165,6 +167,8 @@ impl Session {
             term.screen.wrap_forced = true;
         }
         term.screen.wrap = term.screen.base_wrap;
+        // Shown at the entry's baud rate, until the BBS asks for another.
+        term.speed = entry.baud;
         // A C64 or Atari system: its colors and font.
         term.start_emulation();
         let telnet = entry.protocol.is_telnet().then(|| {
@@ -191,6 +195,7 @@ impl Session {
             paced: VecDeque::new(),
             pace_credit: 0.0,
             pace_at: Instant::now(),
+            speed_watch: SpeedWatch::default(),
             scan_tail: Vec::new(),
             trailer: None,
             binary_for_transfer: false,
@@ -265,8 +270,8 @@ impl Session {
             None => bytes.to_vec(),
         };
         // Transfers are not slowed down.
-        if self.entry.baud == 0 || self.transfer.is_some() && self.paced.is_empty() {
-            self.process(data);
+        if self.term.speed == 0 || self.transfer.is_some() && self.paced.is_empty() {
+            self.show_now(data);
             self.quiet_since = Some(Instant::now());
         } else {
             if self.paced.is_empty() {
@@ -275,6 +280,23 @@ impl Session {
             self.paced.extend(data);
             self.pump();
         }
+    }
+
+    /// Show data as it came, until the BBS asks for a speed (DECSCS): what
+    /// follows that waits to be shown at it.
+    fn show_now(&mut self, mut data: Vec<u8>) {
+        while let Some(end) = self.speed_watch.find(&data) {
+            let rest = data.split_off(end);
+            self.process(data);
+            data = rest;
+            if self.term.speed > 0 && self.transfer.is_none() {
+                self.pace_at = Instant::now();
+                self.pace_credit = 0.0;
+                self.paced.extend(data);
+                return;
+            }
+        }
+        self.process(data);
     }
 
     /// Whether received data is waiting for baud rate emulation: call
@@ -290,19 +312,34 @@ impl Session {
             return;
         }
         let now = Instant::now();
-        self.pace_credit += now.duration_since(self.pace_at).as_secs_f64() * self.entry.baud as f64 / 10.0;
+        let speed = self.term.speed;
+        self.pace_credit += now.duration_since(self.pace_at).as_secs_f64() * speed as f64 / 10.0;
         self.pace_at = now;
         let n = (self.pace_credit as usize).min(self.paced.len());
         if n == 0 {
             return;
         }
-        self.pace_credit -= n as f64;
-        let chunk: Vec<u8> = self.paced.drain(..n).collect();
+        let mut chunk: Vec<u8> = self.paced.drain(..n).collect();
+        // A speed asked for in it: what follows goes at that speed.
+        if let Some(end) = self.speed_watch.find(&chunk) {
+            for b in chunk.split_off(end).into_iter().rev() {
+                self.paced.push_front(b);
+            }
+        }
+        self.pace_credit -= chunk.len() as f64;
         self.process(chunk);
-        // A transfer that started in that chunk gets the rest at once.
-        if self.transfer.is_some() {
+        if self.term.speed != speed {
+            self.pace_credit = 0.0;
+        }
+        // A transfer that started in that chunk gets the rest at once; so
+        // does all of it when the BBS turns the emulation off.
+        if self.transfer.is_some() || self.term.speed == 0 {
             let rest: Vec<u8> = self.paced.drain(..).collect();
-            self.process(rest);
+            if self.transfer.is_some() {
+                self.process(rest);
+            } else {
+                self.show_now(rest);
+            }
         }
         if self.paced.is_empty() {
             self.pace_credit = 0.0;
@@ -960,6 +997,33 @@ impl Session {
         if let Some(mut c) = self.capture.take() {
             let _ = c.file.flush();
         }
+    }
+}
+
+/// Watches what is shown for the end of a DECSCS sequence (`CSI Ps1 ; Ps2 *
+/// r`), as SyncTERM's speedwatch does, so a speed takes effect from the byte
+/// after it.
+#[derive(Default)]
+struct SpeedWatch(u8);
+
+impl SpeedWatch {
+    /// Where in `data` (which follows what was looked at before) the first
+    /// such sequence ends; the watch is left at that point.
+    fn find(&mut self, data: &[u8]) -> Option<usize> {
+        for (i, &b) in data.iter().enumerate() {
+            self.0 = match (self.0, b) {
+                (_, 0x1B) => 1,
+                (1, b'[') => 2,
+                (2, b'0'..=b'9' | b';') => 2,
+                (2, b'*') => 3,
+                (3, b'r') => {
+                    self.0 = 0;
+                    return Some(i + 1);
+                }
+                _ => 0,
+            };
+        }
+        None
     }
 }
 

@@ -48,11 +48,30 @@ impl Wheel {
     }
 }
 
+/// How often a drag held past the top or bottom of the text scrolls it.
+const DRAG_SCROLL: Duration = Duration::from_millis(50);
+
 /// Text being selected. What was on screen as it began stays on screen until
 /// the button is up, whatever the BBS draws meanwhile: what is copied is what
-/// was marked. (Only the picture waits. The call goes on underneath.)
+/// was marked. (Only the picture waits. The call goes on underneath.) Held
+/// past the top or the bottom of the text, or with the wheel turned, it
+/// scrolls through the scrollback, as in desktop terminals, and selects on.
 pub(super) struct Drag {
-    pub(super) rows: Vec<Vec<Cell>>,
+    /// What it can select from, oldest first, in the coordinates of its
+    /// selection: the scrollback as it was when it began (a line is fetched
+    /// when it is first wanted; one in the scrollback does not change), then
+    /// the screen as it was.
+    lines: Vec<Vec<Cell>>,
+    /// The scrollback's count of lines ([`Screen::scrollback_pushed`]) for
+    /// `lines[0]`.
+    first: u64,
+    /// The line at the top of the window, and the window's rows.
+    top: usize,
+    window: usize,
+    /// The selection, in `lines`.
+    sel: Option<Selection>,
+    /// When it scrolls next, while the mouse is past the top or the bottom.
+    pub(super) scroll_at: Option<Instant>,
     /// What it began on: the first and last cells.
     start: (At, At),
     grain: Grain,
@@ -64,6 +83,56 @@ pub(super) struct Drag {
     link: Option<String>,
     /// The BBS drew meanwhile.
     pub(super) stale: bool,
+}
+
+impl Drag {
+    /// The rows in the window now.
+    pub(super) fn rows(&self) -> Vec<&[Cell]> {
+        self.lines[self.top..self.top + self.window].iter().map(Vec::as_slice).collect()
+    }
+
+    /// The lowest the top of the window goes: the screen as it began.
+    fn bottom(&self) -> usize {
+        self.lines.len() - self.window
+    }
+
+    /// Fetch the lines in `range` from the scrollback, the first time they
+    /// are wanted. One that has left it since (a full scrollback and a BBS
+    /// still sending) is blank.
+    fn fetch(&mut self, sc: &Screen, range: std::ops::Range<usize>) {
+        let kept = sc.scrollback_pushed() - sc.scrollback_len() as u64;
+        let cols = sc.cols();
+        for y in range.start..range.end.min(self.lines.len()) {
+            if self.lines[y].is_empty() {
+                let i = (self.first + y as u64).checked_sub(kept).map(|i| i as usize);
+                self.lines[y] = match i.filter(|&i| i < sc.scrollback_len()) {
+                    Some(i) => sc.scrollback_line(i).to_vec(),
+                    None => vec![Cell::default(); cols],
+                };
+            }
+        }
+    }
+
+    /// The selection as the window shows it: the part of it in the window.
+    fn shown(&self) -> Option<Selection> {
+        let sel = self.sel?;
+        let (top, last) = (self.top, self.top + self.window - 1);
+        let key = |(x, y): At| (y, x);
+        let (first, end) =
+            if key(sel.anchor) <= key(sel.head) { (sel.anchor, sel.head) } else { (sel.head, sel.anchor) };
+        if end.1 < top || first.1 > last {
+            return None;
+        }
+        let right = self.lines[last].len().saturating_sub(1);
+        // A run goes on from the window's first cell or to its last; a
+        // rectangle keeps its columns.
+        let clip = |(x, y): At| match (sel.shape, y < top, y > last) {
+            (Shape::Run, true, _) => (0, 0),
+            (Shape::Run, _, true) => (right, last - top),
+            _ => (x, y.clamp(top, last) - top),
+        };
+        Some(Selection { anchor: clip(first), head: clip(end), shape: sel.shape })
+    }
 }
 
 impl App {
@@ -201,7 +270,18 @@ impl App {
     fn begin_drag(&mut self, cell: At, link: Option<String>) {
         let Some(tab) = self.tab() else { return };
         let kept = tab.scroll == 0 && tab.session.state == State::Connected && tab.session.term.mouse.tracking();
-        let rows: Vec<Vec<Cell>> = terminal_rows(&tab.session, tab.scroll).into_iter().map(<[Cell]>::to_vec).collect();
+        let sc = &tab.session.term.screen;
+        let (sb, window) = (sc.scrollback_len(), sc.rows());
+        let top = sb - tab.scroll.min(sb);
+        // The window and the screen as they are now; the rest of the
+        // scrollback when it is wanted.
+        let mut lines = vec![Vec::new(); sb + window];
+        for y in (top..top + window).chain(sb..sb + window) {
+            if lines[y].is_empty() {
+                lines[y] = if y < sb { sc.scrollback_line(y) } else { sc.row(y - sb) }.to_vec();
+            }
+        }
+        let first = sc.scrollback_pushed() - sb as u64;
         let grain = Grain::of_clicks(self.clicks.count(Instant::now(), MouseButton::Left, cell));
         // Alt takes a rectangle, as in SyncTERM; so does Ctrl, as many
         // desktops move a window by Alt and the mouse.
@@ -209,29 +289,132 @@ impl App {
             true => Shape::Rect,
             false => Shape::Run,
         };
-        let start = grain.around(&rows.iter().map(Vec::as_slice).collect::<Vec<_>>(), cell);
-        self.selection = (grain != Grain::Character).then(|| stretch(start, start, Shape::Run));
-        self.drag = Some(Drag { rows, start, grain, shape, kept, moved: false, link, stale: false });
+        let rows: Vec<&[Cell]> = lines[top..top + window].iter().map(Vec::as_slice).collect();
+        let ((x0, y0), (x1, y1)) = grain.around(&rows, cell);
+        let start = ((x0, y0 + top), (x1, y1 + top));
+        let sel = (grain != Grain::Character).then(|| stretch(start, start, Shape::Run));
+        let d = Drag {
+            lines,
+            first,
+            top,
+            window,
+            sel,
+            scroll_at: None,
+            start,
+            grain,
+            shape,
+            kept,
+            moved: false,
+            link,
+            stale: false,
+        };
+        self.selection = d.shown();
+        self.drag = Some(d);
     }
 
     /// The button came up: copy what is selected, or open the address it went
     /// down on.
     fn end_drag(&mut self) {
-        let Some(d) = self.drag.take() else { return };
+        let Some(mut d) = self.drag.take() else { return };
         self.request_redraw();
-        if let Some(url) = d.link.filter(|_| !d.moved) {
+        if let Some(url) = d.link.take().filter(|_| !d.moved) {
             return self.open_link(&url);
         }
-        if let Some(sel) = self.selection {
+        if let Some(sel) = d.sel {
+            // Its lines, and the one after (an address may run on).
+            let (y0, y1) = (sel.anchor.1.min(sel.head.1), sel.anchor.1.max(sel.head.1));
+            let end = (y1 + 2).min(d.lines.len());
+            if let Some(tab) = self.tab() {
+                d.fetch(&tab.session.term.screen, y0..end);
+            }
+            let rows = d.lines[y0..end].to_vec();
+            let sel =
+                Selection { anchor: (sel.anchor.0, sel.anchor.1 - y0), head: (sel.head.0, sel.head.1 - y0), ..sel };
             let (shift, ctrl) = (self.mods.shift_key(), self.mods.control_key());
             // Shift copies with colors, as ANSI; where it is what keeps the
             // mouse from the BBS, with Ctrl.
-            self.copy(sel, &d.rows, if d.kept { shift && ctrl } else { shift });
+            self.copy(sel, &rows, if d.kept { shift && ctrl } else { shift });
+            // The copy key copies all of it again, not only what shows.
+            self.selected = d.shown().map(|shown| (shown, sel, rows));
         }
         // It was over what is gone now.
         if d.stale {
             self.selection = None;
         }
+    }
+
+    /// What is past the top (negative) or the bottom of the text the mouse
+    /// is, in rows: 0 on it.
+    fn past_text_edge(&self) -> isize {
+        let (_, oy, _, h) = self.view_rect;
+        let row = h as f64 / self.renderer.rows().max(1) as f64;
+        let text = self.session().map_or(self.renderer.rows(), |s| s.term.screen.rows()) as f64 * row;
+        let y = self.mouse.1 - oy as f64;
+        let rows = if y < 0.0 {
+            -(-y / row).ceil()
+        } else if y >= text {
+            ((y - text) / row).floor() + 1.0
+        } else {
+            0.0
+        };
+        rows.clamp(-(ROWS as f64), ROWS as f64) as isize
+    }
+
+    /// The selection goes on to the cell of the window `cell`.
+    fn drag_select(&mut self, cell: At) {
+        let Some(d) = &mut self.drag else { return };
+        let ((x0, y0), (x1, y1)) = d.grain.around(&d.rows(), cell);
+        let sel = stretch(d.start, ((x0, y0 + d.top), (x1, y1 + d.top)), d.shape);
+        // (Within the cell it began on, it is a click yet.)
+        if !d.moved && (cell.0, cell.1 + d.top) == d.start.0 && d.grain == Grain::Character {
+            return;
+        }
+        if d.sel != Some(sel) {
+            d.sel = Some(sel);
+            d.moved = true;
+            self.selection = d.shown();
+            self.request_redraw();
+        }
+    }
+
+    /// The window of a drag scrolls by `lines` (up is positive), through
+    /// the scrollback and down to the screen as it was, and the selection
+    /// goes on to the mouse. The view stays there when the button is up.
+    fn drag_scroll(&mut self, lines: isize) {
+        let t = self.active;
+        let (Some(d), Some(tab)) = (&mut self.drag, self.tabs.get_mut(t)) else { return };
+        let top = d.top.saturating_add_signed(-lines).min(d.bottom());
+        if top == d.top {
+            return;
+        }
+        d.top = top;
+        let sc = &tab.session.term.screen;
+        d.fetch(sc, top..top + d.window);
+        // At the bottom, the live screen once the button is up.
+        let pushed = sc.scrollback_pushed();
+        tab.scroll = match top == d.bottom() {
+            true => 0,
+            false => usize::try_from(pushed.saturating_sub(d.first + top as u64)).unwrap_or(0).min(sc.scrollback_len()),
+        };
+        tab.scrolled_in = pushed;
+        self.selection = d.shown();
+        if let Some(cell) = self.mouse_cell(true) {
+            self.drag_select(cell);
+        }
+        self.request_redraw();
+    }
+
+    /// A drag held past the top or the bottom of the text scrolls on, a
+    /// line a step for each row it is past, as in desktop terminals.
+    pub(super) fn drag_autoscroll(&mut self) {
+        let past = self.past_text_edge();
+        let Some(d) = &mut self.drag else { return };
+        if past == 0 {
+            d.scroll_at = None;
+            return;
+        }
+        d.scroll_at = Some(Instant::now() + DRAG_SCROLL);
+        self.drag_scroll(-past);
     }
 
     /// The web address under the mouse, if there is one: a link the BBS
@@ -414,18 +597,17 @@ impl App {
         }
         if let Some(d) = &self.drag {
             let Some(cell) = self.mouse_cell(true) else { return };
-            let rows: Vec<&[Cell]> = d.rows.iter().map(Vec::as_slice).collect();
-            let sel = stretch(d.start, d.grain.around(&rows, cell), d.shape);
-            // (Within the cell it began on, it is a click yet.)
-            if !d.moved && (cell.0, cell.1) == d.start.0 && d.grain == Grain::Character {
-                return;
+            // Past the top or the bottom of the text, it scrolls: at once,
+            // and on while it is held there.
+            let past = self.past_text_edge() != 0;
+            let begins = past && d.scroll_at.is_none();
+            if !past && let Some(d) = &mut self.drag {
+                d.scroll_at = None;
             }
-            if self.selection != Some(sel) {
-                self.selection = Some(sel);
-                if let Some(d) = &mut self.drag {
-                    d.moved = true;
-                }
-                self.request_redraw();
+            if begins {
+                self.drag_autoscroll();
+            } else {
+                self.drag_select(cell);
             }
             return;
         }
@@ -483,6 +665,12 @@ impl App {
     /// The copy key: what is selected, which letting go of the mouse copied
     /// already.
     pub(super) fn copy_again(&mut self) {
+        // A drag's, longer than the window, whole.
+        if let Some((shown, whole, rows)) = self.selected.take().filter(|s| Some(s.0) == self.selection) {
+            self.copy(whole, &rows, false);
+            self.selected = Some((shown, whole, rows));
+            return;
+        }
         let Some((sel, tab)) = self.selection.zip(self.tab()) else {
             return self.notify("Nothing is selected: drag over the text to copy");
         };
@@ -508,8 +696,12 @@ impl App {
             return;
         }
         let lines = self.wheel.take(1.0);
-        if lines == 0 || self.drag.is_some() {
+        if lines == 0 {
             return;
+        }
+        // During a drag, its window scrolls and it selects on.
+        if self.drag.is_some() {
+            return self.drag_scroll(lines);
         }
         match self.front() {
             Front::Art => {

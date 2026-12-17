@@ -50,7 +50,8 @@ fn logo() -> &'static [Cell] {
         let (content, _) = sauce::split(LOGO);
         // Rows to spare, so the last row's line feed doesn't scroll it.
         let mut term = Terminal::new(COLS, ROWS + 2, 0);
-        // Art, read as art: a full row and CR LF are one row.
+        // The logo's generator (site-next/tools/powerup.py) ends every row
+        // in CR LF, a full one too: read as a document, it is one row.
         term.screen.wrap = badterm_core::screen::Wrap::Document;
         term.screen.ice_colors = true;
         term.screen.base_ice = true;

@@ -138,12 +138,23 @@ fn file_url(arg: &str) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
+/// The file or folder an option takes: the next word, which is not another
+/// option (`--export --with-passwords` has forgotten its file).
+fn path_after(args: &mut impl Iterator<Item = String>, option: &str, what: &str) -> Result<PathBuf, String> {
+    match args.next() {
+        Some(a) if !a.starts_with("--") => Ok(a.into()),
+        _ => Err(format!("{option} needs a {what}")),
+    }
+}
+
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut cmd = Command::Run(None, None);
     let mut x11 = false;
-    // The --render options may come before or after it.
+    // The --render options may come before or after it, and between its
+    // input and output: those are the two words after it that are not
+    // options.
     let mut render = viewer::RenderOptions::default();
-    let mut render_files = None;
+    let mut render_files: Option<(Option<PathBuf>, Option<PathBuf>)> = None;
     // (Either before or after the file.)
     let (mut mine, mut passwords) = (false, false);
     // A port has been given as a word of its own.
@@ -158,8 +169,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
                 println!("badterm {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
-            "--import" => cmd = Command::Import(args.next().ok_or("--import needs a file")?.into(), mine),
-            "--export" => cmd = Command::Export(args.next().ok_or("--export needs a file")?.into(), passwords),
+            "--import" => cmd = Command::Import(path_after(&mut args, "--import", "file")?, mine),
+            "--export" => cmd = Command::Export(path_after(&mut args, "--export", "file")?, passwords),
             "--mine" => {
                 mine = true;
                 if let Command::Import(_, own) = &mut cmd {
@@ -174,16 +185,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
             }
             "--paths" => cmd = Command::Paths,
             "--config" => {
-                let dir = PathBuf::from(args.next().ok_or("--config needs a folder")?);
+                let dir = path_after(&mut args, "--config", "folder")?;
                 let dir = std::path::absolute(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
                 CONFIG.set(dir).map_err(|_| "--config once only")?;
             }
             "--x11" => x11 = true,
-            "--render" => {
-                let input = args.next().ok_or("--render needs an input and an output file")?;
-                let output = args.next().ok_or("--render needs an output file")?;
-                render_files = Some((input.into(), output.into()));
-            }
+            "--render" => render_files = Some((None, None)),
             "--screen" => render.screen_only = true,
             "--nine-dot" => render.nine_dot = true,
             "--aspect" => render.aspect = true,
@@ -237,6 +244,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
                 }
             }
             a if a.starts_with('-') => return Err(format!("unknown option {a}")),
+            // --render's input, then its output.
+            a if matches!(render_files, Some((None, _) | (_, None))) => {
+                if let Some((input, output)) = &mut render_files {
+                    let slot = if input.is_none() { input } else { output };
+                    *slot = Some(a.into());
+                }
+            }
             // A port after a host, as telnet and PuTTY take it: one, and
             // not after an address that has one.
             a if matches!(cmd, Command::Run(Some(_), None)) => match (&mut cmd, a.parse::<u16>()) {
@@ -261,7 +275,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
         }
     }
     Ok(match (render_files, cmd) {
-        (Some((input, output)), _) => Command::Render(input, output, render),
+        (Some((Some(input), Some(output))), _) => Command::Render(input, output, render),
+        (Some((None, _)), _) => return Err("--render needs an input and an output file".into()),
+        (Some((_, None)), _) => return Err("--render needs an output file".into()),
         (None, Command::Run(entry, file)) if x11 => Command::RunX11(entry, file),
         (None, cmd) => cmd,
     })
@@ -370,6 +386,32 @@ mod tests {
         let Ok(Command::Run(Some(e), None)) = parsed(&["ssh://bbs.example.org", "2222"]) else { panic!() };
         assert_eq!(e.port, 2222);
         assert!(matches!(parsed(&["--x11", "bbs.example.org"]), Ok(Command::RunX11(Some(_), None))));
+    }
+
+    /// `--render IN OUT` with its options anywhere, before, after or
+    /// between the two; an option is never taken for a file.
+    #[test]
+    fn render_takes_two_files_and_its_options_anywhere() {
+        let render = |args: &[&str]| match parsed(args) {
+            Ok(Command::Render(i, o, opts)) => Ok((i, o, opts.nine_dot, opts.screen_only)),
+            Ok(_) => Err("not a render".to_string()),
+            Err(e) => Err(e),
+        };
+        let want = Ok((PathBuf::from("in.ans"), PathBuf::from("out.png"), true, false));
+        assert_eq!(render(&["--render", "in.ans", "out.png", "--nine-dot"]), want);
+        assert_eq!(render(&["--nine-dot", "--render", "in.ans", "out.png"]), want);
+        assert_eq!(render(&["--render", "in.ans", "--nine-dot", "out.png"]), want);
+        assert_eq!(render(&["--render", "--nine-dot", "in.ans", "out.png"]), want);
+        // An option is not an output file: it says what is missing.
+        let e = render(&["--render", "in.ans", "--nine-dot"]).unwrap_err();
+        assert!(e.contains("needs an output file"), "{e}");
+        let e = render(&["--render", "--screen"]).unwrap_err();
+        assert!(e.contains("needs an input and an output file"), "{e}");
+        // Nor a file to import, export or keep settings in.
+        assert!(matches!(parsed(&["--export", "--with-passwords"]), Err(e) if e.contains("needs a file")));
+        assert!(matches!(parsed(&["--import", "--mine"]), Err(e) if e.contains("needs a file")));
+        let Ok(Command::Export(file, true)) = parsed(&["--export", "list.toml", "--with-passwords"]) else { panic!() };
+        assert_eq!(file, PathBuf::from("list.toml"));
     }
 
     /// A file a desktop hands over as an address.

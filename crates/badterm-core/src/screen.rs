@@ -272,14 +272,31 @@ pub enum Wrap {
     /// until the next glyph. Unix programs count on it (their terminal
     /// types say so); CTerm's `CSI = 4 h` asks for it, and RIPscrip has it.
     Vt,
-    /// An art file, as art viewers and editors read one: held as with
-    /// [`Wrap::Vt`], but only CR and LF take the wrap away (a full row and
-    /// CR LF are one row); anything else, a glyph, a move or an erase, wraps
-    /// first.
+    /// A document whose every row ends in a new line, a full one too: held
+    /// as with [`Wrap::Vt`], but CR and LF both take the wrap's place (a
+    /// full row and CR LF are one row); anything else, a glyph, a move or an
+    /// erase, wraps first. An art file narrower than the 80-column screen it
+    /// was shown on is one (a FILE_ID.DIZ, 45 wide: its full rows never
+    /// wrapped there), and so is BadTerm's logo.
     Document,
+    /// An art file of a screen's width, as the scene's viewers read one
+    /// (ansilove, which 16colo.rs draws with, and icy_view): held, and only
+    /// a bare LF takes its place (a file written on Unix has a full row and
+    /// LF for one row); CR, a glyph, a move or an erase does it first. So a
+    /// full row and CR LF leave an empty row, as on the BBS the art was
+    /// drawn for, and art that goes back up with `ESC[A` after such a row
+    /// lands where its artist put it.
+    Art,
 }
 
 impl Wrap {
+    /// How an art file `cols` wide is read: at the 80 columns of the screen
+    /// art is drawn for, or wider, as art ([`Wrap::Art`]); narrower, its
+    /// full rows never wrapped on that screen ([`Wrap::Document`]).
+    pub fn for_art(cols: usize) -> Wrap {
+        if cols >= 80 { Wrap::Art } else { Wrap::Document }
+    }
+
     /// The rule a host expects of a terminal by its type. The Unix terminals'
     /// terminfo entries (xterm, linux, vt100, screen, ...) promise the VT's
     /// held wrap (`xenl`); "ansi", "pcansi", "syncterm" and the BBS ones
@@ -583,10 +600,16 @@ impl Screen {
         }
     }
 
+    /// Whether a held wrap is done before what is not a new line: in a
+    /// document or art file it is; in VT mode it is dropped.
+    fn held_for_a_file(&self) -> bool {
+        matches!(self.wrap, Wrap::Document | Wrap::Art)
+    }
+
     /// Something other than a glyph, CR or LF, while a wrap is held: in a
     /// document the wrap is done first; in VT mode it is dropped.
     fn settle(&mut self) {
-        if std::mem::take(&mut self.pending_wrap) && self.wrap == Wrap::Document {
+        if std::mem::take(&mut self.pending_wrap) && self.held_for_a_file() {
             self.x = 0;
             self.line_feed();
         }
@@ -595,12 +618,17 @@ impl Screen {
     /// [`Screen::settle`] for what has always kept a VT wrap held (an erase
     /// of characters, an insert, a save): only a document's is done.
     fn settle_document(&mut self) {
-        if self.wrap == Wrap::Document {
+        if self.held_for_a_file() {
             self.settle();
         }
     }
 
+    /// To the start of the row. In an art file a held wrap is done first:
+    /// a full row and CR LF leave an empty row ([`Wrap::Art`]).
     pub fn carriage_return(&mut self) {
+        if self.wrap == Wrap::Art {
+            self.settle();
+        }
         self.x = 0;
         self.pending_wrap = false;
     }
@@ -608,7 +636,7 @@ impl Screen {
     /// Move down one line, scrolling the region if at its bottom. In a
     /// document, a line feed after a full row takes the place of the wrap.
     pub fn line_feed(&mut self) {
-        if std::mem::take(&mut self.pending_wrap) && self.wrap == Wrap::Document {
+        if std::mem::take(&mut self.pending_wrap) && self.held_for_a_file() {
             self.x = 0;
         }
         if self.y == self.scroll_bottom {
@@ -1178,7 +1206,57 @@ mod tests {
         assert_eq!((text(&s, 1), s.cursor()), ("ef!h".into(), (3, 1)));
     }
 
-    /// An art file: CR and LF take the held wrap away, anything else does it.
+    /// An art file as ansilove and icy_view read it: only a bare LF takes
+    /// the held wrap's place; CR and anything else do the wrap first, so a
+    /// full row and CR LF leave an empty row and a move back up after them
+    /// lands on the row the wrap made, not on the full one.
+    #[test]
+    fn art_wraps_before_anything_but_a_bare_line_feed() {
+        let art = || {
+            let mut s = Screen::new(4, 5, 0);
+            s.wrap = Wrap::Art;
+            write(&mut s, b"abcd");
+            s
+        };
+        // A full row and CR LF: an empty row, as on a BBS.
+        let mut s = art();
+        s.carriage_return();
+        s.line_feed();
+        s.put(b'e');
+        assert_eq!((text(&s, 1), text(&s, 2), s.cursor()), ("".into(), "e".into(), (1, 2)));
+        // A full row and LF alone (a file from Unix): one row.
+        let mut s = art();
+        s.line_feed();
+        s.put(b'e');
+        assert_eq!((text(&s, 1), s.cursor()), ("e".into(), (1, 1)));
+        // CR LF, up one and on: art drawn for DOS draws the row the wrap
+        // made, and the full row keeps its last glyph.
+        let mut s = art();
+        s.carriage_return();
+        s.line_feed();
+        s.move_by(0, -1);
+        s.put(b'e');
+        assert_eq!((text(&s, 0), text(&s, 1)), ("abcd".into(), "e".into()));
+        // A glyph or a move does the wrap first, as in a document.
+        let mut s = art();
+        s.move_by(2, 0);
+        s.put(b'e');
+        assert_eq!(text(&s, 1), "  e");
+        // Not full: CR is only CR.
+        let mut s = Screen::new(4, 5, 0);
+        s.wrap = Wrap::Art;
+        write(&mut s, b"abc");
+        s.carriage_return();
+        s.line_feed();
+        s.put(b'e');
+        assert_eq!((text(&s, 1), s.cursor()), ("e".into(), (1, 1)));
+        // Art 80 columns wide or wider is art; a narrower file never
+        // wrapped at its own width.
+        assert_eq!((Wrap::for_art(80), Wrap::for_art(160)), (Wrap::Art, Wrap::Art));
+        assert_eq!((Wrap::for_art(45), Wrap::for_art(79)), (Wrap::Document, Wrap::Document));
+    }
+
+    /// A document: CR and LF take the held wrap away, anything else does it.
     #[test]
     fn a_document_wraps_before_anything_but_a_new_line() {
         let doc = || {
