@@ -544,8 +544,9 @@ fn call_line(tab: &Tab, notice: Option<String>, hover: Option<String>, calls: us
             if tab.script.is_some() {
                 flags.push_str(" SCRIPT");
             }
-            if e.baud > 0 {
-                flags.push_str(&format!(" {}bps", e.baud));
+            // The speed shown at: the entry's, or what the BBS asked for.
+            if session.term.speed > 0 {
+                flags.push_str(&format!(" {}bps", session.term.speed));
             }
             let left = format!(
                 " {} \u{2502} {:02}:{:02}:{:02}{} \u{2502} ",

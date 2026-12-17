@@ -266,7 +266,16 @@ pub struct Terminal {
     /// LF also goes back to the first column, as in a text file written on
     /// Unix (the viewer's, for a file with no CR in it).
     pub lf_newline: bool,
+    /// The output speed emulated, in bits per second (0: as fast as it
+    /// comes): the entry's baud rate to begin with, then what the BBS asks
+    /// for with DECSCS (`CSI Ps1 ; Ps2 * r`), as SyncTERM does. The session
+    /// shows what arrives at this speed.
+    pub speed: u32,
 }
+
+/// DECSCS's speeds, by its `Ps2` (cterm.adoc, "Select Communication
+/// Speed"; cterm_cterm.c `cterm_handle_decscs`): 0 is no limit.
+pub const DECSCS_SPEEDS: [u32; 12] = [0, 300, 600, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 76800, 115200];
 
 impl Terminal {
     pub fn new(cols: usize, rows: usize, scrollback: usize) -> Self {
@@ -319,6 +328,7 @@ impl Terminal {
             string_cut: false,
             font_result: 99,
             lf_newline: false,
+            speed: 0,
         }
     }
 
@@ -1149,6 +1159,12 @@ impl Terminal {
                     let (top, bottom) = self.screen.scroll_region();
                     format!("\x1bP1$r{};{}r\x1b\\", top + 1, bottom + 1)
                 }
+                // The speed, as DECSCS sets it (cterm_dec.c): 0 for none,
+                // and for a rate DECSCS has no number for.
+                b"*r" => {
+                    let ps2 = DECSCS_SPEEDS.iter().position(|&s| s == self.speed && s != 0).unwrap_or(0);
+                    format!("\x1bP1$r;{ps2}*r\x1b\\")
+                }
                 _ => "\x1bP0$r\x1b\\".to_string(),
             };
             self.replies.extend_from_slice(reply.as_bytes());
@@ -1308,6 +1324,16 @@ impl Terminal {
                 match b {
                     b'd' => self.screen.remove_tab_stop(n - 1),
                     _ => self.screen.scroll_sideways(n, b == b'@'),
+                }
+                return;
+            }
+            // DECSCS (`CSI Ps1 ; Ps2 * r`): the speed to show what follows
+            // at. CTerm takes it with Ps1 empty, 0 or 1, and a Ps2 it knows.
+            if self.intermediate == b'*' && b == b'r' && self.private == 0 {
+                if self.params.first().copied().unwrap_or(0) < 2
+                    && let Some(&speed) = DECSCS_SPEEDS.get(self.params.get(1).copied().unwrap_or(0) as usize)
+                {
+                    self.speed = speed;
                 }
                 return;
             }
@@ -1866,6 +1892,39 @@ mod tests {
         let mut t = term();
         t.feed(b"\x1b[10;20H\x1b[6n");
         assert_eq!(t.take_replies(), b"\x1b[10;20R");
+    }
+
+    /// DECSCS sets the speed text is shown at, as SyncTERM takes it
+    /// (cterm_handle_decscs), and DECRQSS tells it (cterm_test.c,
+    /// test_ansi_decrqss_starr): Synchronet's `@BPS:2400@` sends `CSI ; 4 * r`.
+    #[test]
+    fn the_board_sets_the_speed() {
+        let mut t = term();
+        let ask = |t: &mut Terminal, q: &[u8]| {
+            t.feed(q);
+            String::from_utf8(t.take_replies()).unwrap()
+        };
+        assert_eq!(ask(&mut t, b"\x1bP$q*r\x1b\\"), "\x1bP1$r;0*r\x1b\\");
+        for (seq, speed) in [
+            (&b"\x1b[;4*r"[..], 2400),
+            (b"\x1b[0;11*r", 115200),
+            (b"\x1b[1;1*r", 300),
+            // Ps1 past 1, or a Ps2 it has no speed for: ignored.
+            (b"\x1b[2;6*r", 300),
+            (b"\x1b[;12*r", 300),
+            (b"\x1b[;0*r", 0),
+            (b"\x1b[;6*r", 9600),
+            (b"\x1b[*r", 0),
+        ] {
+            t.feed(seq);
+            assert_eq!(t.speed, speed, "{seq:?}");
+        }
+        assert_eq!(ask(&mut t, b"\x1b[;4*r\x1bP$q*r\x1b\\"), "\x1bP1$r;4*r\x1b\\");
+        // A baud rate DECSCS has no number for is told as none.
+        t.speed = 14400;
+        assert_eq!(ask(&mut t, b"\x1bP$q*r\x1b\\"), "\x1bP1$r;0*r\x1b\\");
+        // Nothing of it is drawn.
+        assert_eq!(Screen::row_text(t.screen.row(0)), "");
     }
 
     /// What Synchronet and ENiGMA ask at connect, and editors after.
