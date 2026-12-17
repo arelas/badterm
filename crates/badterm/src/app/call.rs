@@ -455,7 +455,12 @@ impl App {
                     n if n > 3 => format!(" and {} more", n - 3),
                     _ => String::new(),
                 };
+                // Where, last: what to do about it is often the folder.
                 let verb = if download { "could not save" } else { "could not send" };
+                let place = match tab.filter(|_| download) {
+                    Some(tab) => format!(" in {}", tab.session.download_dir().display()),
+                    None => String::new(),
+                };
                 let rest = match (done.len(), download) {
                     (0, _) => String::new(),
                     (1, true) => format!("; downloaded {}", done[0].display()),
@@ -463,7 +468,7 @@ impl App {
                     (1, false) => "; 1 uploaded".into(),
                     (n, false) => format!("; {n} uploaded"),
                 };
-                format!("{why}: {verb} {}{more}{rest}", names.join(", "))
+                format!("{why}: {verb} {}{more}{place}{rest}", names.join(", "))
             }
             (Outcome::Cancelled, _) => "Transfer cancelled".into(),
             (Outcome::Failed(why), _) => format!("Transfer failed: {why}"),

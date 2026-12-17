@@ -299,7 +299,9 @@ fn files_passed_over_are_told_why_first() {
     let denied = |name: &str| (name.to_string(), "Permission denied".to_string());
     s.app.tabs[0].transfer_direction = Some(Direction::Download);
     let none_saved = Outcome::Skipped { done: vec![], skipped: vec![denied("mid.bin"), denied("small.txt")] };
-    assert_eq!(s.app.describe_outcome(0, &none_saved), "Permission denied: could not save mid.bin, small.txt");
+    let dir = s.app.tabs[0].session.download_dir().display().to_string();
+    let said = s.app.describe_outcome(0, &none_saved);
+    assert_eq!(said, format!("Permission denied: could not save mid.bin, small.txt in {dir}"));
     s.app.tabs[0].transfer_direction = Some(Direction::Upload);
     let five = Outcome::Skipped {
         done: vec![PathBuf::from("a.txt"), PathBuf::from("c.txt")],

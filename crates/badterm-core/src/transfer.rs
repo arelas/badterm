@@ -257,12 +257,13 @@ fn part_path(dir: &Path, name: &str, n: usize) -> PathBuf {
     if n == 0 { dir.join(format!("{name}{PARTIAL_SUFFIX}")) } else { dir.join(format!("{name} ({n}){PARTIAL_SUFFIX}")) }
 }
 
-/// Open `path` to write at its end, held: no other download (a call in
-/// another tab, or another BadTerm) writes into a `.part` one holds. None
-/// when another holds it. Where the disk cannot lock files at all, it is
-/// used unheld, as before there were locks.
+/// Open `path` to write, held: no other download (a call in another tab,
+/// or another BadTerm) writes into a `.part` one holds. None when another
+/// holds it. Where the disk cannot lock files at all, it is used unheld,
+/// as before there were locks. (Read and write, not append: Windows locks
+/// and cuts short only a file opened so.)
 fn open_held(path: &Path, create: bool) -> std::io::Result<Option<File>> {
-    let f = fs::OpenOptions::new().append(true).create(create).open(path)?;
+    let f = fs::OpenOptions::new().read(true).write(true).create(create).truncate(false).open(path)?;
     match f.try_lock() {
         Ok(()) => Ok(Some(f)),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
@@ -286,9 +287,10 @@ fn open_partial(dir: &Path, name: &str, size: Option<u64>, info: &str) -> std::i
         if !part.is_file() || fs::read_to_string(info_path(&part)).ok().as_deref() != Some(info) {
             continue;
         }
-        let Ok(Some(f)) = open_held(&part, false) else { continue };
+        let Ok(Some(mut f)) = open_held(&part, false) else { continue };
         let have = f.metadata()?.len();
         if size.is_some_and(|s| have > 0 && have < s && have <= u64::from(u32::MAX)) {
+            f.seek(SeekFrom::End(0))?;
             return Ok((f, part, have));
         }
     }
