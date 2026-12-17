@@ -245,6 +245,25 @@ fn a_report_says_where_the_sound_is() {
     assert!(first.ends_with("sound: not opened yet (nothing has played)"), "{first}");
 }
 
+/// The status bar on a 40-column screen, or with nine tabs' chips: whole
+/// key hints, and a notice whole on a line of its own.
+#[test]
+fn the_status_bar_ends_at_whole_words() {
+    let s = Seat::new("status");
+    let tab = &s.app.tabs[0];
+    let (line, _) = draw::call_status(tab, None, 1, 40);
+    assert!(line.chars().count() <= 40, "{line}");
+    let hints = line.rsplit('\u{2502}').next().unwrap();
+    assert!(hints.ends_with(" Dir") || hints.ends_with(" Hangup") || hints.ends_with(" Upload"), "{line}");
+    let (line, _) = draw::call_status(tab, None, 1, 80);
+    assert!(line.ends_with(" Exit"), "{line}");
+    let full = "9 calls are open, the most there can be";
+    let (line, _) = draw::call_status(tab, Some(full.into()), 9, 43);
+    assert_eq!(line, format!(" {full}"));
+    let (line, _) = draw::call_status(tab, Some("Copied".into()), 1, 80);
+    assert!(line.contains('\u{2502}') && line.ends_with("\u{2502} Copied"), "{line}");
+}
+
 #[test]
 fn a_key_held_as_the_window_came_up_is_not_typed() {
     let mut held = keys::HeldBefore::default();

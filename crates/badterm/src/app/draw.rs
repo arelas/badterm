@@ -47,7 +47,7 @@ impl App {
         if let Some(v) =
             self.art.as_ref().filter(|_| !self.help_open && !self.settings_open && self.art_picker.is_none())
         {
-            return ui::text(s, 0, 0, cols, &v.status(), fg, bg);
+            return ui::text(s, 0, 0, cols, &ui::fit_words(&v.status(), cols), fg, bg);
         }
         if self.art_picker.is_some() && !self.help_open && !self.settings_open {
             let what = if self.picking_script { " Run a Script" } else { " View ANSI Art" };
@@ -59,7 +59,7 @@ impl App {
             } else {
                 " Settings \u{2502} Changes are saved as you make them \u{2502} Esc returns"
             };
-            return ui::text(s, 0, 0, cols, line, fg, bg);
+            return ui::text(s, 0, 0, cols, &ui::fit_words(line, cols), fg, bg);
         }
         let notice = self.notice.as_ref().filter(|(_, until)| Instant::now() < *until).map(|(m, _)| m.clone());
         if self.dialer_open {
@@ -68,15 +68,15 @@ impl App {
                 false => self.dialer.status_help().to_string(),
             });
             ui::spots_in(1, ROWS, &help);
-            return ui::text(s, 0, 0, cols, &format!(" {help}"), fg, bg);
+            return ui::text(s, 0, 0, cols, &ui::fit_words(&format!(" {help}"), cols), fg, bg);
         }
         let Some(tab) = self.tabs.get(self.active) else {
             let help =
                 notice.unwrap_or_else(|| format!("{} Dialing directory  {} Help  {} Exit", hk("D"), hk("Z"), hk("X")));
-            return ui::text(s, 0, 0, cols, &format!(" Not connected \u{2502} {help}"), fg, bg);
+            let line = format!(" Not connected \u{2502} {help}");
+            return ui::text(s, 0, 0, cols, &ui::fit_words(&line, cols), fg, bg);
         };
         let notice = notice.or_else(|| self.hover.clone());
-        let (line, alt) = call_status(tab, notice, self.tabs.len());
         // With more than one call, a chip for each comes first.
         let mut x = 0;
         if self.tabs.len() > 1 {
@@ -89,8 +89,10 @@ impl App {
             ui::text(s, x, 0, 1, "\u{2502}", fg, bg);
             x += 1;
         }
+        let room = cols.saturating_sub(x);
+        let (line, alt) = call_status(tab, notice, self.tabs.len(), room);
         let a = if alt { theme.status_alt } else { theme.status };
-        ui::text(s, x, 0, cols.saturating_sub(x), &line, a.fg(), a.bg());
+        ui::text(s, x, 0, room, &line, a.fg(), a.bg());
     }
 
     pub(super) fn redraw(&mut self) {
@@ -460,7 +462,15 @@ fn rows_to_copy(
 
 /// The status bar for a call: the line, and whether it's in the scrollback's
 /// colors. `calls` is how many are open, for which keys it suggests.
-fn call_status(tab: &Tab, notice: Option<String>, calls: usize) -> (String, bool) {
+/// The status bar's line for a call, in `room` columns: what is going on,
+/// and the keys for it, as many whole ones as fit. A notice with no room
+/// beside the call's name and time has the line to itself.
+pub(super) fn call_status(tab: &Tab, notice: Option<String>, calls: usize, room: usize) -> (String, bool) {
+    let (line, alt) = call_line(tab, notice, calls, room);
+    (ui::fit_words(&line, room), alt)
+}
+
+fn call_line(tab: &Tab, notice: Option<String>, calls: usize, room: usize) -> (String, bool) {
     let session = &tab.session;
     let screen = &session.term.screen;
     if tab.scroll > 0 {
@@ -509,13 +519,11 @@ fn call_status(tab: &Tab, notice: Option<String>, calls: usize) -> (String, bool
                 None => format!(" Disconnected: {} \u{2502} {} Call again", plain_error(err), hk("R")),
             },
             None => {
-                format!(
-                    " Disconnected \u{2502} {HOTKEY}: {} Call again  {} Directory  {} Clear  {} Back",
-                    key("R"),
-                    key("D"),
-                    key("H"),
-                    key("B")
-                )
+                let lead = " Disconnected \u{2502}";
+                let keys = [(key("R"), "Call again"), (key("D"), "Directory"), (key("H"), "Clear"), (key("B"), "Back")];
+                let hints =
+                    ui::fit_hints(&format!("{HOTKEY}:"), &keys, "  ", room.saturating_sub(lead.chars().count() + 1));
+                format!("{lead} {hints}").trim_end_matches([' ', '\u{2502}']).to_string()
             }
         },
         State::Connected => {
@@ -533,28 +541,34 @@ fn call_status(tab: &Tab, notice: Option<String>, calls: usize) -> (String, bool
             if e.baud > 0 {
                 flags.push_str(&format!(" {}bps", e.baud));
             }
-            let right = notice.unwrap_or_else(|| {
-                if calls > 1 {
-                    format!("{HOTKEY}: {} Next tab {} Dir {} Hangup {} Help", key("T"), key("D"), key("H"), key("Z"))
-                } else {
-                    format!(
-                        "{HOTKEY}: {} Dir {} Hangup {} Upload {} Help {} Exit",
-                        key("D"),
-                        key("H"),
-                        key("U"),
-                        key("Z"),
-                        key("X")
-                    )
-                }
-            });
-            format!(
-                " {} \u{2502} {:02}:{:02}:{:02}{} \u{2502} {right}",
+            let left = format!(
+                " {} \u{2502} {:02}:{:02}:{:02}{} \u{2502} ",
                 truncate(&e.name, 16),
                 t / 3600,
                 t / 60 % 60,
                 t % 60,
                 flags
-            )
+            );
+            let rest = room.saturating_sub(left.chars().count());
+            match notice {
+                Some(n) if n.chars().count() > rest => format!(" {n}"),
+                Some(n) => format!("{left}{n}"),
+                None => {
+                    let keys: &[(String, &str)] = if calls > 1 {
+                        &[(key("T"), "Next tab"), (key("D"), "Dir"), (key("H"), "Hangup"), (key("Z"), "Help")]
+                    } else {
+                        &[
+                            (key("D"), "Dir"),
+                            (key("H"), "Hangup"),
+                            (key("U"), "Upload"),
+                            (key("Z"), "Help"),
+                            (key("X"), "Exit"),
+                        ]
+                    };
+                    let line = format!("{left}{}", ui::fit_hints(&format!("{HOTKEY}:"), keys, " ", rest));
+                    line.trim_end_matches([' ', '\u{2502}']).to_string()
+                }
+            }
         }
     };
     (line, false)

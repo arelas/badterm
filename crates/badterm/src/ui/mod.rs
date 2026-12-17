@@ -333,6 +333,37 @@ pub fn wrap(s: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// `s` in `n` columns: whole, or after its last whole word that fits with
+/// `»` to say there is more (never a word cut in two).
+pub fn fit_words(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    let room: String = s.chars().take(n.saturating_sub(1)).collect();
+    // The last word in the room is whole if a space follows it.
+    let whole = s.chars().nth(room.chars().count()).is_some_and(char::is_whitespace);
+    let kept = match room.rfind(' ') {
+        _ if whole => &room[..],
+        Some(i) if !room[..i].trim().is_empty() => &room[..i],
+        _ => &room[..],
+    };
+    format!("{}\u{00BB}", kept.trim_end_matches([' ', '\u{2502}', ':', ',']))
+}
+
+/// Key hints after `lead` ("Alt:"), as many whole ones ("D Dir") as fit in
+/// `n` columns, `sep` between them; with room for none, nothing.
+pub fn fit_hints(lead: &str, hints: &[(String, &str)], sep: &str, n: usize) -> String {
+    let mut line = lead.to_string();
+    for (i, (key, what)) in hints.iter().enumerate() {
+        let next = format!("{}{key} {what}", if i == 0 { " " } else { sep });
+        if line.chars().count() + next.chars().count() > n {
+            break;
+        }
+        line.push_str(&next);
+    }
+    if line == lead { String::new() } else { line }
+}
+
 /// Shorten `s` to `n` characters, marking the cut with `»`.
 pub fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
@@ -401,6 +432,22 @@ mod tests {
             assert_eq!(tidy, "~/Downloads/BadTerm");
         }
         assert_eq!(tidy_path_in(&home.join("s").join("login.rhai"), &home.join("s")), "login.rhai");
+    }
+
+    /// A line too long for its room ends at a whole word, and says so.
+    #[test]
+    fn whole_words_and_whole_keys() {
+        assert_eq!(fit_words("short", 10), "short");
+        assert_eq!(fit_words("Alt-K reveals concealed text on Viewdata", 24), "Alt-K reveals concealed\u{00BB}");
+        assert_eq!(fit_words("A comment that goes on and on", 21), "A comment that goes\u{00BB}");
+        assert_eq!(fit_words("one two", 4), "one\u{00BB}");
+        assert_eq!(fit_words("unbroken", 5), "unbr\u{00BB}");
+        let keys = [("D".to_string(), "Dir"), ("H".to_string(), "Hangup"), ("Z".to_string(), "Help")];
+        assert_eq!(fit_hints("Alt:", &keys, " ", 18), "Alt: D Dir");
+        assert_eq!(fit_hints("Alt:", &keys, " ", 19), "Alt: D Dir H Hangup");
+        assert_eq!(fit_hints("Alt:", &keys, "  ", 28), "Alt: D Dir  H Hangup  Z Help");
+        assert_eq!(fit_hints("Alt:", &keys, "  ", 27), "Alt: D Dir  H Hangup");
+        assert_eq!(fit_hints("Alt:", &keys, " ", 8), "");
     }
 
     #[test]
