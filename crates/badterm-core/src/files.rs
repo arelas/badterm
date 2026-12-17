@@ -165,10 +165,11 @@ pub fn set_aside(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     for e in fs::read_dir(dir)?.flatten() {
         let mine = e.file_name().to_string_lossy().starts_with(&stem);
-        if mine && e.metadata().is_ok_and(|m| m.len() == bytes.len() as u64) {
-            if fs::read(e.path()).is_ok_and(|b| b == bytes) {
-                return Ok(e.path());
-            }
+        if mine
+            && e.metadata().is_ok_and(|m| m.len() == bytes.len() as u64)
+            && fs::read(e.path()).is_ok_and(|b| b == bytes)
+        {
+            return Ok(e.path());
         }
     }
     let stamp = crate::dates::stamp(crate::dialer::now());
