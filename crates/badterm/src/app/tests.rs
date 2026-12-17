@@ -212,6 +212,29 @@ fn doorway_mode_sends_scan_codes() {
     assert_eq!(s.heard(), b"\x1b[A");
 }
 
+/// README: "The fire moves only while the window has the keyboard". In
+/// the background it stands still, however often the window is drawn, and
+/// goes on from where it stood.
+#[test]
+fn the_fire_stands_still_in_the_background() {
+    let mut s = Seat::new("fire");
+    s.app.dialer_open = true;
+    let t0 = Instant::now();
+    let at = |app: &mut App, secs: f64| app.fire_time(t0 + Duration::from_secs_f64(secs));
+    let start = at(&mut s.app, 0.0);
+    assert!((at(&mut s.app, 1.0) - start - 1.0).abs() < 1e-6, "it burns while the window has the keyboard");
+    s.app.focused = false;
+    let still = at(&mut s.app, 1.25);
+    assert_eq!((at(&mut s.app, 2.0), at(&mut s.app, 30.0)), (still, still));
+    s.app.focused = true;
+    assert_eq!(at(&mut s.app, 31.0), still);
+    assert!((at(&mut s.app, 32.0) - still - 1.0).abs() < 1e-6, "and goes on from there");
+    // Nor does it burn with only the call on screen.
+    s.app.dialer_open = false;
+    let now = at(&mut s.app, 33.0);
+    assert_eq!(at(&mut s.app, 40.0), now);
+}
+
 #[test]
 fn a_key_held_as_the_window_came_up_is_not_typed() {
     let mut held = keys::HeldBefore::default();

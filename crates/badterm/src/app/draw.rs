@@ -94,7 +94,8 @@ impl App {
     }
 
     pub(super) fn redraw(&mut self) {
-        ui::metal::set_time(self.started.elapsed().as_secs_f64());
+        let fire = self.fire_time(Instant::now());
+        ui::metal::set_time(fire);
         // What can be clicked is noted as it is drawn; what is drawn behind
         // something else is not for clicking.
         ui::take_spots();

@@ -288,9 +288,11 @@ pub struct App {
     shape: shape::WindowShape,
     /// When the next frame is drawn.
     pace: pace::Pace,
-    /// BadTerm's own screens move: since when, when next, and whether the
+    /// BadTerm's own screens move: how far their fire has burned, since
+    /// when it has been moving, when the next picture is, and whether the
     /// window has the keyboard (they rest when it doesn't).
-    started: Instant,
+    fire_shown: Duration,
+    fire_since: Option<Instant>,
     next_picture: Instant,
     focused: bool,
     /// The window needs the whole picture, not only what changed in it.
@@ -409,7 +411,8 @@ impl App {
             view_rect: (0, 0, 1, 1),
             shape: shape::WindowShape::default(),
             pace: pace::Pace::default(),
-            started: Instant::now(),
+            fire_shown: Duration::ZERO,
+            fire_since: None,
             next_picture: Instant::now(),
             focused: true,
             present_all: true,
@@ -518,6 +521,19 @@ impl App {
                 || self.confirm_exit
                 || self.art_picker.is_some()
                 || dialog)
+    }
+
+    /// The fire's clock, in seconds: it runs only while the fire moves
+    /// ([`App::moving`]), so in the background (or behind a call) it stands
+    /// still, and goes on from there.
+    fn fire_time(&mut self, now: Instant) -> f64 {
+        if let Some(since) = self.fire_since.take() {
+            self.fire_shown += now.saturating_duration_since(since);
+        }
+        if self.moving() {
+            self.fire_since = Some(now);
+        }
+        self.fire_shown.as_secs_f64()
     }
 
     /// How fast the monitor the window is on can show frames.
