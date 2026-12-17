@@ -185,6 +185,12 @@ pub struct Terminal {
     /// `CSI ? 80 h` (DECSDM): sixel pictures go at the top left of the
     /// screen and don't scroll it.
     pub sixel_display_mode: bool,
+    /// The sixel color registers, kept from picture to picture as CTerm
+    /// keeps them: doors define a color once and use it in later frames.
+    sixel_registers: crate::sixel::Registers,
+    /// `CSI ? 1070 h`: each picture starts from the default colors and
+    /// keeps its own (xterm's choice); off, as at the start, they are shared.
+    sixel_private_registers: bool,
     state: State,
     /// The kind of string being read: OSC, DCS or another.
     string_kind: State,
@@ -246,6 +252,8 @@ impl Terminal {
             audio_delay: Default::default(),
             music_bare: false,
             sixel_display_mode: false,
+            sixel_registers: Default::default(),
+            sixel_private_registers: false,
             state: State::Ground,
             string_kind: State::IgnoreString,
             dcs: Vec::new(),
@@ -687,7 +695,11 @@ impl Terminal {
             downloads: self.download_dir.as_deref(),
             replies: &mut self.replies,
         };
-        match rip.byte(&mut self.screen, b, self.line_start, &mut io) {
+        // A line starts after CR or LF, and also wherever the cursor is
+        // where a CR would put it: a BBS clears the screen or moves the
+        // cursor to column 1 and then sends its menu (SyncTERM does the same).
+        let at_line_start = self.line_start || self.screen.cursor().0 == 0;
+        match rip.byte(&mut self.screen, b, at_line_start, &mut io) {
             Feed::Pass => false,
             Feed::Done => {
                 let ask = rip.bell;
@@ -713,7 +725,13 @@ impl Terminal {
             }
             Feed::Text(bytes) => {
                 self.line_start = false;
-                for b in bytes {
+                // The `!` is printed as it is, or it would start a RIP line
+                // again where it stands.
+                let (first, rest) = bytes.split_first().map_or((None, &[][..]), |(f, r)| (Some(*f), r));
+                if let Some(f) = first {
+                    self.ground(f);
+                }
+                for &b in rest {
                     self.byte(b);
                 }
                 true
@@ -823,6 +841,9 @@ impl Terminal {
             b'8' => self.screen.restore_cursor(),
             b'c' => {
                 self.screen.reset();
+                self.sixel_display_mode = false;
+                self.sixel_registers = Default::default();
+                self.sixel_private_registers = false;
                 self.mouse = Default::default();
                 self.keys.reset();
                 self.bracketed_paste = false;
@@ -889,7 +910,9 @@ impl Terminal {
             let params: Vec<u32> =
                 String::from_utf8_lossy(&dcs[..start]).split(';').map(|p| p.parse().unwrap_or(0)).collect();
             let background = self.screen.look.rgb(self.screen.pen.bg);
-            let img = crate::sixel::decode(&params, &dcs[start + 1..], background);
+            let mut own = crate::sixel::Registers::default();
+            let registers = if self.sixel_private_registers { &mut own } else { &mut self.sixel_registers };
+            let img = crate::sixel::decode(&params, &dcs[start + 1..], background, registers);
             self.screen.place_image(&img, !self.sixel_display_mode);
         } else {
             log::debug!("unhandled DCS {:?}", String::from_utf8_lossy(&dcs[..dcs.len().min(32)]));
@@ -1206,6 +1229,7 @@ impl Terminal {
             match mode {
                 7 => self.screen.autowrap = on,
                 80 => self.sixel_display_mode = on,
+                1070 => self.sixel_private_registers = on,
                 2004 => self.bracketed_paste = on,
                 25 => self.screen.cursor_visible = on,
                 // CTerm: blink attribute selects bright background (iCE colors).
@@ -1560,6 +1584,53 @@ mod tests {
         assert_eq!(t.take_replies(), b"\x1b[?2;0;640;400S\x1b[?1;0;256S\x1b[<0;1;2;3;4;5;6;7c");
         t.feed(b"\x1b[=1n\x1b[=2n\x1b[=3n\x1b[=7n");
         assert_eq!(t.take_replies(), b"\x1b[=1;43;99;0;0;0;0n\x1b[=2;7;25n\x1b[=3;16;8n\x1b[=7n");
+    }
+
+    #[test]
+    fn sixel_colors_are_kept_between_pictures() {
+        // Register 5 defined red in one picture, used alone in the next, as
+        // Synchronet's doors do once a frame has set the palette.
+        let first = b"\x1bP0;1q#5;2;100;0;0#5~~~~~~~~\x1b\\";
+        let second = b"\x1b[5;1H\x1bP0;1q#5~~~~~~~~\x1b\\";
+        let mut t = term();
+        t.feed(first);
+        t.feed(second);
+        assert_eq!((t.screen.pixel_at(2, 2), t.screen.pixel_at(2, 66)), (0xFF0000, 0xFF0000));
+        // With mode 1070 each picture starts from the defaults.
+        let mut t = term();
+        t.feed(b"\x1b[?1070h");
+        t.feed(first);
+        t.feed(second);
+        assert_eq!((t.screen.pixel_at(2, 2), t.screen.pixel_at(2, 66)), (0xFF0000, 0x33CCCC));
+        // And back to sharing; a reset puts the defaults back.
+        t.feed(b"\x1b[?1070l");
+        t.feed(first);
+        t.feed(b"\x1bc");
+        t.feed(second);
+        assert_eq!(t.screen.pixel_at(2, 66), 0x33CCCC);
+    }
+
+    #[test]
+    fn sixel_pixels_take_the_raster_shape() {
+        let size = |raster: &[u8]| {
+            let mut data = raster.to_vec();
+            data.extend_from_slice(b"#1~~~~");
+            let img = crate::sixel::decode(&[0, 1], &data, 0, &mut Default::default());
+            (img.width, img.height)
+        };
+        // `"pan;pad;w;h`: each sixel pad pixels wide and pan high, the size
+        // in sixels; SyncDOOM sends pan 1, pad 2 to a CTerm terminal.
+        assert_eq!(size(b"\"2;2;4;6"), (8, 12));
+        assert_eq!(size(b"\"2;1;4;6"), (4, 12));
+        assert_eq!(size(b"\"1;2;4;6"), (8, 6));
+        assert_eq!(size(b"\"1;1;4;6"), (4, 6));
+        // A repeat that runs off the right edge stops at it, whole sixels.
+        let img = crate::sixel::decode(&[0, 1], b"\"1;3!5000~", 0, &mut Default::default());
+        assert_eq!((img.width, img.height), (2046, 6));
+        // On the screen, a 4x6 picture at 2;2 covers 8x12 pixels.
+        let mut t = term();
+        t.feed(b"\x1bP0;1q\"2;2;4;6#1;2;0;100;0#1~~~~\x1b\\");
+        assert_eq!((t.screen.pixel_at(7, 11), t.screen.pixel_at(8, 0), t.screen.pixel_at(0, 12)), (0x00FF00, 0, 0));
     }
 
     #[test]

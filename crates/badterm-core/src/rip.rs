@@ -596,8 +596,11 @@ impl Rip {
         match (level, op) {
             (0, b'w') => {
                 let (x0, y0, x1, y1) = (a.n2(), a.n2(), a.n2(), a.n2());
+                // The corners come from the BBS: the first is clipped to the
+                // screen before the second is held to it, as SyncTERM does.
+                let (x0, y0) = (x0.min(COLS - 1), y0.min(ROWS - 1));
                 let (x1, y1) = (x1.clamp(x0, COLS - 1), y1.clamp(y0, ROWS - 1));
-                self.text_window = (x0.min(COLS - 1), y0.min(ROWS - 1), x1, y1);
+                self.text_window = (x0, y0, x1, y1);
                 s.set_scroll_region(self.text_window.1, self.text_window.3);
                 s.move_to(self.text_window.0, self.text_window.1);
             }
@@ -1480,6 +1483,32 @@ mod tests {
         t.feed(b"!|1\x1b1000clicked $XY$\r\n");
         assert_eq!(t.rip_press(300, 200), Some(b"clicked 0300:0200".to_vec()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rip_line_after_a_clear_screen_is_drawn() {
+        // A prompt, then the screen cleared (or the cursor sent home), then
+        // the menu: what a BBS sends on every screen.
+        for before in [&b"hello\x1b[2J"[..], b"hello\x0c", b"hello\x1b[5;1H", b"hello\x1b[2J\x1b[H", b"hello\r\n"] {
+            let t = term(&[before, b"!|c0F|B00001010\r\n"].concat());
+            let shown = String::from_utf8_lossy(before).replace('\x1b', "ESC");
+            assert_eq!(px(&t, 20, 20), 15, "after {shown}");
+            assert!((0..ROWS).all(|y| !Screen::row_text(t.screen.row(y)).contains("!|")), "after {shown}");
+        }
+        // In the middle of a line it is text.
+        let t = term(b"Prompt: !|c0F|B00001010\r\n");
+        assert_eq!(Screen::row_text(t.screen.row(0)).trim_end(), "Prompt: !|c0F|B00001010");
+        assert_eq!(px(&t, 20, 20), 0);
+    }
+
+    #[test]
+    fn a_text_window_off_the_screen_is_clipped() {
+        // x0 past the last column (legal for the 7-dot fonts) used to panic.
+        for w in [&b"!|w2S000000\r\n"[..], b"!|w00ZZ0000\r\n", b"!|wZZZZZZZZ\r\n", b"!|w2S2S0000\r\nhi"] {
+            let t = term(w);
+            let (x, y) = t.screen.cursor();
+            assert!(x < COLS && y < ROWS, "{:?}", String::from_utf8_lossy(w));
+        }
     }
 
     #[test]

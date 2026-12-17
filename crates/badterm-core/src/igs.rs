@@ -34,6 +34,10 @@ pub const ROWS: usize = 25;
 /// What `G#?>0:` answers.
 const VERSION: &[u8] = b"2.19";
 
+/// How many times one feed runs the commands `X 9` stored. They may run
+/// themselves, which would never end.
+const MAX_STORED_RUNS: usize = 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Res {
     Low,
@@ -580,6 +584,7 @@ impl Igs {
         self.buf.extend_from_slice(data);
         let mut buf = std::mem::take(&mut self.buf);
         let mut pos = 0;
+        let mut stored_runs = 0;
         while pos < buf.len() && self.hold.is_none() {
             match self.mode {
                 Mode::Text => {
@@ -593,9 +598,17 @@ impl Igs {
                         Ok(chain) => {
                             pos = r.pos;
                             self.mode = if chain { Mode::Command } else { Mode::Text };
-                            // X 9: run the stored commands next.
+                            // X 9: run the stored commands next. Stored
+                            // commands can run themselves, so a feed runs
+                            // them a limited number of times, then drops them.
                             if let Some(run) = self.run_stored.take() {
-                                buf.splice(pos..pos, run);
+                                stored_runs += 1;
+                                if stored_runs > MAX_STORED_RUNS {
+                                    log::warn!("IGS: stored commands ran {MAX_STORED_RUNS} times; dropped");
+                                    self.stored.clear();
+                                } else {
+                                    buf.splice(pos..pos, run);
+                                }
                             }
                         }
                         Err(Incomplete) => {
@@ -2145,5 +2158,19 @@ mod tests {
         assert_eq!(at(&g, 5, 5), 0);
         g.poll(Instant::now() + Duration::from_secs(2));
         assert_eq!(at(&g, 5, 5), 1);
+    }
+
+    #[test]
+    fn stored_commands_that_run_themselves_stop() {
+        // `X 9,1` stored, then run: it runs itself again and again.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut g = igs(b"G#X 9,0,G#X 9,1:||}\r\nG#X 9,1:\r\n");
+            // What follows is read as usual.
+            g.feed(b"G#C>1,1:G#B>0,0,9,9,0:");
+            let _ = tx.send(at(&g, 5, 5));
+        });
+        let pixel = rx.recv_timeout(Duration::from_secs(1)).expect("still running after a second");
+        assert_ne!(pixel, 0);
     }
 }

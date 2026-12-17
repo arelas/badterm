@@ -98,9 +98,11 @@ fonts and colors of a host terminal.
   BBS can define its own, asking you for the value (and keeping it, if it
   says to).
 - **Sixel graphics**: pictures sent by the BBS (`ESC P q`) are drawn
-  where the text cursor is, in up to 256 colors, as SyncTERM and xterm
-  draw them. They scroll with the text, stay in the scrollback, and text
-  written over them replaces them. BadTerm says it does sixel when asked
+  where the text cursor is, in up to 256 colors, as SyncTERM draws them:
+  each pixel as wide and as tall as the picture asks (xterm draws them all
+  one pixel square), and colors a picture defines kept for the next ones
+  (`ESC [ ? 1070 h` gives each picture its own). They scroll with the text,
+  stay in the scrollback, and text written over them replaces them. BadTerm says it does sixel when asked
   (CTerm's attributes, `ESC [ < c`, and the graphics size, `ESC [ ? 2 ; 1 S`).
 - **SyncTERM's pictures**, for Synchronet's graphical doors (SyncDoom and
   the like): BBSes can store files in a cache on your computer (a folder
