@@ -289,7 +289,9 @@ cargo build --release
 ```
 
 No extra system libraries are required on Linux: X11 and Wayland are both
-supported, and they and ALSA (for sound) are loaded at run time.
+supported, and they and the sound libraries are loaded at run time. Sound
+goes to the desktop's sound server (PipeWire or PulseAudio, through
+`libpulse-simple`), or to ALSA where there is none.
 
 ## Usage
 

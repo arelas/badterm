@@ -31,7 +31,7 @@ png = "0.18.1"
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
-# ANSI music: ALSA, loaded at run time on Linux (no build-time library, and
+# Sound: PulseAudio or ALSA, loaded at run time on Linux (no build-time library, and
 # no sound rather than no start where it is missing); cpal elsewhere.
 [target.'cfg(target_os = "linux")'.dependencies]
 libloading = "0.9"

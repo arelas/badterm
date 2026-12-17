@@ -26,6 +26,7 @@ overrides:
     recommends:
       - libxkbcommon-x11-0
       - libwayland-client0
+      - libpulse0
       - libasound2t64 | libasound2
   rpm:
     depends:
@@ -33,6 +34,7 @@ overrides:
     recommends:
       - libxkbcommon-x11
       - libwayland-client
+      - pulseaudio-libs
       - alsa-lib
 
 contents:

@@ -1,15 +1,20 @@
 //! Playing a BBS's sound: ANSI music, which a square wave plays like a PC
 //! speaker, and SyncTERM's audio channels (samples and tones the BBS
 //! queues, with fades, loops and volume), mixed together by a background
-//! thread that feeds the system's audio output (ALSA on Linux, loaded at
-//! run time; CoreAudio or WASAPI through cpal elsewhere). The mix goes out
+//! thread that feeds the system's audio output (on Linux the desktop's sound
+//! server, PulseAudio or PipeWire, or else ALSA, loaded at run time;
+//! CoreAudio or WASAPI through cpal elsewhere). The mix goes out
 //! through a limiter, so sounds that coincide are turned down, not clipped.
 //!
-//! If there is no audio output, sound is silently skipped.
+//! An output can go away: a monitor with speakers is switched off,
+//! headphones are unplugged, the system's default changes. It is opened
+//! again, on whatever the default is then. While there is none, sounds go
+//! on unheard by the clock, so music is where it should be when there is.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use badterm_core::audio::{self, AudioOp, BASE_DB, CHANNELS, FIRST_APC_CHANNEL, Sound};
 use badterm_core::music::Tone;
@@ -23,6 +28,12 @@ const VOLUME: f32 = 0.12;
 const FADE_MS: u32 = 3;
 /// Samples mixed at a time, so a change is heard quickly.
 const CHUNK_MS: u32 = 20;
+/// How long to leave it before trying for an output again: each time longer,
+/// up to a few seconds for one that went away, or half a minute where there
+/// never was one (a try can cost some lines of the system's own complaints).
+const RETRY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
+const RETRY_LOST: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 2000 });
+const RETRY_NEVER: Duration = Duration::from_millis(if cfg!(test) { 80 } else { 30_000 });
 
 enum Cmd {
     Play(Vec<Tone>),
@@ -42,7 +53,7 @@ impl Player {
             let (tx, rx) = mpsc::channel();
             thread::Builder::new()
                 .name("sound".into())
-                .spawn(move || run(rx))
+                .spawn(move || run(rx, backend::open))
                 .map_err(|e| log::warn!("starting the sound thread: {e}"))
                 .ok();
             tx
@@ -71,16 +82,27 @@ impl Player {
 /// Where samples go: blocking writes of interleaved stereo samples in -1..1.
 trait Output {
     fn rate(&self) -> u32;
-    fn write(&mut self, samples: &[f32]);
+    /// False when the output has gone away: it is no use any more.
+    fn write(&mut self, samples: &[f32]) -> bool;
+    /// It is known to have gone away already, with nothing written.
+    fn gone(&self) -> bool {
+        false
+    }
 }
 
-fn run(rx: Receiver<Cmd>) {
-    let Some(mut out) = backend::open() else {
-        // Keep draining commands so senders never notice.
-        for _ in rx {}
-        return;
-    };
-    let mut mixer = Mixer::new(out.rate());
+/// An output, or why there is none.
+type Opened = Result<Box<dyn Output>, String>;
+
+fn run(rx: Receiver<Cmd>, mut open: impl FnMut() -> Opened) {
+    let mut mixer = Mixer::new(audio::RATE);
+    let mut rate = audio::RATE;
+    let mut out: Option<Box<dyn Output>> = None;
+    let (mut again, mut wait) = (Instant::now(), RETRY);
+    // Whether there ever was one, and whether it has been said that there is
+    // none (once is enough).
+    let (mut had, mut said) = (false, false);
+    // When the next chunk is due, while nothing but the clock takes them.
+    let mut due = Instant::now();
     loop {
         // Wait for something to play.
         if mixer.idle() {
@@ -96,9 +118,107 @@ fn run(rx: Receiver<Cmd>) {
                 Err(TryRecvError::Disconnected) => return,
             }
         }
-        if !mixer.idle() {
-            let samples = mixer.output(out.rate() * CHUNK_MS / 1000);
-            out.write(&samples);
+        if mixer.idle() {
+            continue;
+        }
+        // One that went away while nothing played is changed before the next
+        // sound, which would otherwise lose its start.
+        if out.as_ref().is_some_and(|o| o.gone()) {
+            (out, again, wait) = (None, Instant::now(), RETRY);
+        }
+        if out.is_none() && Instant::now() >= again {
+            match open() {
+                Ok(o) => {
+                    (wait, had, said) = (RETRY, true, false);
+                    if o.rate() != rate {
+                        rate = o.rate();
+                        mixer.set_rate(rate);
+                    }
+                    out = Some(o);
+                }
+                Err(e) => {
+                    if !std::mem::replace(&mut said, true) {
+                        log::warn!("audio: no sound: {e}");
+                    }
+                    again = Instant::now() + wait;
+                    wait = (wait * 2).min(if had { RETRY_LOST } else { RETRY_NEVER });
+                }
+            }
+        }
+        let samples = mixer.output(rate * CHUNK_MS / 1000);
+        if let Some(o) = &mut out {
+            if !o.write(&samples) {
+                log::warn!("audio: the output went away; opening it again");
+                (out, again, wait) = (None, Instant::now(), RETRY);
+            }
+        } else {
+            let now = Instant::now();
+            due = (due + Duration::from_millis(CHUNK_MS as u64)).max(now);
+            thread::sleep(due - now);
+        }
+    }
+}
+
+/// Samples on their way to a callback that takes them in its own time, on
+/// the system's audio thread (cpal's).
+#[cfg(any(windows, target_os = "macos", test))]
+#[derive(Default)]
+struct Pipe {
+    waiting: std::sync::Mutex<VecDeque<f32>>,
+    /// The system said the output is gone.
+    lost: std::sync::atomic::AtomicBool,
+    /// The callback has run.
+    started: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+impl Pipe {
+    /// A callback that takes nothing for this long has stopped, whether or
+    /// not the system said so.
+    const STALLED: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 500 });
+    /// The first can take much longer (wireless headphones waking up).
+    const STARTING: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<f32>> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The callback's: what is waiting, to take from.
+    fn take(&self) -> std::sync::MutexGuard<'_, VecDeque<f32>> {
+        self.started.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.lock()
+    }
+
+    fn lose(&self) {
+        self.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Add samples, and wait until no more than `limit` are waiting. False
+    /// when nobody takes them any more.
+    fn put(&self, samples: &[f32], limit: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.lock().extend(samples);
+        let (mut least, mut since) = (usize::MAX, Instant::now());
+        loop {
+            if self.is_lost() {
+                return false;
+            }
+            let left = self.lock().len();
+            if left <= limit {
+                return true;
+            }
+            if left < least {
+                (least, since) = (left, Instant::now());
+            }
+            let patience = if self.started.load(Relaxed) { Self::STALLED } else { Self::STARTING };
+            if since.elapsed() >= patience {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
         }
     }
 }
@@ -213,6 +333,14 @@ impl Mixer {
             channels,
             limiter: Limiter::new(rate),
         }
+    }
+
+    /// Another output, at another rate: everything goes on from where it is.
+    fn set_rate(&mut self, rate: u32) {
+        self.step = audio::RATE as f64 / rate as f64;
+        self.synth = Synth::new(rate);
+        self.music_buf.clear();
+        self.limiter = Limiter::new(rate);
     }
 
     /// Nothing to play, and nothing still to come out of the limiter.
@@ -407,14 +535,19 @@ impl Synth {
 
 #[cfg(target_os = "linux")]
 mod backend {
-    //! ALSA through `dlopen`, so neither building nor running BadTerm needs
-    //! the ALSA library: without it there is just no music.
+    //! The desktop's sound server (PulseAudio, or PipeWire, which answers as
+    //! it does), as every other program on the desktop uses; where there is
+    //! none, ALSA. ALSA alone is not enough: a desktop without its ALSA
+    //! plugin leaves ALSA the bare card, which the server may have already.
+    //!
+    //! Both through `dlopen`, so neither building nor running BadTerm needs
+    //! their libraries: without them there is just no music.
 
     use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 
     use libloading::{Library, Symbol};
 
-    use super::Output;
+    use super::{Opened, Output};
 
     const RATE: u32 = 44_100;
     const STREAM_PLAYBACK: c_int = 0;
@@ -436,13 +569,134 @@ mod backend {
         close: Close,
     }
 
-    pub(super) fn open() -> Option<Box<dyn Output>> {
-        match Alsa::open() {
-            Ok(a) => Some(Box::new(a)),
-            Err(e) => {
-                log::info!("no sound: {e}");
-                None
+    pub(super) fn open() -> Opened {
+        let pulse = match Pulse::open() {
+            Ok(p) => {
+                log::info!("audio: PulseAudio");
+                return Ok(Box::new(p));
             }
+            Err(e) => e,
+        };
+        match Alsa::open() {
+            Ok(a) => {
+                log::info!("audio: ALSA ({pulse})");
+                Ok(Box::new(a))
+            }
+            Err(alsa) => Err(format!("{pulse}; {alsa}")),
+        }
+    }
+
+    fn to_i16(samples: &[f32]) -> Vec<i16> {
+        samples.iter().map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16).collect()
+    }
+
+    /// `pa_sample_spec`.
+    #[repr(C)]
+    struct Spec {
+        format: c_int,
+        rate: u32,
+        channels: u8,
+    }
+
+    /// `pa_buffer_attr`, in bytes.
+    #[repr(C)]
+    struct Buffering {
+        most: u32,
+        target: u32,
+        before_start: u32,
+        at_least: u32,
+        recorded: u32,
+    }
+
+    const PULSE_PLAYBACK: c_int = 1;
+    const PULSE_S16LE: c_int = 3;
+
+    type SimpleNew = unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        c_int,
+        *const c_char,
+        *const c_char,
+        *const Spec,
+        *const c_void,
+        *const Buffering,
+        *mut c_int,
+    ) -> *mut c_void;
+    type SimpleWrite = unsafe extern "C" fn(*mut c_void, *const c_void, usize, *mut c_int) -> c_int;
+    type SimpleFree = unsafe extern "C" fn(*mut c_void);
+
+    struct Pulse {
+        // Keeps the library loaded for as long as the functions are used.
+        _lib: Library,
+        stream: *mut c_void,
+        write: SimpleWrite,
+        free: SimpleFree,
+    }
+
+    impl Pulse {
+        fn open() -> Result<Pulse, String> {
+            // SAFETY: loading the system's libpulse-simple, whose
+            // initialisers are safe to run, and looking up functions by
+            // their documented C signatures; the strings and structures
+            // passed outlive the call.
+            unsafe {
+                let lib = Library::new("libpulse-simple.so.0").map_err(|e| e.to_string())?;
+                let sym = |name: &[u8]| -> Result<*const (), String> {
+                    let s: Symbol<*const ()> = lib.get(name).map_err(|e| e.to_string())?;
+                    Ok(*s)
+                };
+                let new: SimpleNew = std::mem::transmute(sym(b"pa_simple_new\0")?);
+                let write: SimpleWrite = std::mem::transmute(sym(b"pa_simple_write\0")?);
+                let free: SimpleFree = std::mem::transmute(sym(b"pa_simple_free\0")?);
+                let spec = Spec { format: PULSE_S16LE, rate: RATE, channels: 2 };
+                // About 100 ms queued, as with ALSA; playing starts with the
+                // first 10, so a short sound isn't kept waiting for more.
+                let ms = |n: u32| RATE * n / 1000 * 4;
+                let buffering = Buffering {
+                    most: u32::MAX,
+                    target: ms(100),
+                    before_start: ms(10),
+                    at_least: u32::MAX,
+                    recorded: u32::MAX,
+                };
+                let mut err = 0;
+                let stream = new(
+                    std::ptr::null(),
+                    c"BadTerm".as_ptr(),
+                    PULSE_PLAYBACK,
+                    std::ptr::null(),
+                    c"BBS sound".as_ptr(),
+                    &spec,
+                    std::ptr::null(),
+                    &buffering,
+                    &mut err,
+                );
+                if stream.is_null() {
+                    return Err(format!("no sound server (PulseAudio error {err})"));
+                }
+                Ok(Pulse { _lib: lib, stream, write, free })
+            }
+        }
+    }
+
+    impl Output for Pulse {
+        fn rate(&self) -> u32 {
+            RATE
+        }
+
+        fn write(&mut self, samples: &[f32]) -> bool {
+            let pcm = to_i16(samples);
+            let mut err = 0;
+            // SAFETY: `pcm` is valid for its length in bytes; the call
+            // returns when all of it is queued, or the server is gone.
+            unsafe { (self.write)(self.stream, pcm.as_ptr().cast(), size_of_val(pcm.as_slice()), &mut err) >= 0 }
+        }
+    }
+
+    impl Drop for Pulse {
+        fn drop(&mut self) {
+            // SAFETY: `stream` came from pa_simple_new and is freed once.
+            unsafe { (self.free)(self.stream) };
         }
     }
 
@@ -484,20 +738,25 @@ mod backend {
             RATE
         }
 
-        fn write(&mut self, samples: &[f32]) {
-            let pcm: Vec<i16> = samples.iter().map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16).collect();
-            let mut done = 0;
+        fn write(&mut self, samples: &[f32]) -> bool {
+            let pcm = to_i16(samples);
+            let (mut done, mut failed) = (0, 0);
             while done < pcm.len() {
                 let rest = &pcm[done..];
                 // SAFETY: `rest` is valid for `rest.len() / 2` stereo frames.
                 let n = unsafe { (self.writei)(self.pcm, rest.as_ptr().cast(), (rest.len() / 2) as c_ulong) };
-                if n >= 0 {
-                    done += n as usize * 2;
-                } else if unsafe { (self.recover)(self.pcm, n as c_int, 1) } < 0 {
-                    // Underruns are recovered from; anything else drops the chunk.
-                    return;
+                if n > 0 {
+                    (done, failed) = (done + n as usize * 2, 0);
+                    continue;
+                }
+                // Underruns are recovered from; with anything else, or one
+                // after another, the device is gone.
+                failed += 1;
+                if failed > 10 || n < 0 && unsafe { (self.recover)(self.pcm, n as c_int, 1) } < 0 {
+                    return false;
                 }
             }
+            true
         }
     }
 
@@ -512,33 +771,25 @@ mod backend {
 #[cfg(any(windows, target_os = "macos"))]
 mod backend {
     //! cpal: CoreAudio on macOS, WASAPI on Windows. The callback takes
-    //! samples from a shared buffer that `write` fills, blocking while more
-    //! than a little is waiting.
+    //! samples from a pipe that `write` fills, blocking while more than a
+    //! little is waiting.
 
-    use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::sync::Arc;
 
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
+    use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 
-    use super::Output;
+    use super::{Opened, Output, Pipe};
 
     struct Cpal {
         // Playing for as long as it lives.
         _stream: Stream,
-        buffer: Arc<Mutex<VecDeque<f32>>>,
+        pipe: Arc<Pipe>,
         rate: u32,
     }
 
-    pub(super) fn open() -> Option<Box<dyn Output>> {
-        match Cpal::open() {
-            Ok(c) => Some(Box::new(c)),
-            Err(e) => {
-                log::info!("no sound: {e}");
-                None
-            }
-        }
+    pub(super) fn open() -> Opened {
+        Cpal::open().map(|c| Box::new(c) as Box<dyn Output>)
     }
 
     impl Cpal {
@@ -547,33 +798,37 @@ mod backend {
             let supported = device.default_output_config().map_err(|e| e.to_string())?;
             let format = supported.sample_format();
             let config: StreamConfig = supported.into();
-            let buffer = Arc::new(Mutex::new(VecDeque::new()));
+            let pipe = Arc::new(Pipe::default());
             let stream = match format {
-                SampleFormat::F32 => build::<f32>(&device, &config, buffer.clone()),
-                SampleFormat::I16 => build::<i16>(&device, &config, buffer.clone()),
-                SampleFormat::U16 => build::<u16>(&device, &config, buffer.clone()),
-                SampleFormat::I32 => build::<i32>(&device, &config, buffer.clone()),
+                SampleFormat::F32 => build::<f32>(&device, &config, pipe.clone()),
+                SampleFormat::I16 => build::<i16>(&device, &config, pipe.clone()),
+                SampleFormat::U16 => build::<u16>(&device, &config, pipe.clone()),
+                SampleFormat::I32 => build::<i32>(&device, &config, pipe.clone()),
                 other => return Err(format!("unsupported sample format {other}")),
             }?;
             stream.play().map_err(|e| e.to_string())?;
-            Ok(Cpal { _stream: stream, buffer, rate: config.sample_rate })
+            Ok(Cpal { _stream: stream, pipe, rate: config.sample_rate })
         }
     }
 
-    fn build<T>(
-        device: &cpal::Device,
-        config: &StreamConfig,
-        buffer: Arc<Mutex<VecDeque<f32>>>,
-    ) -> Result<Stream, String>
+    /// Whether a stream that reports this still plays. With anything else its
+    /// callback never runs again, on Windows even when the default device
+    /// has only changed for another.
+    fn goes_on(kind: ErrorKind) -> bool {
+        matches!(kind, ErrorKind::DeviceChanged | ErrorKind::Xrun | ErrorKind::RealtimeDenied)
+    }
+
+    fn build<T>(device: &cpal::Device, config: &StreamConfig, pipe: Arc<Pipe>) -> Result<Stream, String>
     where
         T: SizedSample + FromSample<f32>,
     {
         let channels = config.channels as usize;
+        let told = pipe.clone();
         device
             .build_output_stream(
                 *config,
                 move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                    let mut buf = buffer.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut buf = pipe.take();
                     for frame in data.chunks_mut(channels.max(1)) {
                         let l = buf.pop_front().unwrap_or(0.0);
                         let r = buf.pop_front().unwrap_or(0.0);
@@ -588,7 +843,12 @@ mod backend {
                         }
                     }
                 },
-                |e| log::warn!("audio: {e}"),
+                move |e| {
+                    log::warn!("audio: {e}");
+                    if !goes_on(e.kind()) {
+                        told.lose();
+                    }
+                },
                 None,
             )
             .map_err(|e| e.to_string())
@@ -599,21 +859,21 @@ mod backend {
             self.rate
         }
 
-        fn write(&mut self, samples: &[f32]) {
-            self.buffer.lock().unwrap_or_else(|e| e.into_inner()).extend(samples);
+        fn write(&mut self, samples: &[f32]) -> bool {
             // Keep about 100 ms queued (stereo), so Stop takes effect quickly.
-            let limit = self.rate as usize / 5;
-            while self.buffer.lock().unwrap_or_else(|e| e.into_inner()).len() > limit {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            self.pipe.put(samples, self.rate as usize / 5)
+        }
+
+        fn gone(&self) -> bool {
+            self.pipe.is_lost()
         }
     }
 }
 
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod backend {
-    pub(super) fn open() -> Option<Box<dyn super::Output>> {
-        None
+    pub(super) fn open() -> super::Opened {
+        Err("not on this system".into())
     }
 }
 
@@ -755,6 +1015,194 @@ mod tests {
         m.command(Cmd::Stop);
         assert!(m.idle());
         assert!(m.output(500).iter().all(|&s| s == 0.0));
+    }
+
+    /// An output that takes so many chunks, at once, and then is gone. It
+    /// notes what it took, with its rate.
+    struct Brief(u32, usize, Took);
+    type Took = std::sync::Arc<std::sync::Mutex<Vec<(u32, Vec<f32>)>>>;
+    impl Output for Brief {
+        fn rate(&self) -> u32 {
+            self.0
+        }
+        fn write(&mut self, samples: &[f32]) -> bool {
+            if self.1 == 0 {
+                return false;
+            }
+            self.1 -= 1;
+            self.2.lock().unwrap().push((self.0, samples.to_vec()));
+            thread::sleep(Duration::from_millis(2));
+            true
+        }
+    }
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn an_output_that_goes_away_is_opened_again() {
+        let took = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // One that lasts five chunks; none, twice; then another, at another rate.
+        let mut next = vec![Some((48_000, usize::MAX)), None, None, Some((44_100, 5))];
+        let t = took.clone();
+        let (tx, rx) = mpsc::channel();
+        let h = thread::spawn(move || {
+            run(rx, move || {
+                let (rate, n) = next.pop().flatten().ok_or("none")?;
+                Ok(Box::new(Brief(rate, n, t.clone())))
+            });
+        });
+        // A loop, as a screen's music is.
+        let pcm: Vec<i16> =
+            (0..audio::RATE as usize * 2).map(|i| if i / 100 % 2 == 0 { 8000 } else { -8000 }).collect();
+        let op = |sound| AudioOp::Queue {
+            channel: 2,
+            sound,
+            fade_in: 0,
+            fade_out: 0,
+            crossfade: false,
+            looped: true,
+            volume: (0.0, 0.0),
+        };
+        tx.send(Cmd::Audio(op(Sound::ready(pcm.into())))).unwrap();
+        until("it never came back", || took.lock().unwrap().iter().filter(|c| c.0 == 48_000).count() >= 25);
+        let heard = |c: &(u32, Vec<f32>)| c.1.iter().any(|s| s.abs() > 0.01);
+        {
+            let t = took.lock().unwrap();
+            assert_eq!(t.iter().filter(|c| c.0 == 44_100).count(), 5);
+            assert!(t.iter().skip(1).all(heard), "and the music with it");
+            assert!(t.iter().all(|c| c.1.len() == (c.0 * CHUNK_MS / 1000) as usize * 2));
+            // At its own pitch, whatever the new rate: half a second of it
+            // turns over 441 times.
+            let left: Vec<f32> =
+                t.iter().filter(|c| c.0 == 48_000).take(25).flat_map(|c| c.1.iter().step_by(2).copied()).collect();
+            let turns = left.windows(2).filter(|w| (w[0] > 0.0) != (w[1] > 0.0)).count();
+            assert!((436..=446).contains(&turns), "{turns}");
+        }
+        // Commands are still heard: Stop is silence, and what comes after it plays.
+        tx.send(Cmd::Stop).unwrap();
+        until("it would not stop", || {
+            let n = took.lock().unwrap().len();
+            thread::sleep(Duration::from_millis(30));
+            took.lock().unwrap().len() == n
+        });
+        let n = took.lock().unwrap().len();
+        tx.send(Cmd::Play(vec![Tone { hz: 440, ms: 60 }])).unwrap();
+        until("nothing plays after it", || took.lock().unwrap().iter().skip(n).any(heard));
+        drop(tx);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn an_output_lost_in_silence_costs_the_next_sound_nothing() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        /// Plays until it is gone; what it is given after that is counted.
+        struct Fading(std::sync::Arc<(AtomicBool, AtomicUsize, AtomicUsize)>);
+        impl Output for Fading {
+            fn rate(&self) -> u32 {
+                44_100
+            }
+            fn write(&mut self, _: &[f32]) -> bool {
+                let gone = self.gone();
+                if gone { &self.0.2 } else { &self.0.1 }.fetch_add(1, SeqCst);
+                !gone
+            }
+            fn gone(&self) -> bool {
+                self.0.0.load(SeqCst)
+            }
+        }
+        let took = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let old = std::sync::Arc::new((AtomicBool::new(false), AtomicUsize::new(0), AtomicUsize::new(0)));
+        let (t, o, mut first) = (took.clone(), old.clone(), true);
+        let (tx, rx) = mpsc::channel();
+        let h = thread::spawn(move || {
+            run(rx, move || {
+                Ok(if std::mem::take(&mut first) {
+                    Box::new(Fading(o.clone())) as Box<dyn Output>
+                } else {
+                    Box::new(Brief(44_100, usize::MAX, t.clone()))
+                })
+            });
+        });
+        tx.send(Cmd::Play(vec![Tone { hz: 440, ms: 60 }])).unwrap();
+        until("the first never played", || old.1.load(SeqCst) >= 3);
+        // It is over, and then its output goes.
+        until("the first never ended", || {
+            let n = old.1.load(SeqCst);
+            thread::sleep(Duration::from_millis(40));
+            old.1.load(SeqCst) == n
+        });
+        old.0.store(true, SeqCst);
+        tx.send(Cmd::Play(vec![Tone { hz: 440, ms: 60 }])).unwrap();
+        until("the second never played", || took.lock().unwrap().len() >= 3);
+        assert_eq!(old.2.load(SeqCst), 0, "its start went to an output that was gone");
+        drop(tx);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn with_no_output_sounds_go_by_the_clock() {
+        // Half a second of rest, then a long note; an output turns up after
+        // the rest should be over. It comes in at the note, or near it.
+        let took = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let there = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (t, th) = (took.clone(), there.clone());
+        let (tx, rx) = mpsc::channel();
+        let h = thread::spawn(move || {
+            run(rx, move || {
+                let there = th.load(std::sync::atomic::Ordering::Relaxed);
+                there.then(|| Box::new(Brief(44_100, usize::MAX, t.clone())) as Box<dyn Output>).ok_or("none".into())
+            });
+        });
+        tx.send(Cmd::Play(vec![Tone { hz: 0, ms: 500 }, Tone { hz: 880, ms: 4000 }])).unwrap();
+        thread::sleep(Duration::from_millis(650));
+        there.store(true, std::sync::atomic::Ordering::Relaxed);
+        until("the note never came", || {
+            took.lock().unwrap().iter().any(|c: &(u32, Vec<f32>)| c.1.iter().any(|s| s.abs() > 0.01))
+        });
+        let t = took.lock().unwrap();
+        let quiet = t.iter().take_while(|c| c.1.iter().all(|s| s.abs() <= 0.01)).count();
+        assert!(quiet < 15, "the rest was over by then: {quiet} chunks of it were played");
+        drop(t);
+        drop(tx);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn a_pipe_nobody_empties_gives_up() {
+        let p = std::sync::Arc::new(Pipe::default());
+        assert!(p.put(&[0.0; 10], 10), "room for these");
+        // The first callback is waited for longer than any after it.
+        let start = Instant::now();
+        assert!(!p.put(&[0.0; 10], 10));
+        assert!(start.elapsed() >= Pipe::STARTING);
+        p.take().clear();
+        let start = Instant::now();
+        assert!(!p.put(&[0.0; 20], 10));
+        assert!(start.elapsed() >= Pipe::STALLED && start.elapsed() < Pipe::STARTING);
+        // Slow is not stopped.
+        let q = p.clone();
+        p.take().clear();
+        let slow = thread::spawn(move || {
+            for _ in 0..8 {
+                thread::sleep(Pipe::STALLED / 3);
+                let mut w = q.take();
+                let n = w.len().min(5);
+                w.drain(..n);
+            }
+        });
+        assert!(p.put(&[0.0; 40], 5));
+        slow.join().unwrap();
+        // Told it is gone, it doesn't wait at all.
+        p.lose();
+        let start = Instant::now();
+        assert!(!p.put(&[0.0; 40], 5));
+        assert!(start.elapsed() < Pipe::STALLED);
     }
 
     #[test]
