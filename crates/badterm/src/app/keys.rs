@@ -46,11 +46,28 @@ pub(super) enum Front {
     Idle,
 }
 
-/// Whether what the window system says of a key is for anybody. As a window
-/// gets the keyboard, X11 and Windows tell it of the keys held then: the 2 of
-/// Win-2, which brought it up, is not for the BBS. (That they come up is.)
-pub(super) fn is_meant(down: bool, synthetic: bool) -> bool {
-    !(down && synthetic)
+/// The keys that were held as the window got the keyboard. X11 and Windows
+/// tell a window of those: the 2 of Win-2, which brought it up, is not for
+/// the BBS, nor are its repeats while it is still held. (That it comes up
+/// is.)
+#[derive(Default)]
+pub(super) struct HeldBefore(Vec<winit::keyboard::PhysicalKey>);
+
+impl HeldBefore {
+    /// Whether what the window system says of a key is for anybody.
+    pub(super) fn is_meant(&mut self, press: &Press, synthetic: bool) -> bool {
+        let held = self.0.iter().position(|&k| k == press.physical);
+        match (press.down, synthetic, held) {
+            (true, true, None) => self.0.push(press.physical),
+            (true, _, Some(_)) if press.repeat || synthetic => {}
+            (_, _, Some(i)) => {
+                self.0.swap_remove(i);
+                return true;
+            }
+            _ => return true,
+        }
+        false
+    }
 }
 
 impl App {
@@ -89,7 +106,18 @@ impl App {
         if OS != Os::Mac && mods.hotkey() && press.code().is_some_and(|c| self.alt_code.press(c)) {
             return;
         }
-        if !matches!(press.code(), Some(KeyCode::AltLeft | KeyCode::AltRight)) {
+        // (A modifier, or Num Lock, goes down between the digits now and
+        // then: it is no other key.)
+        let between = [
+            KeyCode::AltLeft,
+            KeyCode::AltRight,
+            KeyCode::ShiftLeft,
+            KeyCode::ShiftRight,
+            KeyCode::ControlLeft,
+            KeyCode::ControlRight,
+            KeyCode::NumLock,
+        ];
+        if !press.code().is_some_and(|c| between.contains(&c)) {
             self.alt_code = Default::default();
         }
         if let Some(code) = crate::hotkeys::pressed(press) {

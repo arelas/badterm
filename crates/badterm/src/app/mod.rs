@@ -316,6 +316,7 @@ pub struct App {
     mods: ModifiersState,
     /// A character being typed by its number (Alt and the keypad).
     alt_code: AltCode,
+    held_before: keys::HeldBefore,
     /// BadTerm is to close, as soon as what is going on is done.
     quit: bool,
     /// Why there is no window, if there could be none.
@@ -422,6 +423,7 @@ impl App {
             new_tab_dial: false,
             mods: ModifiersState::empty(),
             alt_code: AltCode::default(),
+            held_before: Default::default(),
             quit: false,
             failed: None,
             ime: None,
@@ -753,7 +755,7 @@ impl ApplicationHandler<UserEvent> for App {
             // and E is an e with an accent).
             WindowEvent::Ime(Ime::Commit(text)) => self.type_text(&text),
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => match Press::from(&event) {
-                key if !keys::is_meant(key.down, is_synthetic) => {}
+                key if !self.held_before.is_meant(&key, is_synthetic) => {}
                 key if key.down => self.on_key(&key),
                 key => self.key_up(&key),
             },

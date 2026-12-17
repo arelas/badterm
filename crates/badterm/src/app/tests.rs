@@ -192,8 +192,20 @@ fn a_letter_with_alt_is_no_letter() {
 
 #[test]
 fn a_key_held_as_the_window_came_up_is_not_typed() {
-    assert!(!keys::is_meant(true, true));
-    assert!(keys::is_meant(false, true) && keys::is_meant(true, false) && keys::is_meant(false, false));
+    let mut held = keys::HeldBefore::default();
+    let two = letter('2', KeyCode::Digit2);
+    let (repeat, up) = (Press { repeat: true, ..two.clone() }, Press { down: false, ..two.clone() });
+    // Held as the window came up, and repeating: nothing; up: that is told.
+    assert!(!held.is_meant(&two, true));
+    assert!(!held.is_meant(&repeat, false) && !held.is_meant(&repeat, false));
+    assert!(held.is_meant(&up, false));
+    // Pressed again, it types; so does any other key.
+    assert!(held.is_meant(&two, false) && held.is_meant(&repeat, false));
+    assert!(held.is_meant(&letter('a', KeyCode::KeyA), false));
+    // Up while the window had not the keyboard: forgotten all the same.
+    assert!(!held.is_meant(&two, true));
+    assert!(held.is_meant(&Press { down: false, ..two.clone() }, true));
+    assert!(held.is_meant(&repeat, false));
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -204,6 +216,10 @@ fn alt_and_a_number_on_the_keypad() {
     let number = |s: &mut Seat, keys: &[KeyCode]| {
         s.hold(HOT);
         for &k in keys {
+            if k == NumLock {
+                s.app.on_key(&named(NamedKey::NumLock, k));
+                continue;
+            }
             let digit = char::from(b'0' + (format!("{k:?}").as_bytes()[6] - b'0'));
             s.app.on_key(&letter(digit, k));
         }
@@ -212,6 +228,8 @@ fn alt_and_a_number_on_the_keypad() {
     };
     assert_eq!(number(&mut s, &[Numpad1, Numpad7, Numpad6]), [0xB0]);
     assert_eq!(number(&mut s, &[Numpad0, Numpad2, Numpad3, Numpad3]), [0x82]);
+    // Num Lock between the digits is no other key.
+    assert_eq!(number(&mut s, &[Numpad1, NumLock, Numpad7, NumLock, Numpad6]), [0xB0]);
     assert_eq!(number(&mut s, &[]), b"");
     s.app.tabs[0].session.term.encoding = Encoding::Utf8;
     assert_eq!(number(&mut s, &[Numpad1, Numpad7, Numpad6]), "\u{2591}".as_bytes());
