@@ -209,7 +209,7 @@ fn run(number: &str, config: &ModemConfig, cancel: &AtomicBool, emitter: &Emitte
     let (q, flag) = (queue.clone(), stop.clone());
     thread::spawn(move || serial_writer(writer, rx, q, flag));
     emitter.emit(NetEvent::Connected(Writer::new(WriterKind::Thread(tx, Stop::Flag(stop.clone())), queue.clone())));
-    let ended = pass_through(&mut port, emitter, &stop);
+    let ended = pass_through(&mut port, emitter, &queue, &stop);
     match queue.take_error() {
         Some(why) => Err(why),
         None => ended,
@@ -270,7 +270,12 @@ fn says_no_carrier(tail: &[u8]) -> bool {
 
 /// The call itself: everything the modem passes on, until the carrier
 /// drops or the user hangs up.
-fn pass_through(port: &mut Box<dyn SerialPort>, emitter: &Emitter, stop: &AtomicBool) -> Result<(), String> {
+fn pass_through(
+    port: &mut Box<dyn SerialPort>,
+    emitter: &Emitter,
+    queue: &Queue,
+    stop: &AtomicBool,
+) -> Result<(), String> {
     // Ports that report DCD show the carrier's end; others only say so in
     // words.
     let mut carrier_seen = port.read_carrier_detect().unwrap_or(false);
@@ -286,9 +291,15 @@ fn pass_through(port: &mut Box<dyn SerialPort>, emitter: &Emitter, stop: &Atomic
         if no_carrier.is_some_and(|t| t.elapsed() >= NO_CARRIER_QUIET) {
             return Ok(());
         }
+        // No further ahead of the terminal than the limit.
+        if queue.inbound.full() {
+            queue.inbound.wait(Some(stop));
+            continue;
+        }
         match port.read(&mut buf) {
             Ok(0) => {}
             Ok(n) => {
+                queue.inbound.read(n);
                 emitter.emit(NetEvent::Data(buf[..n].to_vec()));
                 if !carrier_seen {
                     tail.extend_from_slice(&buf[..n]);

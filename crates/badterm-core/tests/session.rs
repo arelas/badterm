@@ -278,6 +278,164 @@ fn zmodem_upload_requested_by_bbs() {
     assert_eq!(row(&session, 0), "Begin your upload");
 }
 
+/// What a raw BBS gets back in `secs` after writing `first`.
+fn answer_to(first: &'static [u8], secs: f64) -> (u16, thread::JoinHandle<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.write_all(first).unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+        let end = Instant::now() + Duration::from_secs_f64(secs);
+        while Instant::now() < end {
+            match sock.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(_) => {}
+            }
+        }
+        got
+    });
+    (port, server)
+}
+
+/// The BBS's `sz` asks once (its ZRQINIT) and is answered once (a ZRINIT),
+/// as `rz` and SyncTERM answer it. A second ZRINIT makes `sz`, after its
+/// ZFILE, throw away what comes up to the next `*`: a cancel or a skip,
+/// for one, and the BBS is left stuck in `sz`.
+#[test]
+fn a_zmodem_download_is_answered_with_one_zrinit() {
+    let (port, server) = answer_to(b"rz\r**\x18B00000000000000\r\x8a\x11", 1.5);
+    let (mut session, rx) = dial(Entry { protocol: Protocol::Raw, ..telnet_entry(port) }, config("one-zrinit"));
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |_, _| server.is_finished());
+    session.hang_up();
+    let got = server.join().unwrap();
+    let zrinits = got.windows(6).filter(|w| w == b"**\x18B01").count();
+    assert_eq!(zrinits, 1, "{:?}", String::from_utf8_lossy(&got));
+}
+
+/// The BBS's `rz` is waiting, and none of the files chosen can be sent:
+/// it is told (a cancel), not left waiting for a file that never comes.
+#[test]
+fn an_upload_that_cannot_start_cancels_the_waiting_receiver() {
+    let (port, server) = answer_to(b"Upload now\r\n**\x18B0100000023be50\r\x8a\x11", 2.0);
+    let (mut session, rx) = dial(Entry { protocol: Protocol::Raw, ..telnet_entry(port) }, config("ul-gone"));
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |_, ev| ev.contains(&SessionEvent::UploadRequested));
+    let gone = temp_dir("ul-gone-local").join("gone.txt");
+    let e = session.start_upload(vec![gone]).expect_err("nothing to send");
+    assert!(e.to_string().starts_with("No such file") || cfg!(windows), "{e}");
+    assert!(!session.upload_requested());
+    pump_until(&mut session, &rx, &mut events, |_, _| server.is_finished());
+    let got = server.join().unwrap();
+    assert!(got.windows(5).any(|w| w == [0x18; 5]), "no cancel: {got:?}");
+    assert_eq!(row(&session, 0), "Upload now");
+}
+
+/// A BBS that sends `total` bytes as fast as the caller takes them, then
+/// `end`, and holds the line until the caller hangs up.
+fn flood(total: usize, end: &'static [u8]) -> (u16, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        // Held back by a caller that has gone, on any system, not for ever.
+        sock.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut sent = 0;
+        while sent < total {
+            if sock.write_all(&chunk).is_err() {
+                return;
+            }
+            sent += chunk.len();
+        }
+        let _ = sock.write_all(end);
+        sock.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let _ = sock.read(&mut [0u8; 64]);
+    });
+    (port, server)
+}
+
+fn data_bytes(events: &[NetEvent]) -> usize {
+    events.iter().map(|e| if let NetEvent::Data(d) = e { d.len() } else { 0 }).sum()
+}
+
+/// A line faster than the window (a board on the LAN, a shell printing a
+/// big file): the call reads no further ahead of what the terminal has
+/// taken than a limit, and TCP holds the BBS back, as SyncTERM's 16 KB ring
+/// does; memory stays bounded and the screen near what is sent now. And
+/// all of it still comes, once taken.
+#[test]
+fn a_fast_line_is_read_no_further_ahead_than_is_taken() {
+    let (port, server) = flood(4_000_000, b"\x1b[2J\x1b[HTHE END");
+    let (mut session, rx) = dial(Entry { protocol: Protocol::Raw, ..telnet_entry(port) }, config("flood"));
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| s.state == State::Connected);
+    // Nothing is taken for a second.
+    thread::sleep(Duration::from_secs(1));
+    let waiting: Vec<NetEvent> = rx.try_iter().collect();
+    let ahead = data_bytes(&waiting);
+    assert!(ahead > 0 && ahead <= 512 * 1024, "{ahead} bytes read and not taken");
+    for ev in waiting {
+        session.handle(ev);
+    }
+    pump_until(&mut session, &rx, &mut events, |s, _| row(s, 0) == "THE END");
+    session.hang_up();
+    server.join().unwrap();
+}
+
+/// Hanging up while the reading waits for the terminal to take what it
+/// read: the reading ends (the call reports it closed), not left waiting,
+/// and the BBS, held back meanwhile, hears of it at once.
+#[test]
+fn hanging_up_ends_a_reading_that_waits() {
+    let (port, server) = flood(4_000_000, b"");
+    let (mut session, rx) = dial(Entry { protocol: Protocol::Raw, ..telnet_entry(port) }, config("flood-hangup"));
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| s.state == State::Connected);
+    thread::sleep(Duration::from_millis(500));
+    let hung_up = Instant::now();
+    session.hang_up();
+    let end = Instant::now() + Duration::from_secs(5);
+    let closed = loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(NetEvent::Closed(_)) => break true,
+            _ if Instant::now() > end => break false,
+            _ => {}
+        }
+    };
+    assert!(closed, "the reading never ended");
+    server.join().unwrap();
+    // (Linux resets a call closed with what came unread; other systems
+    // may let the BBS find out later.)
+    if cfg!(target_os = "linux") {
+        assert!(hung_up.elapsed() < Duration::from_secs(5), "the BBS heard after {:?}", hung_up.elapsed());
+    }
+}
+
+/// A modem's speed emulated: the line is held back to that speed, so what
+/// waits to be shown stays bounded however fast the BBS sends (as a real
+/// modem's line would hold it back).
+#[test]
+fn an_emulated_speed_holds_the_line_back() {
+    let (port, server) = flood(4_000_000, b"");
+    let entry = Entry { protocol: Protocol::Raw, baud: 2400, ..telnet_entry(port) };
+    let (mut session, rx) = dial(entry, config("flood-baud"));
+    let (mut got, end) = (0, Instant::now() + Duration::from_millis(1500));
+    while Instant::now() < end {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(20)) {
+            got += data_bytes(std::slice::from_ref(&ev));
+            session.handle(ev);
+        }
+        session.tick();
+    }
+    assert!(got > 0 && got <= 512 * 1024, "{got} bytes read at 2400 bps in 1.5 s");
+    session.hang_up();
+    server.join().unwrap();
+}
+
 /// A YMODEM-G upload bigger than the line holds at a time goes on as the
 /// line drains, on its events alone (no tick): YMODEM-G streams, and its
 /// receiver says nothing until the end of the file.

@@ -14,7 +14,7 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use zmodem2::{Action, Event, FileInfo, Position, Receiver, Sender};
 
 pub use crate::kermit::Kermit;
@@ -51,6 +51,16 @@ pub enum Outcome {
     Refused {
         sent: Vec<PathBuf>,
         refused: Vec<PathBuf>,
+    },
+    /// Finished, but some files were passed over and the rest went on,
+    /// as SyncTERM's batches do: files that could not be saved here (a
+    /// download) or read here (an upload), with why; for an upload, also
+    /// those the BBS did not take.
+    Skipped {
+        /// Saved (a download) or sent (an upload).
+        done: Vec<PathBuf>,
+        /// The files' names, and why each was passed over.
+        skipped: Vec<(String, String)>,
     },
     Cancelled,
     Failed(String),
@@ -202,12 +212,126 @@ pub const PARTIAL_SUFFIX: &str = ".part";
 /// Beside a `.part`, what it is part of: the size and date the BBS gave,
 /// and which BBS. Only a file that matches all three is resumed.
 pub const PARTIAL_INFO_SUFFIX: &str = ".part.info";
+/// Copies of a name tried (`name (1).ext` ...) before giving up.
+const MAX_COPIES: usize = 10_000;
+/// Partial ZMODEM downloads of one name looked at for one to resume.
+const MAX_PARTS_RESUMED: usize = 100;
+
+/// Why a file operation failed, in words: the system's message without
+/// its error number ("Permission denied").
+pub fn why(e: &std::io::Error) -> String {
+    let s = e.to_string();
+    match s.rfind(" (os error ") {
+        Some(i) if s.ends_with(')') => s[..i].to_string(),
+        _ => s,
+    }
+}
+
+/// A file's name for a notice: its name, not its path (the folder is said
+/// elsewhere), cut short, so the reason around it is read first.
+pub fn short_name(path: &Path) -> String {
+    let name = path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy());
+    let mut short: String = name.chars().take(40).collect();
+    if short.len() < name.len() {
+        short.push('\u{2026}');
+    }
+    short
+}
+
+/// What went wrong with a file, the reason first (a notice is read a page
+/// at a time): "Permission denied, opening notes.txt".
+pub(crate) fn failed_on(e: &std::io::Error, doing: &str, path: &Path) -> String {
+    format!("{}, {doing} {}", why(e), short_name(path))
+}
+
+/// The `.info` beside a `.part`.
+fn info_path(part: &Path) -> PathBuf {
+    let mut p = part.as_os_str().to_owned();
+    p.push(".info");
+    PathBuf::from(p)
+}
+
+/// The `n`th `.part` a ZMODEM download of `name` may be written to:
+/// `name.part`, then `name (1).part` ... (as [`unique_path`] numbers them).
+fn part_path(dir: &Path, name: &str, n: usize) -> PathBuf {
+    if n == 0 { dir.join(format!("{name}{PARTIAL_SUFFIX}")) } else { dir.join(format!("{name} ({n}){PARTIAL_SUFFIX}")) }
+}
+
+/// Open `path` to write, held: no other download (a call in another tab,
+/// or another BadTerm) writes into a `.part` one holds. None when another
+/// holds it. Where the disk cannot lock files at all, it is used unheld,
+/// as before there were locks. (Read and write, not append: Windows locks
+/// and cuts short only a file opened so.)
+fn open_held(path: &Path, create: bool) -> std::io::Result<Option<File>> {
+    let f = fs::OpenOptions::new().read(true).write(true).create(create).truncate(false).open(path)?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => {
+            log::debug!("cannot lock {}: {e}", path.display());
+            Ok(Some(f))
+        }
+    }
+}
+
+/// Where a ZMODEM download of `name` (what `info` says) is written, and
+/// from where: a `.part` of this same file left by an interrupted download
+/// (more of it to come) is resumed; otherwise the first `.part` that no
+/// other download holds, started over. Each download holds its `.part`
+/// until it closes it, so two calls bringing files of the same name at
+/// once each write their own.
+fn open_partial(dir: &Path, name: &str, size: Option<u64>, info: &str) -> std::io::Result<(File, PathBuf, u64)> {
+    fs::create_dir_all(dir)?;
+    for n in 0..MAX_PARTS_RESUMED {
+        let part = part_path(dir, name, n);
+        if !part.is_file() || fs::read_to_string(info_path(&part)).ok().as_deref() != Some(info) {
+            continue;
+        }
+        let Ok(Some(mut f)) = open_held(&part, false) else { continue };
+        let have = f.metadata()?.len();
+        if size.is_some_and(|s| have > 0 && have < s && have <= u64::from(u32::MAX)) {
+            f.seek(SeekFrom::End(0))?;
+            return Ok((f, part, have));
+        }
+    }
+    let mut first_error = None;
+    for n in 0..MAX_COPIES {
+        let part = part_path(dir, name, n);
+        let existed = part.exists();
+        match open_held(&part, true) {
+            Ok(Some(f)) => {
+                f.set_len(0)?;
+                fs::write(info_path(&part), info)?;
+                return Ok((f, part, 0));
+            }
+            Ok(None) => {}
+            // One left that cannot be written (a folder of that name, or
+            // a file not ours): the next.
+            Err(e) if existed => {
+                first_error.get_or_insert(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(first_error.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("too many copies of {name}"))
+    }))
+}
 
 /// What a `.part` file is part of (see [`PARTIAL_INFO_SUFFIX`]).
 fn partial_info(size: Option<u64>, modified: Option<u32>, origin: &str) -> String {
     let size = size.map(|s| s.to_string()).unwrap_or_default();
     let modified = modified.map(|m| m.to_string()).unwrap_or_default();
     format!("size={size}\nmodified={modified}\nfrom={origin}\n")
+}
+
+/// What to tell the sender about the file it just announced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    /// Send it, from here.
+    At(u32),
+    /// Skip it (ZSKIP): it cannot be saved here.
+    Skip,
 }
 
 pub struct Download {
@@ -217,14 +341,16 @@ pub struct Download {
     /// The BBS the files come from, so a `.part` left by another BBS's
     /// file of the same name is not taken for this one.
     origin: String,
-    /// The file being written (`name.part`), and its name once complete.
+    /// The file being written (its `.part`, held), and its name once complete.
     file: Option<(BufWriter<File>, PathBuf, String)>,
     /// Its date, as the BBS gave it.
     modified: Option<u32>,
-    /// Where to ask the sender to start the file just announced, once the
+    /// What to tell the sender about the file just announced, once the
     /// receiver has room to say so.
-    accept: Option<u32>,
+    answer: Option<Answer>,
     saved: Vec<PathBuf>,
+    /// Files that could not be saved here, and why: skipped.
+    skipped: Vec<(String, String)>,
     c: Common,
 }
 
@@ -241,10 +367,23 @@ impl Download {
             origin: String::new(),
             file: None,
             modified: None,
-            accept: None,
+            answer: None,
             saved: Vec::new(),
+            skipped: Vec::new(),
             c: Common::new(Direction::Download),
         })
+    }
+
+    /// For a download the BBS's sender started (its ZRQINIT seen, and fed
+    /// next): the ZRQINIT is answered with one ZRINIT, as SyncTERM and `rz`
+    /// answer it, not two. (`sz`, holding a second ZRINIT after its ZFILE,
+    /// throws away what comes next up to a `*`: a cancel, for one.)
+    pub fn answering_sender(mut self) -> Download {
+        if let Action::WriteWire(b) = self.rx.poll() {
+            let n = b.len();
+            self.rx.wire_written(n);
+        }
+        self
     }
 
     /// The BBS the files come from (its address), for resuming.
@@ -258,38 +397,32 @@ impl Download {
         let _ = self.rx.abort();
     }
 
-    /// Open the file the sender announced, as `name.part`: appending to
-    /// one left by an interrupted download of the same file (its size, date
-    /// and BBS as now, and more to come), or new. Returns where the sender
-    /// should start.
-    fn open(&mut self, wire_name: &[u8], size: Option<u64>, modified: Option<u32>) -> Option<u32> {
+    /// Open the file the sender announced, as a `.part` (see
+    /// [`open_partial`]): resumed, or new. Returns what to tell the sender:
+    /// where to start, or to skip a file that cannot be saved here (the
+    /// batch goes on, as SyncTERM's does: sbbs3/zmodem.c `zmodem_recv_files`).
+    fn open(&mut self, wire_name: &[u8], size: Option<u64>, modified: Option<u32>) -> Answer {
         self.close();
         let name = sanitize_file_name(wire_name);
-        let part = self.dir.join(format!("{name}{PARTIAL_SUFFIX}"));
-        let info_path = self.dir.join(format!("{name}{PARTIAL_INFO_SUFFIX}"));
         let info = partial_info(size, modified, &self.origin);
-        let have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        let same_file = fs::read_to_string(&info_path).is_ok_and(|i| i == info);
-        let resume = same_file && size.is_some_and(|s| have > 0 && have < s && have <= u32::MAX as u64);
-        let result = fs::create_dir_all(&self.dir)
-            .and_then(|()| if resume { Ok(()) } else { fs::write(&info_path, &info) })
-            .and_then(|()| if resume { fs::OpenOptions::new().append(true).open(&part) } else { File::create(&part) });
-        match result {
-            Ok(f) => {
-                let offset = if resume { have } else { 0 };
-                self.file = Some((BufWriter::new(f), part, name.clone()));
+        let p = &mut self.c.progress;
+        p.file_name = name.clone();
+        p.file_size = size;
+        p.file_bytes = 0;
+        p.resumed_at = None;
+        p.file_started = Instant::now();
+        match open_partial(&self.dir, &name, size, &info) {
+            Ok((f, part, offset)) => {
+                self.file = Some((BufWriter::new(f), part, name));
                 self.modified = modified;
-                let p = &mut self.c.progress;
-                p.file_name = name;
-                p.file_size = size;
                 p.file_bytes = offset;
-                p.resumed_at = resume.then_some(offset);
-                p.file_started = Instant::now();
-                Some(offset as u32)
+                p.resumed_at = (offset > 0).then_some(offset);
+                Answer::At(offset as u32)
             }
             Err(e) => {
-                self.fail(format!("creating {} in {}: {e}", part.display(), self.dir.display()));
-                None
+                log::warn!("skipping {name}: cannot save it in {}: {e}", self.dir.display());
+                self.skipped.push((name, why(&e)));
+                Answer::Skip
             }
         }
     }
@@ -299,21 +432,22 @@ impl Download {
     fn close_file(&mut self, complete: bool) -> Option<PathBuf> {
         let (mut f, part, name) = self.file.take()?;
         if let Err(e) = f.flush() {
-            self.fail(format!("writing {}: {e}", part.display()));
+            self.fail(failed_on(&e, "writing", Path::new(&name)));
             return None;
         }
+        // (Closing it lets it go for another download.)
         drop(f);
         if !complete {
             return None;
         }
-        let _ = fs::remove_file(self.dir.join(format!("{name}{PARTIAL_INFO_SUFFIX}")));
+        let _ = fs::remove_file(info_path(&part));
         match unique_path(&self.dir, &name).and_then(|dest| fs::rename(&part, &dest).map(|()| dest)) {
             Ok(dest) => {
                 set_date(&dest, self.modified.map(u64::from));
                 Some(dest)
             }
             Err(e) => {
-                self.fail(format!("saving {name}: {e}"));
+                self.fail(failed_on(&e, "saving", Path::new(&name)));
                 None
             }
         }
@@ -338,7 +472,8 @@ impl Download {
                         None => Ok(()),
                     };
                     if let Err(e) = written {
-                        self.fail(format!("writing {}: {e}", self.c.progress.file_name));
+                        let name = self.c.progress.file_name.clone();
+                        self.fail(failed_on(&e, "writing", Path::new(&name)));
                         continue;
                     }
                     self.c.progress.file_bytes += n as u64;
@@ -350,7 +485,7 @@ impl Download {
                     let name = info.name.to_vec();
                     let size = info.size.map(|s| u64::from(s.get()));
                     let modified = info.modified;
-                    self.accept = self.open(&name, size, modified);
+                    self.answer = Some(self.open(&name, size, modified));
                 }
                 Action::Event(Event::FileCompleted) => {
                     let path = self.close_file(true);
@@ -359,23 +494,32 @@ impl Download {
                 }
                 Action::Event(Event::SessionCompleted) => {
                     self.close();
-                    self.c.outcome.get_or_insert(Outcome::Completed(self.saved.clone()));
+                    let outcome = if self.skipped.is_empty() {
+                        Outcome::Completed(self.saved.clone())
+                    } else {
+                        Outcome::Skipped { done: self.saved.clone(), skipped: self.skipped.clone() }
+                    };
+                    self.c.outcome.get_or_insert(outcome);
                 }
                 Action::Event(Event::Aborted) => {
                     self.close();
                     self.c.aborted();
                 }
                 Action::Idle => {
-                    if let Some(offset) = self.accept {
-                        match self.rx.accept_file_at(offset) {
+                    if let Some(answer) = self.answer {
+                        let told = match answer {
+                            Answer::At(offset) => self.rx.accept_file_at(offset),
+                            Answer::Skip => self.rx.skip_file(),
+                        };
+                        match told {
                             Ok(()) => {
-                                self.accept = None;
+                                self.answer = None;
                                 continue;
                             }
                             // Outgoing bytes first.
                             Err(zmodem2::Error::Backpressure) => {}
                             Err(e) => {
-                                self.accept = None;
+                                self.answer = None;
                                 self.fail(format!("starting {}: {e}", self.c.progress.file_name));
                             }
                         }
@@ -424,6 +568,8 @@ pub struct Upload {
     sent: Vec<PathBuf>,
     /// Files the BBS declined.
     refused: Vec<PathBuf>,
+    /// Files that could not be read here, and why: passed over.
+    unreadable: Vec<(String, String)>,
     /// Start the next file (or finish) once the outgoing buffer drains.
     advance: bool,
     finishing: bool,
@@ -438,22 +584,35 @@ pub struct Upload {
 }
 
 impl Upload {
+    /// Send `paths`. One that cannot be sent (gone, a folder, too big) is
+    /// passed over and the rest go, as with SyncTERM; none at all is an error.
     pub fn new(paths: Vec<PathBuf>) -> Result<Upload> {
         if paths.is_empty() {
             bail!("no files to upload");
         }
-        for p in &paths {
-            check_upload(p)?;
+        let (mut queue, mut unreadable, mut first_error) = (VecDeque::new(), Vec::new(), None);
+        for p in paths {
+            match check_upload(&p) {
+                Ok(()) => queue.push_back(p),
+                Err(e) => {
+                    unreadable.push((short_name(&p), why_not_sent(&e)));
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        if let (true, Some(e)) = (queue.is_empty(), first_error) {
+            return Err(e);
         }
         let mut tx = Box::new(Sender::new().map_err(|e| anyhow::anyhow!("{e}"))?);
         tx.set_streaming_window(usize::MAX);
         let mut up = Upload {
             tx,
-            queue: paths.into(),
+            queue,
             file: None,
             read_to: 0,
             sent: Vec::new(),
             refused: Vec::new(),
+            unreadable,
             advance: false,
             finishing: false,
             buf: Vec::new(),
@@ -489,31 +648,37 @@ impl Upload {
         self.tx.abort();
     }
 
+    /// Announce the next file that can be read (one that cannot is passed
+    /// over, as SyncTERM's `zmodem_upload` does), or finish.
     fn start_next(&mut self) {
-        let Some(path) = self.queue.pop_front() else {
-            self.finishing = true;
-            if let Err(e) = self.tx.finish() {
-                self.fail(format!("finishing upload: {e}"));
+        let (path, f, meta) = loop {
+            let Some(path) = self.queue.pop_front() else {
+                self.finishing = true;
+                if let Err(e) = self.tx.finish() {
+                    self.fail(format!("finishing upload: {e}"));
+                }
+                return;
+            };
+            self.c.progress.files_queued = self.queue.len();
+            match File::open(&path).and_then(|f| f.metadata().map(|m| (f, m))) {
+                Ok((f, meta)) => break (path, f, meta),
+                Err(e) => {
+                    log::warn!("not sending {}: {e}", path.display());
+                    self.unreadable.push((short_name(&path), why(&e)));
+                }
             }
-            return;
         };
-        self.c.progress.files_queued = self.queue.len();
-        let opened = File::open(&path).and_then(|f| f.metadata().map(|m| (f, m)));
-        let (f, meta) = match opened {
-            Ok(v) => v,
-            Err(e) => return self.fail(format!("opening {}: {e}", path.display())),
-        };
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+        let name = wire_name(&path);
         let size = meta.len();
-        let mut info = FileInfo::new(name.as_bytes(), Some(Position::new(size as u32)));
+        let mut info = FileInfo::new(&name, Some(Position::new(size as u32)));
         if let Some(t) = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()) {
             info = info.with_modified(t.as_secs() as u32);
         }
         if let Err(e) = self.tx.start_file(info) {
-            return self.fail(format!("starting {name}: {e}"));
+            return self.fail(format!("starting {}: {e}", String::from_utf8_lossy(&name)));
         }
         let p = &mut self.c.progress;
-        p.file_name = name;
+        p.file_name = String::from_utf8_lossy(&name).into_owned();
         p.file_size = Some(size);
         p.file_bytes = 0;
         p.file_started = Instant::now();
@@ -589,7 +754,11 @@ impl Upload {
                     self.advance = true;
                 }
                 Action::Event(Event::SessionCompleted) => {
-                    let outcome = if self.refused.is_empty() {
+                    let outcome = if !self.unreadable.is_empty() {
+                        let mut skipped = self.unreadable.clone();
+                        skipped.extend(self.refused.iter().map(|p| (short_name(p), "the BBS did not take it".into())));
+                        Outcome::Skipped { done: self.sent.clone(), skipped }
+                    } else if self.refused.is_empty() {
                         Outcome::Completed(self.sent.clone())
                     } else {
                         Outcome::Refused { sent: self.sent.clone(), refused: self.refused.clone() }
@@ -624,15 +793,41 @@ impl Upload {
     }
 }
 
+/// A file that can be sent: one that is there, a file, and not too big.
+/// Why not says why first, and the name, not the whole path.
 pub(crate) fn check_upload(p: &Path) -> Result<()> {
-    let meta = fs::metadata(p).with_context(|| format!("{}", p.display()))?;
+    let meta = fs::metadata(p).map_err(|e| anyhow::anyhow!("{}", failed_on(&e, "reading", p)))?;
     if !meta.is_file() {
-        bail!("{} is not a file", p.display());
+        bail!("not a file: {}", short_name(p));
     }
     if meta.len() > MAX_FILE_SIZE {
-        bail!("{} is larger than the 4 GiB limit", p.display());
+        bail!("larger than the 4 GiB limit: {}", short_name(p));
     }
     Ok(())
+}
+
+/// Why [`check_upload`] passed a file over, without its name (said beside).
+fn why_not_sent(e: &anyhow::Error) -> String {
+    let s = e.to_string();
+    match s.split_once([',', ':']) {
+        Some((reason, _)) => reason.to_string(),
+        None => s,
+    }
+}
+
+/// A file's name as it goes to the BBS: its own bytes, as `sz` sends them
+/// (on Unix a name need not be UTF-8: an old archive's Latin-1, say).
+pub(crate) fn wire_name(path: &Path) -> Vec<u8> {
+    let Some(name) = path.file_name() else { return b"file".to_vec() };
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_string_lossy().into_owned().into_bytes()
+    }
 }
 
 pub enum Transfer {
@@ -842,11 +1037,21 @@ impl Transfer {
     }
 }
 
+/// The longest name a download is saved under, in bytes: what every disk
+/// takes (255: ext4, APFS; NTFS counts UTF-16, never more), less what is
+/// added while it comes (" (9999).part.info").
+pub const MAX_NAME_BYTES: usize = 255 - " (9999).part.info".len();
+/// An ending longer than this is not taken for a file type: a name cut
+/// short keeps its ending only when it is one.
+const MAX_EXTENSION_BYTES: usize = 16;
+
 /// Reduce a file name from the wire to a safe base name: no directories, no
 /// control characters, never empty, "." or "..", none of the names Windows
 /// keeps for devices (CON, NUL, COM1...), no dot or space at the end, and
-/// not too long for any system. A name that is not UTF-8 is a BBS's own
-/// code page, CP437 (so two names do not fall together as `?`).
+/// not too long for any system (see [`MAX_NAME_BYTES`]; a long one loses
+/// the end of its stem, and keeps its file type). A name that is not
+/// UTF-8 is a BBS's own code page, CP437 (so two names do not fall
+/// together as `?`).
 pub fn sanitize_file_name(wire: &[u8]) -> String {
     let s = match std::str::from_utf8(wire) {
         Ok(s) => s.to_string(),
@@ -856,7 +1061,6 @@ pub fn sanitize_file_name(wire: &[u8]) -> String {
     let cleaned: String = base
         .chars()
         .map(|c| if c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
-        .take(200)
         .collect();
     let cleaned = cleaned.trim().trim_start_matches('.').trim_end_matches(['.', ' ']).to_string();
     if cleaned.is_empty() {
@@ -868,7 +1072,26 @@ pub fn sanitize_file_name(wire: &[u8]) -> String {
             && (stem.starts_with("COM") || stem.starts_with("LPT"))
             && stem.as_bytes()[3].is_ascii_digit()
             && stem.as_bytes()[3] != b'0';
-    if device { format!("_{cleaned}") } else { cleaned }
+    let name = if device { format!("_{cleaned}") } else { cleaned };
+    shorten_name(&name, MAX_NAME_BYTES)
+}
+
+/// `name` in no more than `max` bytes: the end of its stem goes, and its
+/// file type (a short ending) stays, as the desktop shortens a name.
+fn shorten_name(name: &str, max: usize) -> String {
+    if name.len() <= max {
+        return name.to_string();
+    }
+    let ext = match name.rfind('.') {
+        Some(i) if i > 0 && name.len() - i <= MAX_EXTENSION_BYTES && name.len() - i < max => &name[i..],
+        _ => "",
+    };
+    let mut cut = max - ext.len();
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let stem = name[..cut].trim_end_matches(['.', ' ']);
+    format!("{stem}{ext}")
 }
 
 /// A file being downloaded: written as `name.part` until it is whole,
@@ -894,9 +1117,9 @@ impl PartFile {
         self.out.write_all(data)
     }
 
-    /// Where it is being written.
-    pub(crate) fn path(&self) -> &Path {
-        &self.part
+    /// The file's own name (not its `.part`'s).
+    pub(crate) fn name(&self) -> &Path {
+        Path::new(&self.name)
     }
 
     /// The name it will be kept under once whole, as things stand now.
@@ -1119,6 +1342,209 @@ mod tests {
         assert_eq!(fs::read(dst.join("empty.txt")).unwrap(), b"");
     }
 
+    /// An upload and a download in memory, a step at a time.
+    struct Wire {
+        up: Transfer,
+        down: Transfer,
+        to_down: Vec<u8>,
+        to_up: Vec<u8>,
+    }
+
+    impl Wire {
+        fn new(mut up: Transfer, down: Transfer) -> Wire {
+            let mut to_down = Vec::new();
+            up.feed(&[], &mut to_down);
+            Wire { up, down, to_down, to_up: Vec::new() }
+        }
+
+        fn step(&mut self) {
+            let data = std::mem::take(&mut self.to_down);
+            self.down.feed(&data, &mut self.to_up);
+            let data = std::mem::take(&mut self.to_up);
+            self.up.feed(&data, &mut self.to_down);
+        }
+
+        fn done(&self) -> bool {
+            self.up.is_finished() && self.down.is_finished()
+        }
+
+        /// Both sides' outcomes, once both have finished.
+        fn finish(mut self) -> (Outcome, Outcome) {
+            for _ in 0..100_000 {
+                if self.done() {
+                    return (self.up.finish().0, self.down.finish().0);
+                }
+                self.step();
+            }
+            panic!("transfer did not finish");
+        }
+    }
+
+    fn noise(len: u32, seed: u32) -> Vec<u8> {
+        (0..len).map(|i| (i.wrapping_mul(2_654_435_761).wrapping_add(seed) >> 13) as u8).collect()
+    }
+
+    /// Two calls (tabs) bringing a file of the same name at once each write
+    /// their own `.part`: both are saved whole, neither over the other.
+    /// From two BBSes; and from one, the same file (two nodes), where the
+    /// second must not take the first's `.part` for one of its own to resume.
+    #[test]
+    fn two_downloads_of_one_name_at_once_keep_both() {
+        for (case, origin_b) in [("two-bbses", "b"), ("one-bbs", "a")] {
+            let (src_a, src_b) = (temp_dir(&format!("both-{case}-a")), temp_dir(&format!("both-{case}-b")));
+            let dst = temp_dir(&format!("both-{case}-dst"));
+            let data_a = noise(2_000_000, 1);
+            let data_b = if origin_b == "a" { data_a.clone() } else { noise(2_000_000, 7) };
+            fs::write(src_a.join("big.bin"), &data_a).unwrap();
+            fs::write(src_b.join("big.bin"), &data_b).unwrap();
+            let when = UNIX_EPOCH + Duration::from_secs(760_000_000);
+            for src in [&src_a, &src_b] {
+                File::options().write(true).open(src.join("big.bin")).unwrap().set_modified(when).unwrap();
+            }
+            let call = |src: &Path, origin: &str| {
+                let up = Transfer::Upload(Upload::new(vec![src.join("big.bin")]).unwrap());
+                Wire::new(up, Transfer::Download(Download::new(dst.clone()).unwrap().with_origin(origin)))
+            };
+            // The first call is part of the way through when the second starts.
+            let mut a = call(&src_a, "a");
+            for _ in 0..5 {
+                a.step();
+            }
+            let got = a.down.progress().file_bytes;
+            assert!(got > 0 && got < 2_000_000, "{case}: {got}");
+            let (_, down_b) = call(&src_b, origin_b).finish();
+            let (_, down_a) = a.finish();
+            assert_eq!(down_b, Outcome::Completed(vec![dst.join("big.bin")]), "{case}");
+            assert_eq!(down_a, Outcome::Completed(vec![dst.join("big (1).bin")]), "{case}");
+            assert!(fs::read(dst.join("big.bin")).unwrap() == data_b, "{case}: the second call's file");
+            assert!(fs::read(dst.join("big (1).bin")).unwrap() == data_a, "{case}: the first call's file");
+            let mut left: Vec<String> =
+                fs::read_dir(&dst).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            left.sort();
+            assert_eq!(left, ["big (1).bin", "big.bin"], "{case}");
+        }
+    }
+
+    /// A file that cannot be saved here (the folder cannot be written, say)
+    /// is skipped (ZSKIP) and the batch goes on, as SyncTERM's does; the
+    /// sender is told, so the BBS is not left waiting in `sz`.
+    #[test]
+    fn a_file_that_cannot_be_saved_is_skipped_and_the_batch_goes_on() {
+        let src = temp_dir("skip-src");
+        let dst = temp_dir("skip-dst");
+        // Where the folder would be, a file: nothing can be saved "in" it.
+        let blocked = src.join("not-a-folder");
+        fs::write(&blocked, b"a file").unwrap();
+        let files: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"].iter().map(|n| src.join(n)).collect();
+        for (i, f) in files.iter().enumerate() {
+            fs::write(f, vec![b'a' + i as u8; 3000 + i * 1000]).unwrap();
+        }
+        let up = Transfer::Upload(Upload::new(files.clone()).unwrap());
+        let mut w = Wire::new(up, Transfer::Download(Download::new(dst.clone()).unwrap()));
+        for _ in 0..100_000 {
+            if w.done() {
+                break;
+            }
+            // While b.txt is announced, the folder cannot be written.
+            let Transfer::Download(d) = &mut w.down else { unreachable!() };
+            d.dir = if w.up.progress().file_name == "b.txt" { blocked.clone() } else { dst.clone() };
+            w.step();
+        }
+        let (up, down) = w.finish();
+        assert_eq!(
+            up,
+            Outcome::Refused { sent: vec![files[0].clone(), files[2].clone()], refused: vec![files[1].clone()] }
+        );
+        let Outcome::Skipped { done, skipped } = down else { panic!("{down:?}") };
+        assert_eq!(done, vec![dst.join("a.txt"), dst.join("c.txt")]);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].0, "b.txt");
+        assert!(!skipped[0].1.is_empty() && !skipped[0].1.contains("os error"), "{skipped:?}");
+        assert_eq!(fs::read(dst.join("c.txt")).unwrap(), vec![b'c'; 5000]);
+    }
+
+    /// Nothing can be saved at all: every file is skipped, and the session
+    /// still ends as a session does (ZFIN), with nothing saved.
+    #[test]
+    fn a_batch_that_cannot_be_saved_ends_cleanly() {
+        let src = temp_dir("skipall-src");
+        let blocked = src.join("not-a-folder");
+        fs::write(&blocked, b"a file").unwrap();
+        let files: Vec<PathBuf> = ["one.zip", "two.zip"].iter().map(|n| src.join(n)).collect();
+        for f in &files {
+            fs::write(f, vec![b'z'; 2000]).unwrap();
+        }
+        let up = Transfer::Upload(Upload::new(files.clone()).unwrap());
+        let (up, down) = Wire::new(up, Transfer::Download(Download::new(blocked).unwrap())).finish();
+        assert_eq!(up, Outcome::Refused { sent: vec![], refused: files });
+        let Outcome::Skipped { done, skipped } = down else { panic!("{down:?}") };
+        assert!(done.is_empty());
+        let names: Vec<&str> = skipped.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["one.zip", "two.zip"]);
+    }
+
+    /// An upload passes over a file it cannot read (gone since it was
+    /// chosen, unreadable) and sends the rest, as SyncTERM does; and says so.
+    #[test]
+    fn an_upload_passes_over_a_file_it_cannot_read() {
+        let src = temp_dir("unread-src");
+        let dst = temp_dir("unread-dst");
+        let files: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"].iter().map(|n| src.join(n)).collect();
+        for f in &files {
+            fs::write(f, b"some text").unwrap();
+        }
+        let never = src.join("never.txt");
+        let up = Upload::new(vec![files[0].clone(), never, files[1].clone(), files[2].clone()]).unwrap();
+        // b.txt goes after it was chosen.
+        fs::remove_file(&files[1]).unwrap();
+        let (up, down) =
+            Wire::new(Transfer::Upload(up), Transfer::Download(Download::new(dst.clone()).unwrap())).finish();
+        assert_eq!(down, Outcome::Completed(vec![dst.join("a.txt"), dst.join("c.txt")]));
+        let Outcome::Skipped { done, skipped } = up else { panic!("{up:?}") };
+        assert_eq!(done, vec![files[0].clone(), files[2].clone()]);
+        let names: Vec<&str> = skipped.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["never.txt", "b.txt"]);
+        // Nothing at all to send is an error, said reason first.
+        let Err(e) = Upload::new(vec![src.join("never.txt")]) else { panic!("nothing to send") };
+        assert!(e.to_string().ends_with(", reading never.txt"), "{e}");
+    }
+
+    /// A long name is cut by its bytes, not its letters, to what every disk
+    /// takes with ".part.info" and a copy's number added; and keeps its file
+    /// type. Such a name saves.
+    #[test]
+    fn long_names_are_cut_by_bytes_and_keep_their_type() {
+        let ls = format!("{}.bin", "L".repeat(246));
+        let name = sanitize_file_name(ls.as_bytes());
+        assert_eq!(name, format!("{}.bin", "L".repeat(MAX_NAME_BYTES - 4)));
+        let accents = format!("{}.txt", "\u{e9}".repeat(200));
+        let name = sanitize_file_name(accents.as_bytes());
+        assert!(name.len() <= MAX_NAME_BYTES && name.ends_with(".txt"), "{} bytes: {name}", name.len());
+        assert!(name.starts_with("\u{e9}\u{e9}"));
+        // A long ending is not a file type.
+        assert_eq!(sanitize_file_name(format!("a.{}", "x".repeat(300)).as_bytes()).len(), MAX_NAME_BYTES);
+        // CP437 box drawing, three bytes each in UTF-8.
+        let boxes = [0xCDu8; 250];
+        let name = sanitize_file_name(&boxes);
+        assert!(name.len() <= MAX_NAME_BYTES && name.chars().all(|c| c == '\u{2550}'), "{name}");
+        // Twice, so the second is a copy: both save. (Not on Windows,
+        // whose paths here may pass its old 260-character limit.)
+        if cfg!(windows) {
+            return;
+        }
+        let src = temp_dir("longname-src");
+        let dst = temp_dir("longname-dst");
+        fs::write(src.join(&ls), b"long").unwrap();
+        for _ in 0..2 {
+            let up = Transfer::Upload(Upload::new(vec![src.join(&ls)]).unwrap());
+            let (_, down) = Wire::new(up, Transfer::Download(Download::new(dst.clone()).unwrap())).finish();
+            assert!(matches!(down, Outcome::Completed(ref f) if f.len() == 1), "{down:?}");
+        }
+        let short = format!("{}.bin", "L".repeat(MAX_NAME_BYTES - 4));
+        assert_eq!(fs::read(dst.join(&short)).unwrap(), b"long");
+        assert_eq!(fs::read(dst.join(format!("{} (1).bin", "L".repeat(MAX_NAME_BYTES - 4)))).unwrap(), b"long");
+    }
+
     #[test]
     fn cancel_sends_abort() {
         let dst = temp_dir("cancel");
@@ -1173,7 +1599,7 @@ mod tests {
         assert_eq!(sanitize_file_name(b"game."), "game");
         // A CP437 name keeps its letters.
         assert_eq!(sanitize_file_name(b"caf\x82.zip"), "caf\u{e9}.zip");
-        assert_eq!(sanitize_file_name(&[b'x'; 300]).len(), 200);
+        assert_eq!(sanitize_file_name(&[b'x'; 300]).len(), MAX_NAME_BYTES);
     }
 
     /// A ZMODEM hex header: its type and four bytes (a position, or flags).

@@ -75,18 +75,25 @@ async fn run_tls(host: &str, port: u16, pins: PathBuf, emitter: Emitter) -> Resu
     emitter.emit(NetEvent::Connected(Writer::new(WriterKind::Task(tx), queue.clone())));
     let (mut read, write) = tokio::io::split(tls);
     // Writing in a task of its own, so a slow BBS does not stop the reading.
-    let mut writing = tokio::spawn(tls_writer(write, rx, queue));
+    let mut writing = tokio::spawn(tls_writer(write, rx, queue.clone()));
     let mut buf = vec![0u8; 16 * 1024];
+    let inbound = &queue.inbound;
     let result = loop {
+        // No further ahead of the terminal than the limit.
+        let full = inbound.full();
         tokio::select! {
-            n = read.read(&mut buf) => match n {
+            n = read.read(&mut buf), if !full => match n {
                 Ok(0) => break Ok(()),
-                Ok(n) => emitter.emit(NetEvent::Data(buf[..n].to_vec())),
+                Ok(n) => {
+                    inbound.read(n);
+                    emitter.emit(NetEvent::Data(buf[..n].to_vec()));
+                }
                 // Many servers close without TLS's close_notify, or with a
                 // reset: an end, not a failure.
                 Err(e) if is_hang_up(&e) => break Ok(()),
                 Err(e) => break Err(e).context("reading"),
             },
+            () = inbound.some_taken(), if full => {}
             done = &mut writing => break done.unwrap_or(Ok(())),
         }
     };

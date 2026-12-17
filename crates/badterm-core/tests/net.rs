@@ -30,6 +30,9 @@ use common::*;
 struct Bbs {
     failed: usize,
     keys_seen: Arc<AtomicUsize>,
+    /// After its welcome, this many bytes as fast as SSH takes them, then
+    /// "THE END" at the top of the screen.
+    flood: usize,
 }
 
 impl server::Server for Bbs {
@@ -78,6 +81,18 @@ impl server::Handler for Bbs {
     async fn shell_request(&mut self, ch: ChannelId, s: &mut ServerSession) -> Result<(), Self::Error> {
         s.channel_success(ch)?;
         s.data(ch, b"Welcome\r\n".to_vec())?;
+        if self.flood > 0 {
+            let handle = s.handle();
+            let flood = self.flood;
+            tokio::spawn(async move {
+                for _ in 0..flood.div_ceil(32 * 1024) {
+                    if handle.data(ch, vec![b'x'; 32 * 1024]).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = handle.data(ch, b"\x1b[2J\x1b[HTHE END".to_vec()).await;
+            });
+        }
         Ok(())
     }
 }
@@ -135,6 +150,27 @@ fn run_for(
         }
     }
     false
+}
+
+/// A fast line over SSH (a shell printing a big file): the call reads no
+/// further ahead of what the terminal has taken than a limit, and SSH's own
+/// window holds the server back; all of it still comes, once taken.
+#[test]
+fn a_fast_ssh_line_is_read_no_further_ahead_than_is_taken() {
+    let port = start(Bbs { flood: 4_000_000, ..Bbs::default() }, Preferred::default());
+    let (mut s, rx) = dial(ssh(port), config("net-ssh-flood"));
+    let mut ev = Vec::new();
+    assert!(run_for(&mut s, &rx, &mut ev, 8000, |s, _| row(s, 0) == "Welcome"), "{:?}", s.error);
+    // Nothing is taken for a second.
+    thread::sleep(Duration::from_secs(1));
+    let waiting: Vec<NetEvent> = rx.try_iter().collect();
+    let ahead: usize = waiting.iter().map(|e| if let NetEvent::Data(d) = e { d.len() } else { 0 }).sum();
+    assert!(ahead > 0 && ahead <= 512 * 1024, "{ahead} bytes read and not taken");
+    for e in waiting {
+        s.handle(e);
+    }
+    assert!(run_for(&mut s, &rx, &mut ev, 20_000, |s, _| row(s, 0) == "THE END"));
+    s.hang_up();
 }
 
 /// Three keys in the key folder and the right password stored: the

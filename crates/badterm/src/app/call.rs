@@ -469,6 +469,30 @@ impl App {
                 let also = if sent.is_empty() { String::new() } else { format!("; {} uploaded", sent.len()) };
                 format!("The BBS did not take {} (it may have it already){also}", names.join(", "))
             }
+            (Outcome::Skipped { done, skipped }, direction) => {
+                let download = direction == Some(Direction::Download);
+                // Why first: a notice is read a page at a time.
+                let why = skipped.first().map_or("", |(_, why)| why.as_str());
+                let names: Vec<&str> = skipped.iter().take(3).map(|(name, _)| name.as_str()).collect();
+                let more = match skipped.len() {
+                    n if n > 3 => format!(" and {} more", n - 3),
+                    _ => String::new(),
+                };
+                // Where, last: what to do about it is often the folder.
+                let verb = if download { "could not save" } else { "could not send" };
+                let place = match tab.filter(|_| download) {
+                    Some(tab) => format!(" in {}", tab.session.download_dir().display()),
+                    None => String::new(),
+                };
+                let rest = match (done.len(), download) {
+                    (0, _) => String::new(),
+                    (1, true) => format!("; downloaded {}", done[0].display()),
+                    (n, true) => format!("; {n} downloaded"),
+                    (1, false) => "; 1 uploaded".into(),
+                    (n, false) => format!("; {n} uploaded"),
+                };
+                format!("{why}: {verb} {}{more}{place}{rest}", names.join(", "))
+            }
             (Outcome::Cancelled, _) => "Transfer cancelled".into(),
             (Outcome::Failed(why), _) => format!("Transfer failed: {why}"),
         }

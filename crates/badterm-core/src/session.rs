@@ -126,6 +126,9 @@ pub struct Session {
     /// Baud rate emulation: received data waiting to be shown, how many
     /// bytes may go now, and when that was worked out.
     paced: VecDeque<u8>,
+    /// Bytes read for what waits in `paced`, not yet said to be taken (see
+    /// [`Writer::taken`]): the line is held back to the emulated rate.
+    paced_owed: usize,
     pace_credit: f64,
     pace_at: Instant,
     /// How far into a DECSCS sequence the data shown so far is.
@@ -193,6 +196,7 @@ impl Session {
             login,
             quiet_since: None,
             paced: VecDeque::new(),
+            paced_owed: 0,
             pace_credit: 0.0,
             pace_at: Instant::now(),
             speed_watch: SpeedWatch::default(),
@@ -263,6 +267,7 @@ impl Session {
     }
 
     fn receive(&mut self, bytes: &[u8]) {
+        let read = bytes.len();
         let data = match &mut self.telnet {
             Some(t) => {
                 let (mut data, mut reply) = (Vec::with_capacity(bytes.len()), Vec::new());
@@ -278,11 +283,13 @@ impl Session {
         if self.term.speed == 0 || self.transfer.is_some() && self.paced.is_empty() {
             self.show_now(data);
             self.quiet_since = Some(Instant::now());
+            self.taken(read);
         } else {
             if self.paced.is_empty() {
                 self.pace_at = Instant::now();
             }
             self.paced.extend(data);
+            self.paced_owed += read;
             self.pump();
         }
     }
@@ -302,6 +309,15 @@ impl Session {
             }
         }
         self.process(data);
+    }
+
+    /// `n` bytes read have been taken: the connection reads on (it reads no
+    /// further ahead than a limit, so a fast line is held back rather than
+    /// piling up here).
+    fn taken(&self, n: usize) {
+        if let Some(w) = &self.writer {
+            w.taken(n);
+        }
     }
 
     /// Whether received data is waiting for baud rate emulation: call
@@ -353,6 +369,10 @@ impl Session {
                 self.show_now(rest);
             }
         }
+        // The line goes on at the emulated rate.
+        let owed = if self.paced.is_empty() { self.paced_owed } else { n.min(self.paced_owed) };
+        self.paced_owed -= owed;
+        self.taken(owed);
         if self.paced.is_empty() {
             self.pace_credit = 0.0;
         }
@@ -484,7 +504,9 @@ impl Session {
         scan.extend_from_slice(&data);
         if let Some(i) = transfer::find(&scan, transfer::ZRQINIT) {
             self.show(&scan[already_shown.min(i)..i]);
-            match Download::new(self.config.download_dir.clone()).map(|d| d.with_origin(&self.entry.system_id())) {
+            let started = Download::new(self.config.download_dir.clone())
+                .map(|d| d.with_origin(&self.entry.system_id()).answering_sender());
+            match started {
                 Ok(d) => {
                     self.transfer = Some(Transfer::Download(d));
                     self.began_transfer();
@@ -674,8 +696,8 @@ impl Session {
             sky.load(mode, &data);
         }
         let trailer = match (zmodem_download, &outcome) {
-            (Some(true), Outcome::Completed(_)) => Some(TrailerFilter::new()),
-            (Some(false), Outcome::Completed(_)) => Some(TrailerFilter::line_end()),
+            (Some(true), Outcome::Completed(_) | Outcome::Skipped { .. }) => Some(TrailerFilter::new()),
+            (Some(false), Outcome::Completed(_) | Outcome::Skipped { .. }) => Some(TrailerFilter::line_end()),
             _ => None,
         };
         self.events.push(SessionEvent::TransferFinished(outcome));
@@ -732,7 +754,15 @@ impl Session {
             }
             return Ok(());
         }
-        let up = Upload::new(paths)?;
+        let up = match Upload::new(paths) {
+            Ok(up) => up,
+            Err(e) => {
+                // Nothing can be sent: the BBS's receiver, if it is
+                // waiting, is told so, not left to wait.
+                self.decline_upload();
+                return Err(e);
+            }
+        };
         // Replay what the BBS sent while waiting (its ZRINIT), if anything;
         // if nothing on the BBS asked, start its receiver.
         let (up, waiting) = match self.upload_wait.take() {

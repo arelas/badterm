@@ -695,3 +695,70 @@ fn a_dropped_ymodem_download_stays_a_part() {
     assert!(!downloads.join("GAME.ZIP").exists(), "a cut-off download under the file's own name");
     assert!(downloads.join("GAME.ZIP.part").exists());
 }
+
+/// Files that cannot be saved here (the download folder cannot be made:
+/// a file has its name) are skipped, as SyncTERM skips them, and `sz` goes
+/// on to the end of its batch: the BBS is back at its menu, not stuck in
+/// `sz` waiting for an answer it threw away.
+#[test]
+fn a_download_that_cannot_be_saved_is_skipped_and_sz_ends() {
+    let Some(sz) = lrzsz("sz") else { return };
+    let src = temp_dir("lrz-nosave-src");
+    let (one, _) = test_file(&src, "mid.bin", 60_000);
+    let (two, _) = test_file(&src, "small.txt", 3_000);
+    let mut cmd = Command::new(sz);
+    cmd.arg(&one).arg(&two);
+    let (listener, port) = listen();
+    let server = bbs(listener, cmd, b"", b"\r\nBack at the menu");
+    let (mut session, rx, downloads) = connect(port, "lrz-nosave");
+    std::fs::create_dir_all(downloads.parent().unwrap()).unwrap();
+    std::fs::write(&downloads, b"not a folder").unwrap();
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, ev| {
+        finished(ev).is_some() && (0..6).any(|y| row(s, y).contains("menu"))
+    });
+    let Some(Outcome::Skipped { done, skipped }) = finished(&events) else { panic!("{events:?}") };
+    assert!(done.is_empty());
+    let names: Vec<&str> = skipped.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["mid.bin", "small.txt"]);
+    assert_eq!(server.join().unwrap(), Some(0), "sz did not end its batch");
+    for l in screen_text(&session) {
+        assert!(!l.contains("mid.bin") && !l.contains("**"), "the ZFILE shown as text: {l:?}");
+    }
+}
+
+/// A file in an upload batch that cannot be read is passed over, and the
+/// rest go, as with SyncTERM. (Unix: a file made unreadable by its mode.)
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_in_an_upload_batch_is_passed_over() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(rz) = lrzsz("rz") else { return };
+    let inbox = temp_dir("lrz-unread-inbox");
+    let local = temp_dir("lrz-unread-local");
+    let (a, a_data) = test_file(&local, "a.txt", 4_000);
+    let (b, _) = test_file(&local, "b.txt", 5_000);
+    let (c, c_data) = test_file(&local, "c.txt", 6_000);
+    std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&b).is_ok() {
+        eprintln!("skipping: b.txt is readable by this user (root?)");
+        return;
+    }
+    let mut cmd = Command::new(rz);
+    cmd.current_dir(&inbox);
+    let (listener, port) = listen();
+    let server = bbs(listener, cmd, b"", b"\r\nThanks!");
+    let (mut session, rx, _) = connect(port, "lrz-unread");
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |_, ev| ev.contains(&SessionEvent::UploadRequested));
+    session.start_upload(vec![a.clone(), b.clone(), c.clone()]).unwrap();
+    pump_until(&mut session, &rx, &mut events, |_, ev| finished(ev).is_some());
+    let Some(Outcome::Skipped { done, skipped }) = finished(&events) else { panic!("{events:?}") };
+    assert_eq!(done, &vec![a, c]);
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].0, "b.txt");
+    assert_eq!(server.join().unwrap(), Some(0), "rz failed");
+    assert_eq!(std::fs::read(inbox.join("a.txt")).unwrap(), a_data);
+    assert_eq!(std::fs::read(inbox.join("c.txt")).unwrap(), c_data);
+    assert!(!inbox.join("b.txt").exists());
+}

@@ -371,7 +371,7 @@ impl XyReceive {
         }
         self.c.progress.file_bytes += data.len() as u64;
         match &mut self.file {
-            Some(f) => f.write_all(&data).map_err(|e| format!("writing {}: {e}", f.path().display())),
+            Some(f) => f.write_all(&data).map_err(|e| transfer::failed_on(&e, "writing", f.name())),
             None => Ok(()),
         }
     }
@@ -416,10 +416,12 @@ impl XyReceive {
         }
         self.c.progress.file_bytes += last.len() as u64;
         if let Some(mut f) = self.file.take() {
-            let shown = f.path().display().to_string();
+            let shown = f.name().to_path_buf();
             let modified = self.modified.take();
-            let path =
-                f.write_all(&last).and_then(|()| f.finish(modified)).map_err(|e| format!("writing {shown}: {e}"))?;
+            let path = f
+                .write_all(&last)
+                .and_then(|()| f.finish(modified))
+                .map_err(|e| transfer::failed_on(&e, "writing", &shown))?;
             self.saved.push(path);
         }
         self.c.progress.files_done += 1;
@@ -537,7 +539,7 @@ impl XySend {
     fn next_file(&mut self) -> Result<bool, String> {
         let Some(path) = self.queue.pop_front() else { return Ok(false) };
         self.c.progress.files_queued = self.queue.len();
-        let f = File::open(&path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+        let f = File::open(&path).map_err(|e| transfer::failed_on(&e, "opening", &path))?;
         self.size = f.metadata().map(|m| m.len()).unwrap_or(0);
         self.sent_bytes = 0;
         let p = &mut self.c.progress;
@@ -552,7 +554,7 @@ impl XySend {
     /// YMODEM's block 0: name, size, modification time.
     fn header(&self) -> Vec<u8> {
         let (f, path) = self.file.as_ref().expect("a file is open");
-        let mut data = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into_bytes();
+        let mut data = transfer::wire_name(path);
         data.push(0);
         let mtime = f
             .metadata()
@@ -582,11 +584,11 @@ impl XySend {
             match f.read(&mut data[n..]) {
                 Ok(0) => break,
                 Ok(k) => n += k,
-                Err(e) => return Err(format!("reading {}: {e}", path.display())),
+                Err(e) => return Err(transfer::failed_on(&e, "reading", path)),
             }
         }
         if n == 0 {
-            return Err(format!("{} got shorter while sending", path.display()));
+            return Err(format!("{} got shorter while sending", transfer::short_name(path)));
         }
         data[n..].fill(SUB);
         self.sent_bytes += n as u64;
