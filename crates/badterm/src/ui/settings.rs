@@ -332,6 +332,16 @@ impl SettingsUi {
                         }
                         _ if value.is_empty() => Action::None,
                         I_IMPORT => Action::Import(PathBuf::from(value)),
+                        // Import would refuse it, and the scheme list never
+                        // shows it: saved, it would be lost.
+                        _ if theme::is_builtin(&value) => {
+                            self.mode = Mode::Message(format!(
+                                "\"{value}\" is the name of a built-in scheme, so a theme cannot have it. \
+                                 The colors were not saved: choose Save as a theme... again and give them a name \
+                                 of their own."
+                            ));
+                            Action::None
+                        }
                         _ => Action::Export(value),
                     }
                 }
@@ -1060,6 +1070,12 @@ mod tests {
         ui.handle_key_test(Key::Char('a'), &mut s);
         assert_eq!(ui.handle_key_test(Key::Enter, &mut s), Action::Import(downloads.join("a.toml")));
         std::fs::remove_dir_all(&downloads).unwrap();
+        // A built-in scheme's name is refused, as Import refuses it: the
+        // scheme list would never show the theme.
+        ui.mode = Mode::Prompt(I_EXPORT, TextField::new("midnight ", 60));
+        assert_eq!(ui.handle_key_test(Key::Enter, &mut s), Action::None);
+        assert!(matches!(&ui.mode, Mode::Message(m) if m.contains("built-in")));
+        ui.handle_key_test(Key::Escape, &mut s);
         ui.show_message("Imported".into());
         ui.draw(&mut screen, &s, None, None);
         assert_eq!(ui.handle_key_test(Key::Char('x'), &mut s), Action::None);

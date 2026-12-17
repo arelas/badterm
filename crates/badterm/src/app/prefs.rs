@@ -54,7 +54,7 @@ impl App {
     pub(super) fn import_theme(&mut self, path: &std::path::Path) -> Result<(String, PathBuf)> {
         let path = ui::expand_home(&path.to_string_lossy());
         let file = ThemeFile::load(&path)?;
-        if theme::SCHEMES.iter().any(|(n, _)| n.eq_ignore_ascii_case(&file.name)) {
+        if theme::is_builtin(&file.name) {
             anyhow::bail!("\"{}\" is the name of a built-in scheme", file.name);
         }
         let dest = self.paths.themes.join(theme::file_name(&file.name));

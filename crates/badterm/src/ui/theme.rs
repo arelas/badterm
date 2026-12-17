@@ -689,7 +689,7 @@ pub fn user_themes(dir: &Path) -> Vec<(String, Theme)> {
     let mut out: Vec<(String, Theme)> = Vec::new();
     for p in paths {
         match ThemeFile::load(&p) {
-            Ok(f) if SCHEMES.iter().any(|(n, _)| n.eq_ignore_ascii_case(&f.name)) => {
+            Ok(f) if is_builtin(&f.name) => {
                 log::warn!("{}: {} is a built-in scheme's name", p.display(), f.name);
             }
             Ok(f) => out.push((f.name, f.colors)),
@@ -697,6 +697,11 @@ pub fn user_themes(dir: &Path) -> Vec<(String, Theme)> {
         }
     }
     out
+}
+
+/// Whether `name` is a built-in scheme's (which no theme may have).
+pub fn is_builtin(name: &str) -> bool {
+    SCHEMES.iter().any(|(n, _)| n.eq_ignore_ascii_case(name.trim()))
 }
 
 /// A file name for a theme called `name`.
