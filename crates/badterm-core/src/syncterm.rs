@@ -77,8 +77,10 @@ pub struct SyncTerm {
     pub audio_ops: Vec<crate::audio::AudioOp>,
     /// `A;Wait`: read nothing more from the BBS until then.
     pub hold: Option<std::time::Instant>,
-    /// The files this call has stored or used: never dropped to make room,
-    /// as the BBS has been told they are here.
+    /// The files the BBS has been told are here, this call: stored, used or
+    /// listed by `C;L`. Never dropped to make room, as a BBS that has been
+    /// told does not send them again (Synchronet lists its sounds once a
+    /// call and from then on only plays them).
     touched: std::collections::HashSet<String>,
     /// The most the cache may hold, in bytes: 0 for [`MAX_CACHE`].
     pub(crate) limit: u64,
@@ -793,9 +795,11 @@ impl SyncTerm {
     }
 
     /// `C;L[;pattern]`: the cached files and their MD5 sums. Each by its
-    /// own name, without its folders, as SyncTERM answers. Listing a file is
-    /// not using it, and its sum is worked out again only if it changed.
-    fn list(&self, pattern: &str, replies: &mut Vec<u8>) {
+    /// own name, without its folders, as SyncTERM answers. Listing a file
+    /// is not using it (it is no fresher for the next call's room), but the
+    /// BBS has been told it is here: this call keeps it. Its sum is worked
+    /// out again only if it changed.
+    fn list(&mut self, pattern: &str, replies: &mut Vec<u8>) {
         let mut out = b"\x1b_SyncTERM:C;L\n".to_vec();
         if let Some(dir) = &self.cache_dir {
             let mut files: Vec<_> =
@@ -817,6 +821,7 @@ impl SyncTerm {
                 };
                 let leaf = name.rsplit('/').next().unwrap_or(&name);
                 out.extend_from_slice(format!("{leaf}\t{sum}\n").as_bytes());
+                self.touched.insert(name);
             }
             if changed {
                 records.sums.retain(|n, _| dir.join(n).is_file());
@@ -1149,7 +1154,8 @@ mod tests {
     }
 
     /// A full cache makes room by dropping what was used longest ago, and
-    /// never a file this call has stored or used; an empty file always fits.
+    /// never a file this call has stored, used or listed; an empty file
+    /// always fits.
     #[test]
     fn a_full_cache_makes_room() {
         let (dir, mut old) = scratch("room");
@@ -1168,22 +1174,25 @@ mod tests {
             n.sort();
             n
         };
-        // Listing a file is not using it.
-        apc(&mut st, &mut s, "SyncTERM:C;L;a");
+        // A file listed has been told to the BBS, which will not send it
+        // again (Synchronet lists its sounds once a call, then only plays
+        // them): this call keeps it, and the stalest of the rest goes.
+        let listed = apc(&mut st, &mut s, "SyncTERM:C;L;a");
+        assert!(String::from_utf8_lossy(&listed).contains("a\t"));
         store(&mut st, &mut s, "d", &[2; 300]);
-        assert_eq!(names(), ["b", "c", "d"]);
-        // Playing one is: c stays, b goes.
+        assert_eq!(names(), ["a", "c", "d"]);
+        // Listed is not used: it is no fresher for the next call's room.
+        assert_eq!(Records::load(&dir).used.get("a"), Some(&100));
+        // Playing one keeps it too: c stays, and with nothing left that this
+        // call has not told, a new file is refused, nothing dropped.
         apc(&mut st, &mut s, "SyncTERM:C;LoadPBM;c");
         store(&mut st, &mut s, "e", &[2; 300]);
-        assert_eq!(names(), ["c", "d", "e"]);
-        // Nothing left that this call has not used: refused, nothing dropped.
-        store(&mut st, &mut s, "f", &[3; 200]);
-        assert_eq!(names(), ["c", "d", "e"]);
+        assert_eq!(names(), ["a", "c", "d"]);
         // An empty store frees a file's room, however full.
         store(&mut st, &mut s, "d", b"");
         assert_eq!(std::fs::metadata(dir.join("d")).unwrap().len(), 0);
         store(&mut st, &mut s, "f", &[3; 200]);
-        assert_eq!(names(), ["c", "d", "e", "f"]);
+        assert_eq!(names(), ["a", "c", "d", "f"]);
         // BadTerm's own files are not counted.
         std::fs::create_dir_all(dir.join("RIP")).unwrap();
         std::fs::write(dir.join("RIP/big.icn"), [0; 900]).unwrap();
