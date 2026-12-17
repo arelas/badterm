@@ -394,7 +394,7 @@ fn draw_row(page: &[u8; COLS], reveal: bool) -> ([Cell; COLS], bool) {
         if double {
             f |= flags::DOUBLE_TOP;
         }
-        cells[x] = Cell { ch, fg: color(fg), bg: color(bg), flags: f, tile: 0 };
+        cells[x] = Cell { ch, fg: color(fg), bg: color(bg), flags: f, tile: 0, link: 0 };
         if is_code(b) {
             // After: from the next cell on.
             match b {

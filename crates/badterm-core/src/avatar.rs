@@ -141,7 +141,14 @@ fn attr_cell(s: &Screen, attr: u8) -> Cell {
     if attr & 0x80 != 0 {
         flags_ |= flags::BLINK;
     }
-    Cell { ch: b' ', fg: Color::Pc(attr & 0x0F), bg: Color::Pc((attr >> 4) & 0x07), flags: flags_, tile: 0 }
+    Cell {
+        ch: b' ',
+        fg: Color::Pc(attr & 0x0F),
+        bg: Color::Pc((attr >> 4) & 0x07),
+        flags: flags_,
+        tile: 0,
+        link: s.pen.link,
+    }
 }
 
 fn set_attr(s: &mut Screen, attr: u8) {
@@ -181,7 +188,7 @@ fn fill(s: &mut Screen, area: Area, cell: Cell) {
 /// that open up in the current color. 0 lines clears the area.
 fn scroll_area(s: &mut Screen, area: Area, n: usize, up: bool) {
     let a = area.clip(s);
-    let blank = Cell { ch: b' ', ..s.pen };
+    let blank = Cell { ch: b' ', link: 0, ..s.pen };
     let n = if n == 0 { a.h } else { n.min(a.h) };
     let rows: Vec<Vec<Cell>> = (a.y..a.y + a.h).map(|y| s.row(y)[a.x..a.x + a.w].to_vec()).collect();
     for i in 0..a.h {

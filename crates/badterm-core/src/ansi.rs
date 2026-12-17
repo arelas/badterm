@@ -867,6 +867,7 @@ impl Terminal {
             "0" | "2" => self.events.push(TermEvent::Title(rest.to_string())),
             "4" => self.set_palette(rest),
             "104" => self.reset_palette(rest),
+            "8" => self.hyperlink(rest),
             _ => log::debug!("unhandled OSC {code}"),
         }
     }
@@ -900,6 +901,19 @@ impl Terminal {
             self.dcs = dcs;
             self.dcs.clear();
         }
+    }
+
+    /// `OSC 8 ; params ; uri`: the text that follows is a link to `uri`, or
+    /// with none it ends. Only the web's (http, https, ftp, ftps), as CTerm
+    /// takes them: the link is the BBS's to say and the user's computer opens
+    /// it.
+    fn hyperlink(&mut self, rest: &str) {
+        let uri = rest.split_once(';').map_or("", |(_, uri)| uri);
+        let web = ["http://", "https://", "ftp://", "ftps://"]
+            .iter()
+            .any(|s| uri.len() > s.len() && uri.get(..s.len()).is_some_and(|p| p.eq_ignore_ascii_case(s)));
+        let plain = uri.len() <= 2048 && !uri.chars().any(|c| c.is_whitespace() || c.is_control());
+        self.screen.set_link((web && plain).then_some(uri));
     }
 
     /// `OSC 4 ; index ; color [; index ; color ...]`, where a color is
@@ -1178,10 +1192,10 @@ impl Terminal {
                 let (w, h) = self.screen.cell_px();
                 format!("\x1b[=3;{h};{w}n")
             }
-            // No last column flag, no OSC 8 links.
+            // No last column flag; OSC 8 links.
             4 => "\x1b[=4;0n".to_string(),
             5 => "\x1b[=5;0n".to_string(),
-            6 => "\x1b[=6;0n".to_string(),
+            6 => "\x1b[=6;1n".to_string(),
             // Audio: the channels playing.
             7 => self.syncterm.audio.report(self.params.get(1).map(|&c| c as usize)),
             _ => return,
@@ -1242,7 +1256,8 @@ impl Terminal {
         while i < self.params.len() {
             let p = self.params[i];
             match p {
-                0 => *pen = Cell { ch: b' ', ..Cell::default() },
+                // (A link goes on until the BBS ends it.)
+                0 => *pen = Cell { ch: b' ', link: pen.link, ..Cell::default() },
                 1 => pen.flags = (pen.flags | flags::BOLD) & !flags::FAINT,
                 2 => pen.flags = (pen.flags | flags::FAINT) & !flags::BOLD,
                 4 => pen.flags |= flags::UNDERLINE,
@@ -1683,6 +1698,30 @@ mod tests {
         assert_eq!(t.take_replies(), b"\x1b[=2;7;25;1003;1006n");
         t.feed(b"\x1b[?1003l\x1b[?1006l");
         assert!(!t.mouse.tracking());
+    }
+
+    /// OSC 8: the BBS makes text a link; only to the web, and an erased
+    /// cell is no link. CTerm's report says it is understood.
+    #[test]
+    fn links_the_bbs_makes() {
+        let mut t = term();
+        t.feed(b"\x1b]8;;https://badterm.com/\x1b\\here\x1b[0m too\x1b]8;;\x1b\\ not ");
+        t.feed(b"\x1b]8;id=a;javascript:alert(1)\x07bad\x1b]8;;\x07 \x1b]8;;HTTP://X.ORG/\x07x");
+        let links: Vec<Option<&str>> = t.screen.row(0)[..18].iter().map(|c| t.screen.link(c.link)).collect();
+        let web = Some("https://badterm.com/");
+        assert_eq!(links[..8], [web; 8], "on and on through a change of colors");
+        assert!(links[8..17].iter().all(Option::is_none), "{links:?}");
+        assert_eq!(links[17], Some("HTTP://X.ORG/"));
+        // The same address again is the same link.
+        let first = t.screen.row(0)[0].link;
+        t.feed(b"\r\n\x1b]8;;https://badterm.com/\x07again\x1b]8;;\x07");
+        assert_eq!(t.screen.row(1)[0].link, first);
+        t.feed(b"\x1b]8;;https://badterm.com/\x07\x1b[2J");
+        assert!(t.screen.row(0).iter().all(|c| c.link == 0));
+        t.feed(b"\x1b[=6n");
+        assert_eq!(t.take_replies(), b"\x1b[=6;1n");
+        // A link costs a cell nothing.
+        assert_eq!(std::mem::size_of::<Cell>(), 24);
     }
 
     /// DECRQM, as Synchronet asks at every connect.

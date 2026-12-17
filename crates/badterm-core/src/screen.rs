@@ -48,17 +48,20 @@ pub struct Cell {
     /// Pixel graphics over the cell (sixel and the like): an ID in the
     /// screen's [`Tiles`], or 0 for none. Writing to the cell replaces it.
     pub tile: u32,
+    /// The web address the BBS made the text a link to (OSC 8): an ID in the
+    /// screen's [`Links`], or 0 for none.
+    pub link: u16,
 }
 
 impl Default for Cell {
     fn default() -> Self {
-        Cell { ch: b' ', fg: DEFAULT_FG, bg: DEFAULT_BG, flags: 0, tile: 0 }
+        Cell { ch: b' ', fg: DEFAULT_FG, bg: DEFAULT_BG, flags: 0, tile: 0, link: 0 }
     }
 }
 
 impl Cell {
     pub fn new(ch: u8, fg: Color, bg: Color) -> Self {
-        Cell { ch, fg, bg, flags: 0, tile: 0 }
+        Cell { ch, fg, bg, flags: 0, tile: 0, link: 0 }
     }
 
     /// Drawn by the front end, not the BBS: in its own colors.
@@ -258,6 +261,8 @@ pub struct Screen {
     scrollback_limit: usize,
     /// The pixel graphics cells show (see [`Cell::tile`]).
     pub tiles: Tiles,
+    /// The addresses of the links on the screen (see [`Cell::link`]).
+    links: Links,
 }
 
 impl Screen {
@@ -284,6 +289,7 @@ impl Screen {
             scrollback: VecDeque::new(),
             scrollback_limit,
             tiles: Tiles::default(),
+            links: Links::default(),
         }
     }
 
@@ -363,7 +369,31 @@ impl Screen {
     /// The cell used when erasing: a space in the current colors (ANSI.SYS
     /// and ANSI-BBS erase with the current background).
     fn blank(&self) -> Cell {
-        Cell { ch: b' ', flags: self.pen.flags & (flags::BLINK | flags::REVERSE), ..self.pen }
+        Cell { ch: b' ', flags: self.pen.flags & (flags::BLINK | flags::REVERSE), link: 0, ..self.pen }
+    }
+
+    /// Text written from now on links to `uri`, or (with none) to nothing:
+    /// OSC 8. The same address again is the same link, so that one drawn in
+    /// pieces is one.
+    pub fn set_link(&mut self, uri: Option<&str>) {
+        self.pen.link = match uri {
+            None => 0,
+            Some(uri) => {
+                if self.links.full() {
+                    let mut used = std::collections::HashSet::new();
+                    used.extend(self.cells.iter().map(|c| c.link));
+                    used.extend(self.scrollback.iter().flatten().map(|c| c.link));
+                    used.extend(self.saved.as_ref().map(|s| s.pen.link));
+                    self.links.collect(&used);
+                }
+                self.links.add(uri)
+            }
+        };
+    }
+
+    /// The address of a link (a cell's [`Cell::link`]).
+    pub fn link(&self, id: u16) -> Option<&str> {
+        self.links.get(id)
     }
 
     /// Write a glyph at the cursor and advance.
@@ -801,7 +831,8 @@ mod tests {
 
     #[test]
     fn ice_colors_resolve() {
-        let c = Cell { ch: b'A', fg: Color::Pc(1), bg: Color::Pc(4), flags: flags::BOLD | flags::BLINK, tile: 0 };
+        let c =
+            Cell { ch: b'A', fg: Color::Pc(1), bg: Color::Pc(4), flags: flags::BOLD | flags::BLINK, tile: 0, link: 0 };
         assert_eq!(c.resolve(false), (VGA[9], VGA[4], true));
         assert_eq!(c.resolve(true), (VGA[9], VGA[12], false));
     }
@@ -814,6 +845,52 @@ pub struct Tile {
     pub width: usize,
     pub height: usize,
     pub pixels: Box<[u32]>,
+}
+
+/// The most links a screen and its scrollback hold; then the oldest that no
+/// cell shows any more are forgotten.
+const MAX_LINKS: usize = 1024;
+
+/// The addresses links go to, by ID.
+#[derive(Debug, Default)]
+struct Links {
+    store: Vec<Option<String>>,
+}
+
+impl Links {
+    fn get(&self, id: u16) -> Option<&str> {
+        id.checked_sub(1).and_then(|i| self.store.get(i as usize)).and_then(|l| l.as_deref())
+    }
+
+    fn full(&self) -> bool {
+        self.store.len() >= MAX_LINKS && self.store.iter().all(Option::is_some)
+    }
+
+    fn collect(&mut self, used: &std::collections::HashSet<u16>) {
+        for (i, l) in self.store.iter_mut().enumerate() {
+            if !used.contains(&(i as u16 + 1)) {
+                *l = None;
+            }
+        }
+    }
+
+    /// The ID of `uri`'s link, new if need be; 0 if there is no room.
+    fn add(&mut self, uri: &str) -> u16 {
+        let at = |i: usize| i as u16 + 1;
+        if let Some(i) = self.store.iter().position(|l| l.as_deref() == Some(uri)) {
+            return at(i);
+        }
+        let i = match self.store.iter().position(Option::is_none) {
+            Some(i) => i,
+            None if self.store.len() < MAX_LINKS => {
+                self.store.push(None);
+                self.store.len() - 1
+            }
+            None => return 0,
+        };
+        self.store[i] = Some(uri.to_string());
+        at(i)
+    }
 }
 
 /// The tiles the screen's cells (and scrollback) show, by ID. Ones no cell
