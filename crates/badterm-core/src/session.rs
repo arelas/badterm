@@ -323,16 +323,21 @@ impl Session {
             return;
         }
         self.quiet_since = None;
+        if let Some(step) = self.login.answer(&self.prompt()) {
+            self.send_login_step(step);
+        }
+    }
+
+    /// The text left of the cursor on its line: the question the BBS is
+    /// waiting on an answer to, if it asked one.
+    pub fn prompt(&self) -> String {
         let screen = &self.term.screen;
         let (x, y) = screen.cursor();
         let row = screen.row(y);
         // A C64's or Atari's screen holds screen codes, not ASCII.
-        let prompt = match self.term.text_codepage().filter(|cp| cp.screen_codes()) {
+        match self.term.text_codepage().filter(|cp| cp.screen_codes()) {
             Some(cp) => row[..x.min(row.len())].iter().map(|c| cp.decode(c.ch)).collect(),
             None => Screen::row_text(&row[..x.min(row.len())]),
-        };
-        if let Some(step) = self.login.answer(&prompt) {
-            self.send_login_step(step);
         }
     }
 

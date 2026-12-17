@@ -541,7 +541,9 @@ Qodem's scripts did. Scripts are written in [Rhai](https://rhai.rs), kept
 in the `scripts` folder (`badterm --paths` shows where), and run either by
 naming one as an entry's **Script** (it runs once the call connects) or
 with `Alt-J` during a call (`Alt-J` again stops it). They read what the
-BBS sends as plain text, without its ANSI codes:
+BBS sends as plain text, without its ANSI codes; a script started with
+`Alt-J` at a question the BBS has already asked, such as `Login:`, sees that
+question too:
 
 ```rust
 if wait("Login:", 20) {           // seconds; false if it never came

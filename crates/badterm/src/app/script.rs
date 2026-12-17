@@ -25,7 +25,10 @@ impl App {
         };
         let name = path.file_name().map_or_else(|| "script".into(), |n| n.to_string_lossy().into_owned());
         let e = &tab.session.entry;
-        let info = CallInfo { bbs: e.name.clone(), user: e.username.clone(), password: e.password.clone() };
+        // A question already asked (Alt-J at "Login:") is the script's to
+        // answer.
+        let prompt = tab.session.prompt();
+        let info = CallInfo { bbs: e.name.clone(), user: e.username.clone(), password: e.password.clone(), prompt };
         tab.session.tap = Some(Vec::new());
         let (proxy, id) = (self.proxy.clone(), tab.id);
         tab.script = Some(Script::start(&name, source, info, move || {

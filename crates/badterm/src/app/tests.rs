@@ -872,3 +872,34 @@ fn notices_take_turns_and_are_seen_whole() {
     assert!(ui::wrap("one two", 78) == ["one two"] && ui::wrap("", 10) == [""]);
     assert_eq!(ui::wrap("abcdefghij klm", 4), ["abcd", "efgh", "ij", "klm"]);
 }
+
+/// A script run with Alt-J at a question already asked answers it: its
+/// first wait sees what is left of the cursor, as the login check does.
+#[test]
+fn a_script_run_at_the_prompt_answers_it() {
+    let mut s = Seat::new("script-at-prompt");
+    s.says("Welcome to Evening BBS\r\n\r\nLogin: ");
+    s.heard();
+    let script = s.home.join("scripts").join("login.rhai");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, "if wait(\"Login:\", 2) { send(user() + \"\\r\"); } else { send(\"missed\"); }").unwrap();
+    s.app.run_script(0, &script);
+    let until = Instant::now() + Duration::from_secs(10);
+    while s.app.tabs[0].script.is_some() && Instant::now() < until {
+        if let Ok(UserEvent::Script(id)) = s.events.recv_timeout(Duration::from_millis(100)) {
+            s.app.poll_script(id);
+        }
+    }
+    assert_eq!(String::from_utf8_lossy(&s.heard()), "caller\r");
+    // Only the question waiting: one answered already is not seen again.
+    s.says("caller\r\nPassword: ");
+    std::fs::write(&script, "if wait(\"Login:\", 1) { send(\"again\"); } else { send(\"no\"); }").unwrap();
+    s.app.run_script(0, &script);
+    let until = Instant::now() + Duration::from_secs(10);
+    while s.app.tabs[0].script.is_some() && Instant::now() < until {
+        if let Ok(UserEvent::Script(id)) = s.events.recv_timeout(Duration::from_millis(100)) {
+            s.app.poll_script(id);
+        }
+    }
+    assert_eq!(String::from_utf8_lossy(&s.heard()), "no");
+}
