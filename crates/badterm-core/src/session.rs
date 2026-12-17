@@ -248,6 +248,11 @@ impl Session {
                 self.error = err;
                 self.writer = None;
                 self.end_transfer(Some(Outcome::Failed("the connection closed".into())));
+                // The call is over: its capture is whole on the disk now,
+                // not once the finished call is cleared.
+                if let Some(c) = &mut self.capture {
+                    let _ = c.file.flush();
+                }
             }
         }
     }
@@ -471,6 +476,10 @@ impl Session {
         }
         if let Some(c) = &mut self.capture {
             c.write(data, self.term.charset());
+            // What a slowed-down screen shows after the call ended.
+            if self.state == State::Closed {
+                let _ = c.file.flush();
+            }
         }
         if let Some(t) = &mut self.tap {
             t.extend_from_slice(data);
@@ -1111,6 +1120,44 @@ mod tests {
         c.file.flush().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "Hello\n\u{2500}\u{2500} bye");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A capture is whole on the disk once the BBS hangs up, not only once
+    /// the finished call is cleared (Alt-H) or BadTerm closes; so is the
+    /// rest of a slowed-down screen shown after it.
+    #[test]
+    fn a_capture_is_on_the_disk_when_the_call_ends() {
+        let dir = std::env::temp_dir().join(format!("badterm-capture-ends-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = SessionConfig {
+            scrollback: 10,
+            known_hosts: dir.join("known"),
+            download_dir: dir.clone(),
+            ssh_agent: false,
+            ssh_key_dir: None,
+            modem: Default::default(),
+        };
+        let path = dir.join("evening.txt");
+        let mut s = Session::new(Entry::default(), 80, 25, config.clone());
+        s.start_capture(path.clone()).unwrap();
+        s.state = State::Connected;
+        s.handle(NetEvent::Data(b"Goodbye from Evening BBS\r\n".to_vec()));
+        s.handle(NetEvent::Closed(None));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "Goodbye from Evening BBS\n");
+        // At 300 baud the last words come after the line has gone.
+        let path = dir.join("slow.txt");
+        let mut s = Session::new(Entry { baud: 300, ..Entry::default() }, 80, 25, config);
+        s.start_capture(path.clone()).unwrap();
+        s.state = State::Connected;
+        s.handle(NetEvent::Data(b"NO CARRIER".to_vec()));
+        s.handle(NetEvent::Closed(None));
+        let until = Instant::now() + Duration::from_secs(5);
+        while s.pacing() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+            s.pump();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "NO CARRIER");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A C64's, an Atari's and a Russian board's text log reads as their
