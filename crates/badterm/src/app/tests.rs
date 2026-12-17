@@ -197,7 +197,7 @@ fn a_key_held_as_the_window_came_up_is_not_typed() {
     let (repeat, up) = (Press { repeat: true, ..two.clone() }, Press { down: false, ..two.clone() });
     // Held as the window came up, and repeating: nothing; up: that is told.
     assert!(!held.is_meant(&two, true));
-    assert!(!held.is_meant(&repeat, false) && !held.is_meant(&repeat, false));
+    assert!(!held.is_meant(&two, false) && !held.is_meant(&repeat, false));
     assert!(held.is_meant(&up, false));
     // Pressed again, it types; so does any other key.
     assert!(held.is_meant(&two, false) && held.is_meant(&repeat, false));

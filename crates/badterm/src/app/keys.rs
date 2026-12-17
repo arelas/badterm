@@ -48,8 +48,8 @@ pub(super) enum Front {
 
 /// The keys that were held as the window got the keyboard. X11 and Windows
 /// tell a window of those: the 2 of Win-2, which brought it up, is not for
-/// the BBS, nor are its repeats while it is still held. (That it comes up
-/// is.)
+/// the BBS, nor are its repeats while it is still held (X11 does not mark the
+/// first as one). That it comes up is.
 #[derive(Default)]
 pub(super) struct HeldBefore(Vec<winit::keyboard::PhysicalKey>);
 
@@ -59,7 +59,7 @@ impl HeldBefore {
         let held = self.0.iter().position(|&k| k == press.physical);
         match (press.down, synthetic, held) {
             (true, true, None) => self.0.push(press.physical),
-            (true, _, Some(_)) if press.repeat || synthetic => {}
+            (true, _, Some(_)) => {}
             (_, _, Some(i)) => {
                 self.0.swap_remove(i);
                 return true;
