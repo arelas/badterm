@@ -364,6 +364,30 @@ fn a_zmodem_upload_at_an_echoing_prompt_gives_up() {
     assert_eq!(asks, 10, "ZRQINITs sent");
 }
 
+/// The last thing on the screen starts an X/YMODEM upload only if it is a
+/// receiver's ask: the last letter of a word is not, and nothing is sent
+/// until the receiver asks.
+#[test]
+fn a_word_ending_in_c_is_not_a_receivers_ask() {
+    use badterm_core::transfer::XyProtocol;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let local = temp_dir("xyword-local");
+    let (file, _) = test_file(&local, "small.txt", 1_000);
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.write_all(b"Menu: ABC").unwrap();
+        bbs::collect(&mut sock, Duration::from_millis(1500))
+    });
+    let (mut session, rx) = dial(Entry { protocol: Protocol::Raw, ..telnet_entry(port) }, config("xyword"));
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| row(s, 0) == "Menu: ABC");
+    session.start_xy_upload(XyProtocol::Ymodem, vec![file]).unwrap();
+    let end = Instant::now() + Duration::from_millis(1000);
+    pump_until(&mut session, &rx, &mut events, |_, _| Instant::now() > end);
+    assert_eq!(server.join().unwrap(), b"", "sent before the receiver asked");
+}
+
 mod ssh {
     use std::sync::Arc;
 
