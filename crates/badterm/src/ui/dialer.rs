@@ -1274,8 +1274,9 @@ impl DialerUi {
             }
             Mode::ConfirmOwn(list) => {
                 let n = list.with_own_in(dir);
+                let say = if n == 1 { "says" } else { "say" };
                 let msg = format!(
-                    "{n} of its entries say where files go or what runs: captures, folders, scripts, keys, macros. \
+                    "{n} of its entries {say} where files go or what runs: captures, folders, scripts, keys, macros. \
                      Keep that? Only for a list of your own."
                 );
                 confirm_box(s, "Import", &msg, &[("N", "Leave that out"), ("Y", "Keep it")]);
@@ -1526,7 +1527,14 @@ pub fn import_message(done: &Merged, dir: &Directory, left_out: &[(String, Strin
     let groups: Vec<&str> =
         done.added.iter().filter_map(|id| dir.position(id)).map(|i| dir.entries[i].group.trim()).collect();
     if let Some(&g) = groups.first().filter(|g| !g.is_empty() && groups.iter().all(|h| h == *g)) {
-        msg.push_str(&format!(" They are in the group \"{g}\" (G)."));
+        let they = if added == 1 { "It is" } else { "They are" };
+        msg.push_str(&format!(" {they} in the group \"{g}\" (G)."));
+    }
+    // What an import of one's own list changes in those already here.
+    match done.changed.len() {
+        0 => {}
+        1 => msg.push_str(" 1 entry already here took what the list says about files, keys and scripts."),
+        n => msg.push_str(&format!(" {n} entries already here took what the list says about files, keys and scripts.")),
     }
     if dropped > 0 {
         msg.push_str(&format!(" What {dropped} of them said about files, keys and scripts was left out."));
@@ -1968,6 +1976,41 @@ mod tests {
         ui.import(&list, &mut d);
         assert!(matches!(key(&mut ui, &mut d, Key::Escape), Action::None));
         assert_eq!(d.entries.len(), 2);
+        std::fs::remove_dir_all(&files).unwrap();
+    }
+
+    /// One's own list, for a board that is here: the question and the
+    /// answer say what it does, in the singular where it is one.
+    #[test]
+    fn an_own_list_says_what_it_changed() {
+        let files = scratch("own-changed");
+        let list = files.join("mine.toml");
+        std::fs::write(
+            &list,
+            "[[entry]]\nname = \"alpha.example.org\"\nhost = \"alpha.example.org\"\nscript = \"x.rhai\"\n",
+        )
+        .unwrap();
+        let (mut ui, mut d) = (DialerUi::new(files.clone(), Rc::new(Memory::default())), dir());
+        assert!(matches!(ui.import(&list, &mut d), Action::None));
+        let mut s = Screen::new(COLS, ROWS, 0);
+        ui.draw(&mut s, &d);
+        let shown: String = (0..ROWS).map(|y| Screen::row_text(s.row(y)) + " ").collect();
+        assert!(shown.contains("1 of its entries says where files go"), "{shown}");
+        assert!(matches!(key(&mut ui, &mut d, Key::Char('y')), Action::Changed));
+        assert_eq!(d.entries[0].script, "x.rhai");
+        let Mode::Imported(msg, _) = &ui.mode else { panic!() };
+        assert_eq!(
+            msg,
+            "Imported 0 new entries (1 already present). 1 entry already here took what the list says about files, \
+             keys and scripts."
+        );
+        key(&mut ui, &mut d, Key::Enter);
+        // One new board of a list: "it is in the group".
+        let one = files.join("solo.lst");
+        std::fs::write(&one, "[Solo]\n\tAddress=solo.example\n").unwrap();
+        ui.import(&one, &mut d);
+        let Mode::Imported(msg, _) = &ui.mode else { panic!() };
+        assert_eq!(msg, "Imported 1 new entry. It is in the group \"solo\" (G).");
         std::fs::remove_dir_all(&files).unwrap();
     }
 
