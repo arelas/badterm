@@ -618,6 +618,7 @@ impl XySend {
     }
 
     pub(crate) fn pump(&mut self, out: &mut Vec<u8>) {
+        self.c.held = false;
         if self.state == SState::Start && self.file.is_none() && self.c.outcome.is_none() {
             match self.next_file() {
                 Ok(true) => {}
@@ -641,6 +642,8 @@ impl XySend {
                         }
                     }
                     if self.state == SState::Streaming {
+                        // More to go, when the line has room for it.
+                        self.c.held = true;
                         return;
                     }
                     continue;

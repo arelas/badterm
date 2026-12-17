@@ -187,10 +187,11 @@ impl Queue {
     }
 
     /// `n` queued bytes went out, or were dropped. Tells a transfer that
-    /// waits for room once half of it is free.
+    /// waits for room once half of it is free. (Sequentially consistent, as
+    /// [`Writer::wait_for_room`] is: one of the two always sees the other.)
     pub(crate) fn done(&self, n: usize) {
-        let left = self.queued.fetch_sub(n, Ordering::AcqRel).saturating_sub(n);
-        if left <= self.high_water / 2 && self.wanted.swap(false, Ordering::AcqRel) {
+        let left = self.queued.fetch_sub(n, Ordering::SeqCst).saturating_sub(n);
+        if left <= self.high_water / 2 && self.wanted.swap(false, Ordering::SeqCst) {
             self.emitter.emit(NetEvent::Sent);
         }
     }
@@ -289,11 +290,22 @@ impl Writer {
     pub fn room(&self) -> usize {
         let room = self.queue.high_water.saturating_sub(self.queued());
         if room == 0 {
-            // (Should it all go out before this is seen, the session's
-            // next tick goes on instead.)
-            self.queue.wanted.store(true, Ordering::Release);
+            self.wait_for_room();
         }
         room
+    }
+
+    /// An upload has filled the room it was given: a [`NetEvent::Sent`]
+    /// comes once half of what waits has gone, or now if it already has.
+    /// (Asking only when the room was none, before filling it, left a fast
+    /// line to empty unasked, and the upload waited for its timeout.)
+    pub fn wait_for_room(&self) {
+        self.queue.wanted.store(true, Ordering::SeqCst);
+        if self.queue.queued.load(Ordering::SeqCst) <= self.queue.high_water / 2
+            && self.queue.wanted.swap(false, Ordering::SeqCst)
+        {
+            self.queue.emitter.emit(NetEvent::Sent);
+        }
     }
 
     /// Drop what is queued and not yet sent: a cancelled transfer's data,

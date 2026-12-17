@@ -106,6 +106,9 @@ pub(crate) struct Common {
     pub(crate) room: usize,
     /// Bytes put out that the line has not sent yet.
     pub(crate) unsent: u64,
+    /// A sender stopped at the room, with more to put out: it goes on when
+    /// the line has sent some (see [`Transfer::held`]).
+    pub(crate) held: bool,
     /// The line took more of what is sent since the last tick.
     flowed: bool,
     /// CANs in a row so far, across reads.
@@ -123,6 +126,7 @@ impl Common {
             cancelled: false,
             room: DEFAULT_ROOM,
             unsent: 0,
+            held: false,
             flowed: false,
             cans: 0,
         }
@@ -511,6 +515,7 @@ impl Upload {
     }
 
     fn pump(&mut self, out: &mut Vec<u8>) {
+        self.c.held = false;
         loop {
             match self.tx.poll() {
                 Action::WriteWire(b) => {
@@ -522,6 +527,7 @@ impl Upload {
                     // No more than the line has room for: the rest goes as
                     // it drains, so a cancel is not stuck behind the file.
                     if out.len() >= self.c.room {
+                        self.c.held = true;
                         break;
                     }
                     let offset = u64::from(offset.get());
@@ -665,6 +671,18 @@ impl Transfer {
         self.pump(out);
     }
 
+    /// Whether the sender stopped at the line's room with more to send:
+    /// the caller asks the line to say when it has room again
+    /// ([`crate::transport::Writer::wait_for_room`]), then calls
+    /// [`Transfer::resume`].
+    pub fn held(&self) -> bool {
+        match self {
+            Transfer::Upload(u) => u.c.held,
+            Transfer::XyUpload(u) => u.c.held,
+            _ => false,
+        }
+    }
+
     /// Feed bytes received from the remote; bytes to send are appended to `out`.
     pub fn feed(&mut self, data: &[u8], out: &mut Vec<u8>) {
         // The BBS's cancel, for ZMODEM (X/YMODEM and Kermit hear it
@@ -707,6 +725,11 @@ impl Transfer {
             _ => {}
         }
         if !self.parts().timed_out(now) {
+            // An upload goes on as far as the line has room: should the
+            // line have emptied before anyone asked it to say so.
+            if let Transfer::Upload(_) = self {
+                self.pump(out);
+            }
             return;
         }
         let gave_up = self.parts().outcome.is_some();

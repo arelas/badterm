@@ -385,8 +385,7 @@ impl Session {
             let (room, unsent) = line(&self.writer);
             t.set_line(room, unsent);
             t.feed(&data, &mut out);
-            self.send(&out);
-            self.end_transfer(None);
+            self.send_for_transfer(&out);
             return;
         }
         if let Some(buf) = &mut self.upload_wait {
@@ -743,8 +742,7 @@ impl Session {
             let (room, unsent) = line(&self.writer);
             t.set_line(room, unsent);
             t.tick(Instant::now(), &mut out);
-            self.send(&out);
-            self.end_transfer(None);
+            self.send_for_transfer(&out);
         }
         self.check_login_prompt();
     }
@@ -756,9 +754,21 @@ impl Session {
             let (room, unsent) = line(&self.writer);
             t.set_line(room, unsent);
             t.resume(&mut out);
-            self.send(&out);
-            self.end_transfer(None);
+            self.send_for_transfer(&out);
         }
+    }
+
+    /// Send what the transfer put out. One that stopped at the line's room
+    /// hears when there is more ([`NetEvent::Sent`]); one that finished
+    /// ends.
+    fn send_for_transfer(&mut self, out: &[u8]) {
+        self.send(out);
+        if let (Some(t), Some(w)) = (&self.transfer, &self.writer)
+            && t.held()
+        {
+            w.wait_for_room();
+        }
+        self.end_transfer(None);
     }
 
     /// When [`Session::tick`] next has something to do for the terminal.

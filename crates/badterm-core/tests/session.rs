@@ -278,6 +278,44 @@ fn zmodem_upload_requested_by_bbs() {
     assert_eq!(row(&session, 0), "Begin your upload");
 }
 
+/// A YMODEM-G upload bigger than the line holds at a time goes on as the
+/// line drains, on its events alone (no tick): YMODEM-G streams, and its
+/// receiver says nothing until the end of the file.
+#[test]
+fn a_ymodem_g_upload_streams_on_the_lines_events() {
+    use badterm_core::transfer::{XyProtocol, XyReceive};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let bbs_dir = temp_dir("yg-bbs");
+    let local = temp_dir("yg-local");
+    let (file, contents) = test_file(&local, "big.zip", 1_200_000);
+
+    let dir = bbs_dir.clone();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        bbs_transfer(&mut sock, Transfer::XyDownload(XyReceive::new(XyProtocol::YmodemG, dir, None)))
+    });
+
+    let (mut session, rx) = dial(telnet_entry(port), config("yg"));
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| s.state == State::Connected);
+    session.start_xy_upload(XyProtocol::YmodemG, vec![file.clone()]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && !events.iter().any(|e| matches!(e, SessionEvent::TransferFinished(_))) {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(5)) {
+            session.handle(ev);
+        }
+        events.extend(session.take_events());
+    }
+    let shown = session.transfer().map(|t| t.progress().file_bytes);
+    assert!(
+        events.contains(&SessionEvent::TransferFinished(Outcome::Completed(vec![file]))),
+        "at {shown:?}: {events:?}"
+    );
+    assert_eq!(server.join().unwrap(), Outcome::Completed(vec![bbs_dir.join("big.zip")]));
+    assert_eq!(std::fs::read(bbs_dir.join("big.zip")).unwrap(), contents);
+}
+
 mod ssh {
     use std::sync::Arc;
 
