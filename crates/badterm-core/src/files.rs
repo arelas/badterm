@@ -514,7 +514,10 @@ mod tests {
                     for _ in 0..25 {
                         let _lock = lock(&path);
                         let n: u32 = fs::read_to_string(&path).unwrap().parse().unwrap();
-                        write_private(&path, (n + 1).to_string().as_bytes()).unwrap();
+                        // (A plain write: write_private's sync to the disk
+                        // made a hundred turns outlast the lock's patience
+                        // on a busy disk, and this is about the lock.)
+                        fs::write(&path, (n + 1).to_string()).unwrap();
                     }
                 });
             }
