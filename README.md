@@ -428,6 +428,14 @@ types characters. Hold `Alt` and type a number on the keypad for a character
 by its number, as on a PC: `Alt-176` is the light shade (with a `0` first, a
 Unicode number).
 
+**Coming from SyncTERM**, most keys are the ones you know: `Alt-X`, `Alt-H`,
+`Alt-B`, `Alt-C`, `Alt-M`, `Alt-U` and `Alt-L`. Four are Telix's and QModem's
+instead: `Alt-D` is the dialing directory, and a download is `Alt-G`; `Alt-F`
+views ANSI art, and the font is an entry's own (`E` in the directory);
+`Alt-O` is the settings, and where the BBS has the mouse, `Shift` takes it
+back to select text; `Alt-Z` is the page of keys. Settings, "Hotkeys" moves
+any of them.
+
 **On a Mac** the keys every Mac program has mean what they mean there, and
 BadTerm's commands on those letters take `Shift`:
 
@@ -560,8 +568,10 @@ notify("Logged in to " + bbs());  // on the status line, as print() is
 ```
 
 `screen()` gives the text on the screen, a line per row, and `hangup()`
-ends the call. [extras/scripts/login.rhai](extras/scripts/login.rhai) is a
-login script for most boards.
+ends the call.
+[login.rhai](https://git.badcluster.dev/arelas/badterm/src/branch/main/extras/scripts/login.rhai)
+(in the source's `extras/scripts`) is a login script for most boards: save it
+in the scripts folder and change it to suit.
 
 "Hotkeys" moves any of the `Alt` (`Cmd`) keys to another letter: choose
 one, press `Enter`, then the new letter. One that had that letter takes the
