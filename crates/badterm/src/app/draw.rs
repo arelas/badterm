@@ -246,7 +246,7 @@ impl App {
                 let sc = &session.term.screen;
                 // While text is being selected, what is selected from.
                 let mut rows: Vec<&[Cell]> = match &self.drag {
-                    Some(d) => d.rows.iter().map(Vec::as_slice).collect(),
+                    Some(d) => d.rows(),
                     None => terminal_rows(session, tab.scroll),
                 };
                 has_status = !session.entry.hide_status;
