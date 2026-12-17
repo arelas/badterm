@@ -580,10 +580,10 @@ impl App {
         let now = Instant::now();
         let mode = self.bell_mode(t);
         if due(&mut self.last_bell, now, BELL_GAP) {
-            if mode == BellMode::System {
-                crate::sound::system_bell();
-            } else if mode.sound() {
-                self.player.bell();
+            match ring(mode) {
+                Some(Ring::System) => crate::sound::system_bell(),
+                Some(Ring::Beep) => self.player.bell(),
+                None => {}
             }
         }
         if mode.visual() && on_screen && due(&mut self.last_flash, now, FLASH_GAP) {
@@ -812,6 +812,26 @@ pub(super) fn due(last: &mut Option<Instant>, now: Instant, gap: Duration) -> bo
     ready
 }
 
+/// What the bell sounds like.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Ring {
+    /// The system's own alert (Windows and macOS).
+    System,
+    /// BadTerm's beep.
+    Beep,
+}
+
+/// What a bell sounds like in `mode`, if anything: the system's alert where
+/// there is one, and BadTerm's beep where there is none (Linux), as for a
+/// setting from another system.
+pub(super) fn ring(mode: BellMode) -> Option<Ring> {
+    match mode {
+        BellMode::System if cfg!(any(windows, target_os = "macos")) => Some(Ring::System),
+        m if m.sound() => Some(Ring::Beep),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -855,5 +875,16 @@ mod tests {
         let sauce = badterm_core::sauce::split(&file).1.expect("a record");
         assert_eq!((sauce.title.as_str(), sauce.width, sauce.lines), ("A BBS", 80, 1));
         assert_eq!((sauce.cterm_font(), sauce.spacing), (25, Some(9)));
+    }
+
+    /// "The system's" bell, in a settings file or an entry from Windows or a
+    /// Mac, beeps on Linux, where the system has no alert of its own; there
+    /// it is the system's.
+    #[test]
+    fn the_systems_bell_beeps_where_there_is_none() {
+        let system = if cfg!(any(windows, target_os = "macos")) { Ring::System } else { Ring::Beep };
+        assert_eq!(ring(BellMode::System), Some(system));
+        assert_eq!([ring(BellMode::Sound), ring(BellMode::Both)], [Some(Ring::Beep); 2]);
+        assert_eq!([ring(BellMode::Visual), ring(BellMode::Off)], [None; 2]);
     }
 }
