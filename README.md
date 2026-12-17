@@ -651,9 +651,10 @@ entry's system password, the one a sysop is asked for. An SSH entry with an
 answers the BBS's own prompts the same way.
 
 A BBS called by its address (a link, the command line or `Q`) is offered a
-place in the directory when the call ends; `Ins` in the directory adds it
-during the call. "Offer to keep BBSes" in the settings turns the question
-off.
+place in the directory when the call ends: `Y` adds it and opens its form,
+for a name and the user name and password you just made there (`Esc` keeps
+it as it is). `Ins` in the directory adds it during the call. "Offer to keep
+BBSes" in the settings turns the question off.
 
 A BBS that can't be reached, or that answers and hangs up straight away
 saying it is busy, is called again every 15 seconds, up to 10 times; `Esc`
