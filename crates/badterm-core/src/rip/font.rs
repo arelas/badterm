@@ -3,7 +3,8 @@
 //! Borland's and BadTerm does not ship them; a user who has them (they
 //! came with every Borland compiler, and SyncTERM and RIPterm carry them)
 //! puts the files in BadTerm's fonts folder. Without them, text in these
-//! fonts is drawn in the 8x8 font at about their size (see [`nominal`]).
+//! fonts is drawn in the 8x8 font at about their size (see [`nominal`] and
+//! [`nominal_width`]).
 //!
 //! The reader follows icy_engine's (MIT or Apache-2.0) and Borland's
 //! format: a text header ended by 0x1A, a header giving the characters'
@@ -25,6 +26,10 @@ const FILES: [&str; 11] = [
 /// Each font's height (top of a capital to the bottom of a descender) at
 /// its own size, for drawing it in the 8x8 font when the file is missing.
 const NOMINAL_HEIGHT: [i32; 11] = [8, 31, 9, 32, 32, 37, 35, 31, 35, 55, 60];
+/// And its letters' average advance (printable ASCII) at its own size, so
+/// the 8x8 stand-in takes about the room the font would: a label stays in
+/// its button and a title on the screen.
+const NOMINAL_WIDTH: [i32; 11] = [8, 17, 6, 18, 17, 17, 16, 18, 20, 27, 28];
 
 /// The largest font file read.
 const MAX_FILE: u64 = 256 << 10;
@@ -44,6 +49,12 @@ pub fn scale(v: i32, size: usize) -> i32 {
 /// not its file is here.
 pub fn nominal(font: usize, size: usize) -> i32 {
     scale(NOMINAL_HEIGHT[font.min(10)], size).max(1)
+}
+
+/// How far a letter of font `font` moves the pen at `size`, on average,
+/// whether or not its file is here.
+pub fn nominal_width(font: usize, size: usize) -> i32 {
+    scale(NOMINAL_WIDTH[font.min(10)], size).max(1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1125,7 +1125,7 @@ impl Rip {
         match (self.font, self.stroke_font()) {
             (0, _) => text.len() as i32 * 8 * self.font_size as i32,
             (_, Some(f)) => f.width(text, self.font_size),
-            (n, None) => text.len() as i32 * font::nominal(n, self.font_size),
+            (n, None) => text.len() as i32 * font::nominal_width(n, self.font_size),
         }
     }
 
@@ -1135,20 +1135,28 @@ impl Rip {
     /// puts it.
     fn text(&mut self, text: &[u8]) {
         match (self.font, self.stroke_font()) {
-            (0, _) => self.bitmap_text(text, 8 * self.font_size as i32),
+            (0, _) => {
+                let h = 8 * self.font_size as i32;
+                self.bitmap_text(text, h, h)
+            }
             (_, Some(f)) => self.stroke_text(&f, text),
-            // Without the font's file: the 8x8 font at about its size, so
-            // a title is not three times too big.
-            (n, None) => self.bitmap_text(text, font::nominal(n, self.font_size)),
+            // Without the font's file: the 8x8 font at about its size, as
+            // high and about as wide, so a title is not three times too big
+            // and a label stays in its button.
+            (n, None) => {
+                let (w, h) = (font::nominal_width(n, self.font_size), font::nominal(n, self.font_size));
+                self.bitmap_text(text, w, h)
+            }
         }
     }
 
-    /// The 8x8 font, each character `h` pixels square.
-    fn bitmap_text(&mut self, text: &[u8], h: i32) {
-        // Glyph pixel `i` covers [i * h / 8, (i + 1) * h / 8).
-        let span = |i: i32| i * h / 8..(i + 1) * h / 8;
+    /// The 8x8 font, each character `w` pixels wide and `h` high.
+    fn bitmap_text(&mut self, text: &[u8], w: i32, h: i32) {
+        // Glyph pixel `i` covers [i * w / 8, (i + 1) * w / 8) across and
+        // [i * h / 8, (i + 1) * h / 8) down.
+        let span = |i: i32, n: i32| i * n / 8..(i + 1) * n / 8;
         let (x0, y0) = self.pos;
-        let total = text.len() as i32 * h;
+        let total = text.len() as i32 * w;
         let mut at = if self.vertical { y0 + total } else { x0 };
         for &ch in text {
             for gy in 0..8 {
@@ -1157,8 +1165,8 @@ impl Rip {
                     if bits & (0x80 >> gx) == 0 {
                         continue;
                     }
-                    for sy in span(gy) {
-                        for sx in span(gx) {
+                    for sy in span(gy, h) {
+                        for sx in span(gx, w) {
                             // Vertical text is turned a quarter left, its
                             // baseline on the left.
                             let (px, py) = if self.vertical { (x0 + sy - h, at - sx - 1) } else { (at + sx, y0 + sy) };
@@ -1167,7 +1175,7 @@ impl Rip {
                     }
                 }
             }
-            at += if self.vertical { -h } else { h };
+            at += if self.vertical { -w } else { w };
         }
         self.pos = if self.vertical { (x0 + total, y0) } else { (at, y0) };
     }
@@ -1779,6 +1787,24 @@ mod tests {
         let t = term(b"!|Y020004|@0A0AA\r\n");
         let lit = |y0: usize, y1: usize| (y0..y1).any(|y| (0..60).any(|x| px(&t, x, y) != 0));
         assert!(lit(10, 19) && !lit(19, 60));
+    }
+
+    #[test]
+    fn without_its_file_a_font_takes_about_its_own_room() {
+        // Sans Serif at size 4 is 32 high and its letters average 18 wide.
+        // Without the file, ten letters in the 8x8 font are drawn about
+        // that size: 180 wide, not 320 (each letter as wide as it is tall).
+        let t = term(b"!|Y030004|@0A0AWWWWWWWWWW\r\n");
+        let lit = |x0: usize, x1: usize, y0: usize, y1: usize| (y0..y1).any(|y| (x0..x1).any(|x| px(&t, x, y) != 0));
+        assert!(lit(10, 30, 10, 42), "nothing drawn");
+        assert!(lit(150, 190, 10, 42) && !lit(190, 400, 0, 100), "not about 180 wide");
+        assert!(!lit(0, 640, 42, 100), "taller than the font");
+        // A button's label is centred on that width, so it stays in the
+        // button: "Sample" in a 100-wide button, font 3 at size 1.
+        let t = term(b"!|Y030001|1B0000020000000F000F0807000000000000000000|1U0A0A2S1E0000<>Sample<>\r\n");
+        let lit = |x0: usize, x1: usize| (10..50).any(|y| (x0..x1).any(|x| px(&t, x, y) == 15));
+        assert!(lit(20, 80), "no label");
+        assert!(!lit(0, 10) && !lit(101, 200), "the label left its button");
     }
 
     #[test]
