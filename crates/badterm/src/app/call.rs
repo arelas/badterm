@@ -69,7 +69,8 @@ impl App {
         let t = match replace {
             Some(t) => {
                 self.stop_script(t, None);
-                // The call it had hangs up.
+                // The call it had hangs up, and its sound goes with it.
+                self.player.forget(self.tabs[t].id);
                 self.tabs[t] = tab;
                 t
             }
@@ -253,34 +254,47 @@ impl App {
         }
         self.feed_script(t);
         if closed {
-            // The music ends with the call: a BBS cannot reach a line that is
-            // down to stop what it queued, and a loop would play on for ever.
-            let tab = &mut self.tabs[t];
-            self.player.forget(tab.id);
-            if tab.login.as_ref().is_some_and(|l| l.rip) {
-                tab.login = None;
-            }
-            let was_on = tab.session.was_connected();
-            self.stop_script(t, Some("stopped, as the call ended"));
-            // A BBS called by its address, that answered: worth keeping?
-            if was_on
-                && t == self.active
-                && self.settings.offer_to_save
-                && !self.dialer_open
-                && let Some(e) = self.call_to_keep()
-            {
-                self.dialer.offer_to_save(e);
-                self.dialer_open = true;
-            }
-            self.schedule_redial(t);
-            // Off screen, the end of a call is news (a busy one that will
-            // be redialed is not yet).
-            if self.tabs[t].redial.is_none() {
-                self.call_for(t, if was_on { "disconnected" } else { "could not connect" });
+            // What the BBS sent before it hung up is shown and heard first,
+            // as in SyncTERM: a goodbye tune in the foreground plays whole,
+            // and the text after it shows, before the call is over.
+            if self.tabs[t].session.showing() {
+                self.tabs[t].ending = true;
+            } else {
+                self.call_ended(t);
             }
         }
         self.session_events(t);
         self.request_redraw();
+    }
+
+    /// Tab `t`'s call is over, and all it sent has been shown.
+    fn call_ended(&mut self, t: usize) {
+        // The music ends with the call: a BBS cannot reach a line that is
+        // down to stop what it queued, and a loop would play on for ever.
+        let tab = &mut self.tabs[t];
+        tab.ending = false;
+        self.player.forget(tab.id);
+        if tab.login.as_ref().is_some_and(|l| l.rip) {
+            tab.login = None;
+        }
+        let was_on = tab.session.was_connected();
+        self.stop_script(t, Some("stopped, as the call ended"));
+        // A BBS called by its address, that answered: worth keeping?
+        if was_on
+            && t == self.active
+            && self.settings.offer_to_save
+            && !self.dialer_open
+            && let Some(e) = self.call_to_keep()
+        {
+            self.dialer.offer_to_save(e);
+            self.dialer_open = true;
+        }
+        self.schedule_redial(t);
+        // Off screen, the end of a call is news (a busy one that will
+        // be redialed is not yet).
+        if self.tabs[t].redial.is_none() {
+            self.call_for(t, if was_on { "disconnected" } else { "could not connect" });
+        }
     }
 
     /// Dial a busy or unreachable BBS again after a while, a few times.
@@ -297,6 +311,8 @@ impl App {
     /// Make tab `t`'s waiting redial now, in the same tab.
     pub(super) fn redial_now(&mut self, t: usize) {
         let Some(r) = self.tabs.get_mut(t).and_then(|tab| tab.redial.take()) else { return };
+        // (What the call before is still playing as it ends goes with it.)
+        self.player.forget(self.tabs[t].id);
         let mut tab = self.start_call(r.entry, r.index);
         tab.redials = r.attempt;
         // Off screen, it stays there (with its mark) until it is wanted.
@@ -419,6 +435,11 @@ impl App {
                     self.attention();
                 }
             }
+        }
+        // A call that hung up while what it sent was still being shown has
+        // ended, now that it has been.
+        if self.tabs.get(t).is_some_and(|tab| tab.ending && !tab.session.showing()) {
+            self.call_ended(t);
         }
     }
 

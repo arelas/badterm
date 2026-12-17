@@ -615,6 +615,15 @@ impl Terminal {
         }
     }
 
+    /// Whether what the BBS sent is still being shown: text waiting behind
+    /// a tune in the foreground, a sound or a picture being decoded, or an
+    /// IGS or SkyPix pause. [`Terminal::poll`] lets it go in time.
+    pub fn showing(&self) -> bool {
+        self.syncterm.hold.is_some()
+            || self.igs.as_ref().is_some_and(|g| g.hold.is_some())
+            || self.skypix.as_ref().is_some_and(|s| s.hold.is_some())
+    }
+
     /// When [`Terminal::poll`] has something to do.
     pub fn next_poll(&self) -> Option<std::time::Instant> {
         let igs = self.igs.as_ref().and_then(|g| g.hold);
