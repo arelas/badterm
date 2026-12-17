@@ -1394,9 +1394,9 @@ impl Terminal {
             b'T' => s.scroll_down(n),
             b'X' => s.erase_chars(n),
             b'Z' => s.back_tab(n),
-            // CHT: on `n` tab stops.
+            // CHT: on `n` tab stops, line after line.
             b'I' => {
-                for _ in 0..n.min(s.cols()) {
+                for _ in 0..n.min(s.cols() * s.rows()) {
                     s.tab();
                 }
             }
@@ -1904,7 +1904,8 @@ mod tests {
         assert_eq!(t.take_replies(), b"\x1bP2$u9/17/25/33\x1b\\");
         // Clear them all, set two of our own.
         t.feed(b"\x1b[3g\x1b[2;4H\x1bH\x1b[2;30H\x1bH\x1b[2;1H\tX\tY\tZ");
-        assert_eq!(line(&t, 1), format!("   X{}Y{}Z", " ".repeat(25), " ".repeat(9)));
+        // With no stop left, the tab goes on to the next line, as in CTerm.
+        assert_eq!((line(&t, 1), line(&t, 2)), (format!("   X{}Y", " ".repeat(25)), "Z".to_string()));
         t.feed(b"\x1b[4 d\x1b[2$w\x1b[2;30H\x1b[g\x1b[2$w");
         assert_eq!(t.take_replies(), b"\x1bP2$u30\x1b\\\x1bP2$u\x1b\\");
         // Back along the row and up; back tab.

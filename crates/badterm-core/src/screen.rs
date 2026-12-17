@@ -620,11 +620,18 @@ impl Screen {
         self.x = self.x.saturating_sub(1);
     }
 
-    /// To the next tab stop, or the last column (where Synchronet counts a
-    /// tab past the last stop to go).
+    /// To the next tab stop; with none left on the line, to the start of
+    /// the next line, scrolling at the bottom of the region, as CTerm does
+    /// (and as DOS, which writes spaces up to the stop, ends up).
     pub fn tab(&mut self) {
         self.settle();
-        self.x = (self.x + 1..self.cols).find(|&x| self.tab_stops[x]).unwrap_or(self.cols - 1);
+        match (self.x + 1..self.cols).find(|&x| self.tab_stops[x]) {
+            Some(x) => self.x = x,
+            None => {
+                self.x = 0;
+                self.line_feed();
+            }
+        }
     }
 
     /// Back `n` tab stops (CBT), to the first column at most.
@@ -1234,6 +1241,27 @@ mod tests {
             s.line_feed();
         }
         assert_eq!(s.scrollback_len(), 0);
+    }
+
+    /// A tab with no stop left on the line goes on to the next one, as in
+    /// CTerm: from the last stop's column on, and every tab once the stops
+    /// are cleared; at the bottom it scrolls.
+    #[test]
+    fn a_tab_past_the_last_stop_goes_to_the_next_line() {
+        let mut s = Screen::new(80, 3, 10);
+        for _ in 0..9 {
+            s.tab();
+        }
+        assert_eq!(s.cursor(), (72, 0));
+        s.tab();
+        assert_eq!(s.cursor(), (0, 1));
+        s.move_to(79, 1);
+        s.tab();
+        assert_eq!(s.cursor(), (0, 2));
+        s.clear_tab_stops(true);
+        s.put(b'x');
+        s.tab();
+        assert_eq!((s.cursor(), s.scrollback_len(), text(&s, 1)), ((0, 2), 1, "x".to_string()));
     }
 
     #[test]
