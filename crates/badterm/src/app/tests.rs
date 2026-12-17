@@ -166,6 +166,17 @@ impl Seat {
 const NONE: ModifiersState = ModifiersState::empty();
 /// The modifier of the hotkeys.
 const HOT: ModifiersState = if cfg!(target_os = "macos") { ModifiersState::SUPER } else { ModifiersState::ALT };
+/// Sound and music (Alt-M; on a Mac Shift-Cmd-M, as Cmd-M is the Mac's).
+const HOT_M: ModifiersState =
+    if cfg!(target_os = "macos") { ModifiersState::SUPER.union(ModifiersState::SHIFT) } else { ModifiersState::ALT };
+/// Copy: Ctrl-Shift-C, as other terminals have it; on a Mac Cmd-C.
+fn copy_keys() -> (ModifiersState, Press) {
+    if cfg!(target_os = "macos") {
+        (ModifiersState::SUPER, ch('c'))
+    } else {
+        (ModifiersState::CONTROL | ModifiersState::SHIFT, ch('C'))
+    }
+}
 
 fn ch(c: char) -> Press {
     letter(c, crate::hotkeys::code(&c.to_uppercase().to_string()).unwrap_or(KeyCode::Quote))
@@ -523,7 +534,8 @@ fn a_drag_held_past_the_top_scrolls() {
     assert_eq!(s.copied(), lines_copied(27, 38));
     assert_eq!(s.app.scroll(), 10);
     s.has_to_paste("other");
-    s.key(ModifiersState::CONTROL | ModifiersState::SHIFT, ch('C'));
+    let (mods, c) = copy_keys();
+    s.key(mods, c);
     assert_eq!(s.copied(), lines_copied(27, 38));
     // To the top of the scrollback and no further; back below the text,
     // down to the screen, which is live again when the button is up.
@@ -1115,7 +1127,7 @@ fn a_switch_says_at_once_where_it_is() {
         Screen::row_text(app.status.row(0)).trim_end().to_string()
     };
     for _ in 0..3 {
-        s.key(HOT, ch('m'));
+        s.key(HOT_M, ch('m'));
     }
     assert_eq!(s.app.settings.music, Music::On);
     assert_eq!(bar(&mut s.app), " BBS sound and music on");
@@ -1125,7 +1137,7 @@ fn a_switch_says_at_once_where_it_is() {
     assert!(s.app.notices.is_empty());
     // A notice of another kind waits for its turn, and keeps it.
     s.app.notify("The BBS stopped waiting for the upload");
-    s.key(HOT, ch('m'));
+    s.key(HOT_M, ch('m'));
     assert_eq!(bar(&mut s.app), " BBS sound and music on, including ESC[M");
     s.app.next_notice(Instant::now() + NOTICE_READ);
     assert_eq!(bar(&mut s.app), " The BBS stopped waiting for the upload");
