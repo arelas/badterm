@@ -904,6 +904,48 @@ mod tests {
         assert!(syncterm::write(&v).starts_with(b"[Caf\x82 BBS]\n"));
     }
 
+    /// A directory exported as SyncTERM's list and imported back into itself
+    /// adds nothing: not the second of two by one name, which the list has
+    /// as "Name (2)", nor a name in letters the PC's characters lack.
+    #[test]
+    fn a_syncterm_list_comes_back_into_its_own_directory() {
+        let dir = std::env::temp_dir().join(format!("badterm-lst-back-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let board = |name: &str, address: &str| Entry { name: name.into(), ..Entry::from_address(address).unwrap() };
+        let entries = vec![
+            board("Home BBS", "telnet://home.example"),
+            board("Home BBS", "ssh://home.example"),
+            board("Home BBS", "rlogin://home.example"),
+            board("A Very Long Board Name Indeed, Over Thirty", "telnet://long.example"),
+            board("A Very Long Board Name Indeed, Over Thirty Two", "telnet://long2.example"),
+            board("\u{65e5}\u{672c}\u{8a9e} BBS", "telnet://jp.example"),
+            board("e\u{301} combining", "telnet://e.example"),
+            board("\u{c0} la carte", "telnet://a.example"),
+            board("\u{263a} Smile \u{20ac}", "telnet://smile.example"),
+            board("abc Plain", "telnet://plain.example"),
+        ];
+        let mut directory = Directory::default();
+        directory.merge(entries.clone(), true);
+        let file = dir.join("backup.lst");
+        export(&file, &directory.entries, false).unwrap();
+        let text = crate::cp437::decode(&fs::read(&file).unwrap());
+        for name in
+            ["[Home BBS (2)]", "[Home BBS (3)]", "[A Very Long Board Name Ind (2)]", "[??? BBS]", "[e? combining]"]
+        {
+            assert!(text.contains(name), "{name}: {text}");
+        }
+        let done = directory.merge(import(&file).unwrap().entries(true), true);
+        assert!(done.added.is_empty(), "{:?}", directory.entries.iter().map(|e| &e.name).collect::<Vec<_>>());
+        assert_eq!(done.present.len(), entries.len());
+        // A board of that name on another system is another board; letters
+        // the PC has are not the question marks of others.
+        let others =
+            [board("Home BBS (2)", "telnet://elsewhere.example"), board("??? Plain", "telnet://plain.example")];
+        assert_eq!(directory.merge(others.to_vec(), true).added.len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn exports_have_passwords_only_when_asked() {
         let dir = std::env::temp_dir().join(format!("badterm-export-{}", std::process::id()));

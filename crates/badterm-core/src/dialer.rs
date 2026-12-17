@@ -460,10 +460,11 @@ impl Entry {
     }
 }
 
-/// Two names of one entry: SyncTERM's list keeps the first 30 letters.
+/// Two names of one entry: one may be as SyncTERM's list has the other (the
+/// first 30 letters, in the PC's characters, and "Name (2)" for the second
+/// of two by one name).
 fn same_name(a: &str, b: &str) -> bool {
-    let (a, b) = (a.trim().to_lowercase(), b.trim().to_lowercase());
-    a == b || syncterm::short_name(&a) == syncterm::short_name(&b)
+    a.trim().to_lowercase() == b.trim().to_lowercase() || syncterm::listed_as(a, b) || syncterm::listed_as(b, a)
 }
 
 /// An entry's id from what is in it: the same in every BadTerm that reads
