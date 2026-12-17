@@ -533,8 +533,10 @@ impl DialerUi {
                     // Jump to the next entry starting with the typed character.
                     let c = c.to_ascii_lowercase();
                     let starts = |pos: usize| dir.entries[view[pos]].name.to_lowercase().starts_with(c);
+                    // From the one after the selected, round to it; none in
+                    // an empty list.
                     let sel = self.selected;
-                    if let Some(pos) = (sel + 1..n).chain(0..sel + 1).find(|&pos| starts(pos)) {
+                    if let Some(pos) = (sel + 1..n).chain(0..(sel + 1).min(n)).find(|&pos| starts(pos)) {
                         self.selected = pos;
                     }
                 }
@@ -1537,6 +1539,32 @@ mod tests {
     fn escape_closes_instead_of_quitting() {
         let (mut ui, mut d) = (DialerUi::new(PathBuf::new(), Rc::new(Memory::default())), dir());
         assert!(matches!(key(&mut ui, &mut d, Key::Escape), Action::Close));
+    }
+
+    /// A letter jumps to the next entry starting with it; with no entries,
+    /// or none shown by a find, every key does nothing (it once closed
+    /// BadTerm).
+    #[test]
+    fn a_letter_jumps_and_an_empty_list_takes_every_key() {
+        let (mut ui, mut d) = (DialerUi::new(PathBuf::new(), Rc::new(Memory::default())), dir());
+        key(&mut ui, &mut d, Key::Char('b'));
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Connect(1)));
+        // A letter no entry starts with leaves the selection where it was.
+        key(&mut ui, &mut d, Key::Char('7'));
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Connect(1)));
+
+        let mut empty = Directory::default();
+        for c in "abcdefghijklmnopqrstuvwxyz0123456789ABCDEMPUZ".chars() {
+            let mut ui = DialerUi::new(PathBuf::new(), Rc::new(Memory::default()));
+            key(&mut ui, &mut empty, Key::Char(c));
+        }
+        // A find that shows nothing.
+        let mut ui = DialerUi::new(PathBuf::new(), Rc::new(Memory::default()));
+        key(&mut ui, &mut d, Key::Char('/'));
+        typed(&mut ui, &mut d, "nothing like it");
+        key(&mut ui, &mut d, Key::Enter);
+        key(&mut ui, &mut d, Key::Char('b'));
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::None));
     }
 
     #[test]
