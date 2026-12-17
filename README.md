@@ -35,7 +35,8 @@ fonts and colors of a host terminal.
   Greek, Hebrew, Turkish, Baltic, Central and West European, Armenian,
   CP850, CP865...) for BBSes in other languages: set per directory entry,
   or by the BBS with CTerm's font selection (`CSI n ; m SP D`, including
-  the bright and blink font slots of `CSI ?31h` / `?34h`). With a
+  the bright and blink font slots of `CSI ?31h` / `?34h`; text already on
+  the screen keeps the font it was written in, as in SyncTERM). With a
   code-page font on the screen, what you type and paste is sent in that
   code page (Cyrillic as CP866 or KOI8-R, say), and text you copy comes
   out as the characters it shows
@@ -194,7 +195,9 @@ fonts and colors of a host terminal.
   disk into the `fonts` folder (`badterm --paths`); without it, the text
   is Topaz at about the font's size.
 - **Scrollback** of 10,000 lines. Screens cleared by the BBS are kept, so you can
-  scroll back through menus you've already left.
+  scroll back through menus you've already left, and so are the lines of a
+  chat or reader scrolling under a title. What you are reading stays put while
+  more comes in.
 - **Session capture** to `.ans` files (`Alt-C`), or for an entry from the
   start of each call, to a file name of your choosing (`{name}`, `{date}`
   and `{time}` are filled in). A `.txt` capture keeps only the text, as a
@@ -474,8 +477,8 @@ select (and `Shift-Ctrl` on release for ANSI). The right button pastes (Settings
 Keys, can make it do nothing), the middle one pastes the selection on Linux and
 the clipboard elsewhere, and `Ctrl-Shift-C` copies again on Windows and Linux.
 A paste goes into the text field that has the cursor, and never into a file on
-its way. A link the BBS made (OSC 8) shows where it goes in the status bar and
-opens with a click; `Ctrl`-click (`Cmd`-click) opens an address written on the
+its way. A link the BBS made (OSC 8) is dotted underneath, as in SyncTERM, shows
+where it goes in the status bar and opens with a click; `Ctrl`-click (`Cmd`-click) opens an address written on the
 screen, only the web's (`http`, `https`, `ftp`, `ftps`).
 
 On a Wayland desktop (GNOME's and KDE's usual) files cannot be dropped on the

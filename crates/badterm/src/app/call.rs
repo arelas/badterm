@@ -306,6 +306,7 @@ impl App {
     /// (a login, an upload); off screen it marks the tab and says so.
     pub(super) fn session_events(&mut self, t: usize) {
         let Some(tab) = self.tabs.get_mut(t) else { return };
+        tab.hold_view();
         let on_screen = t == self.active;
         for ev in tab.session.take_events() {
             match ev {

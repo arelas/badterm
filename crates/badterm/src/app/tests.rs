@@ -384,6 +384,12 @@ fn double_clicks_and_rectangles() {
     s.up((6, 1));
     // (Windows's clipboard has CR LF between lines.)
     assert_eq!(s.copied(), if cfg!(windows) { "two\r\ndef" } else { "two\ndef" });
+    // An address that runs over the end of a row is copied whole.
+    s.hold(ModifiersState::empty());
+    s.says("\x1b[2J\x1b[1;60Hsee https://example.com/a/very/long/path/to/the/next/row.html ok");
+    s.click(MouseButton::Left, (10, 1));
+    s.click(MouseButton::Left, (10, 1));
+    assert_eq!(s.copied(), "https://example.com/a/very/long/path/to/the/next/row.html");
 }
 
 #[test]
@@ -456,6 +462,44 @@ fn session_config(home: &std::path::Path) -> SessionConfig {
         ssh_key_dir: None,
         modem: Default::default(),
     }
+}
+
+/// On a 40-column screen the status bar still says its whole message.
+#[test]
+fn a_narrow_status_bar_says_it_all() {
+    let s = Seat::new("narrow");
+    let tab = &s.app.tabs[0];
+    let line = |notice: Option<&str>, cols| super::draw::call_status(tab, notice.map(String::from), 1, cols).0;
+    let said = line(Some("Concealed text shown"), 40);
+    assert!(said.ends_with("Concealed text shown") && said.chars().count() <= 40, "{said:?}");
+    let help = line(None, 40);
+    assert!(help.contains("Help") && help.contains("Hangup") && help.chars().count() <= 40, "{help:?}");
+    // At 80 columns, all of it, as before.
+    assert!(line(None, 80).contains(&tab.session.entry.name.chars().take(16).collect::<String>()));
+    assert!(line(None, 80).contains("Exit"));
+}
+
+/// What is being read in the scrollback stays put as the BBS sends more.
+#[test]
+fn the_scrollback_holds_still_while_more_comes() {
+    let mut s = Seat::new("hold");
+    let lines: String = (1..=60).map(|i| format!("line {i:03}\r\n")).collect();
+    s.says(&lines);
+    s.key(ModifiersState::SHIFT, named(NamedKey::PageUp, KeyCode::PageUp));
+    let top = |s: &Seat| {
+        let tab = &s.app.tabs[0];
+        let rows = super::terminal_rows(&tab.session, tab.scroll);
+        badterm_core::Screen::row_text(rows[0])
+    };
+    let before = top(&s);
+    assert!(s.app.scroll() > 0 && before.starts_with("line"), "{before:?}");
+    let more: String = (61..=68).map(|i| format!("line {i:03}\r\n")).collect();
+    s.says(&more);
+    assert_eq!(top(&s), before);
+    // Back to the live screen, it follows the BBS again.
+    s.app.tabs[0].scroll = 0;
+    s.says("line 069\r\n");
+    assert_eq!(s.app.scroll(), 0);
 }
 
 #[test]

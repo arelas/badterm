@@ -16,7 +16,7 @@ pub fn text(lines: &[&[Cell]]) -> String {
 pub fn text_in(lines: &[&[Cell]], codepage: Option<&CodePage>) -> String {
     let mut out: Vec<String> = lines
         .iter()
-        .map(|row| row.iter().map(|c| glyph(c.ch, codepage)).collect::<String>().trim_end().to_string())
+        .map(|row| row.iter().map(|c| glyph(c.ch, codepage_of(c, codepage))).collect::<String>().trim_end().to_string())
         .collect();
     while out.last().is_some_and(String::is_empty) {
         out.pop();
@@ -71,7 +71,7 @@ pub fn ansi(lines: &[&[Cell]], opts: AnsiOptions) -> Vec<u8> {
             }
             if opts.unicode {
                 let mut buf = [0; 4];
-                out.extend_from_slice(glyph(c.ch, opts.codepage).encode_utf8(&mut buf).as_bytes());
+                out.extend_from_slice(glyph(c.ch, codepage_of(c, opts.codepage)).encode_utf8(&mut buf).as_bytes());
             } else if opts.codepage.is_some_and(CodePage::screen_codes) {
                 // A C64's or Atari's screen codes, as the CP437 they look like.
                 let g = glyph(c.ch, opts.codepage);
@@ -113,6 +113,15 @@ pub fn ans_file(lines: &[&[Cell]], opts: AnsiOptions, sauce: &crate::sauce::Sauc
     let size = out.len();
     out.extend(sauce.to_bytes(size));
     out
+}
+
+/// The code page a cell reads in: its own font's, when it keeps one (the
+/// BBS has switched fonts since it was written), or the screen's.
+fn codepage_of<'a>(c: &Cell, screen: Option<&'a CodePage>) -> Option<&'a CodePage> {
+    match c.font {
+        Some(font) => crate::codepage::for_font(font),
+        None => screen,
+    }
 }
 
 /// A glyph as Unicode: in the code page, if there is one and it has a

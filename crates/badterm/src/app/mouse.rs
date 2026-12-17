@@ -437,6 +437,9 @@ impl App {
             let opts =
                 AnsiOptions { ice: session.term.screen.ice_colors, unicode: true, codepage: session.term.codepage() };
             String::from_utf8_lossy(&export::ansi(&lines, opts)).into_owned()
+        } else if let Some(url) = sel.url(&rows) {
+            // An address that runs over the end of a row, whole.
+            url
         } else {
             export::text_in(&lines, session.term.text_codepage()).trim_end_matches('\n').to_string()
         };

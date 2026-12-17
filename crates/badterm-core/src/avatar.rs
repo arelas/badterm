@@ -100,7 +100,8 @@ impl Avatar {
         self.insert = op == 0x09 || op == 0x19 && self.insert;
         let (x, y) = s.cursor();
         match op {
-            0x01 => set_attr(s, a[0]),
+            // Seven bits: blink comes from ^V^B (FSC-0025).
+            0x01 => set_attr(s, a[0] & 0x7F),
             0x02 => s.pen.flags |= flags::BLINK,
             0x03 => s.move_by(0, -1),
             0x04 => s.move_by(0, 1),
@@ -113,9 +114,10 @@ impl Avatar {
                 let area = Area::from_corners(s, top, left, bottom, right);
                 scroll_area(s, area, n, op == 0x0A);
             }
+            // Seven bits here too (FSC-0037); ^V^M's eighth turns blink on.
             0x0C => {
-                let blank = Cell { ch: b' ', ..attr_cell(s, a[0]) };
-                set_attr(s, a[0]);
+                let blank = Cell { ch: b' ', ..attr_cell(s, a[0] & 0x7F) };
+                set_attr(s, a[0] & 0x7F);
                 fill(s, Area { x, y, w: a[2] as usize, h: a[1] as usize }, blank);
             }
             0x0D => {
@@ -150,6 +152,7 @@ fn attr_cell(s: &Screen, attr: u8) -> Cell {
         flags: flags_,
         tile: 0,
         link: s.pen.link,
+        font: None,
     }
 }
 
@@ -231,6 +234,20 @@ mod tests {
         // ^L leaves cyan on black.
         let t = term(b"\x0cA");
         assert_eq!(t.screen.row(0)[0].fg, Color::Pc(3));
+    }
+
+    /// The attribute of ^V^A and ^V^L is seven bits (FSC-0025, FSC-0037):
+    /// blink comes from ^V^B, or from ^V^M's eighth bit.
+    #[test]
+    fn blink_only_from_its_own_command() {
+        use crate::screen::flags::BLINK;
+        let t = term(b"\x0c\x16\x01\x9eA\x16\x02B\x16\x0c\x9f\x01\x02");
+        let blinks: Vec<bool> = t.screen.row(0)[..5].iter().map(|c| c.flags & BLINK != 0).collect();
+        assert_eq!(blinks, [false, true, false, false, false]);
+        assert_eq!((t.screen.row(0)[0].fg, t.screen.row(0)[0].bg), (Color::Pc(14), Color::Pc(1)));
+        // ^V^M's area blinks, and so does what comes after it.
+        let t = term(b"\x0c\x16\x0d\x9c*\x01\x01\x16\x06Z");
+        assert!(t.screen.row(0)[0].flags & BLINK != 0 && t.screen.row(0)[1].flags & BLINK != 0);
     }
 
     /// Repeats inside a repeated pattern are shown, colors and all, but

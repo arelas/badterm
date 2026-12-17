@@ -936,6 +936,18 @@ impl Terminal {
     fn put_unicode(&mut self, c: char) {
         let width = crate::unicode::width(c);
         if width == 0 {
+            // An accent after a letter: the accented letter, if the PC has
+            // it; otherwise the letter as it is.
+            if crate::unicode::combining(c)
+                && let Some((glyph, false)) = self.last_glyph
+                && let Some((x, y)) = self.screen.last_written()
+                && let Some(cell) = self.screen.cell_mut(x, y).filter(|cell| cell.ch == glyph)
+                && let Some(both) = crate::unicode::compose(cp437::to_unicode(glyph), c)
+                && let Some(g) = cp437::from_unicode(both).or_else(|| crate::unicode::nearest(both))
+            {
+                cell.ch = g;
+                self.last_glyph = Some((g, false));
+            }
             return;
         }
         let glyph = cp437::from_unicode(c).or_else(|| crate::unicode::nearest(c)).unwrap_or(b'?');
@@ -993,7 +1005,9 @@ impl Terminal {
             // been (by Avatar too), as in CTerm.
             0x00..=0x1A | 0x1C..=0x1F => self.byte(b),
             b'7' => self.screen.save_cursor(),
-            b'8' => self.screen.restore_cursor(true),
+            // DECSC and DECRC: the position only, as `CSI s` and `CSI u`
+            // (CTerm), not the colors too (a VT100).
+            b'8' => self.screen.restore_cursor(),
             b'c' => {
                 self.screen.reset();
                 self.sixel_display_mode = false;
@@ -1064,7 +1078,8 @@ impl Terminal {
             "10" | "11" if rest == "?" => {
                 let c = self.screen.look.rgb(if code == "10" { DEFAULT_FG } else { DEFAULT_BG });
                 let (r, g, b) = (c >> 16, (c >> 8) & 0xFF, c & 0xFF);
-                let reply = format!("\x1b]{code};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\");
+                // Two hex digits a channel, as CTerm answers (and OSC 4).
+                let reply = format!("\x1b]{code};rgb:{r:02x}/{g:02x}/{b:02x}\x1b\\");
                 self.replies.extend_from_slice(reply.as_bytes());
             }
             _ => log::debug!("unhandled OSC {code}"),
@@ -1238,7 +1253,8 @@ impl Terminal {
                 if slot < 4 {
                     let have = font <= LAST_BUILT_IN_FONT
                         || u8::try_from(font).is_ok_and(|f| self.screen.look.loaded_font(f).is_some());
-                    if have {
+                    if have && self.screen.look.fonts[slot] != font as u8 {
+                        self.screen.keep_fonts();
                         self.screen.look.fonts[slot] = font as u8;
                     }
                     self.font_result = if have { 0 } else { 1 };
@@ -1393,9 +1409,9 @@ impl Terminal {
             b'T' => s.scroll_down(n),
             b'X' => s.erase_chars(n),
             b'Z' => s.back_tab(n),
-            // CHT: on `n` tab stops.
+            // CHT: on `n` tab stops, line after line.
             b'I' => {
-                for _ in 0..n.min(s.cols()) {
+                for _ in 0..n.min(s.cols() * s.rows()) {
                     s.tab();
                 }
             }
@@ -1442,15 +1458,17 @@ impl Terminal {
             },
             // A region that isn't top above bottom is ignored, as CTerm and
             // the VT100 do; a bottom past the screen is the screen's.
+            // DECSTBM: a region reaching past the screen is ignored, the
+            // cursor staying put, as in CTerm.
             b'r' => {
                 let rows = self.screen.rows() as u32;
-                let (top, bottom) = (self.p(0, 1), self.p(1, rows).min(rows));
-                if top < bottom {
+                let (top, bottom) = (self.p(0, 1), self.p(1, rows));
+                if top < bottom && bottom <= rows {
                     self.screen.set_scroll_region(top as usize - 1, bottom as usize - 1);
                 }
             }
             b's' => s.save_cursor(),
-            b'u' => s.restore_cursor(false),
+            b'u' => s.restore_cursor(),
             // CTerm/PabloDraw 24-bit color: CSI 0;r;g;b t (bg) / CSI 1;r;g;b t (fg).
             b't' if self.params.len() == 4 => {
                 let c = Color::Rgb(rgb(self.params[1] as u8, self.params[2] as u8, self.params[3] as u8));
@@ -1467,9 +1485,10 @@ impl Terminal {
 
     /// The DEC private modes kept here, and which are set (the mouse's, and
     /// they alone, are in [`crate::mouse`]).
-    fn dec_modes(&self) -> [(u32, bool); 9] {
+    fn dec_modes(&self) -> [(u32, bool); 10] {
         let (s, l) = (&self.screen, &self.screen.look);
         [
+            (6, s.origin),
             (7, s.autowrap),
             (25, s.cursor_visible),
             (31, l.bright_font),
@@ -1608,10 +1627,17 @@ impl Terminal {
             // CTerm: blink attribute selects bright background (iCE colors).
             // CTerm: bright and blink select fonts, and need not
             // brighten or blink.
-            31 => self.screen.look.bright_font = on,
+            // Text already written keeps its font.
+            31 | 34 => {
+                let l = &self.screen.look;
+                if on != if mode == 31 { l.bright_font } else { l.blink_font } {
+                    self.screen.keep_fonts();
+                    let l = &mut self.screen.look;
+                    if mode == 31 { l.bright_font = on } else { l.blink_font = on }
+                }
+            }
             32 => self.screen.look.bright_plain = on,
             33 => self.screen.ice_colors = on,
-            34 => self.screen.look.blink_font = on,
             35 => self.screen.look.blink_steady = on,
             _ => log::debug!("unhandled DEC mode {mode} {on}"),
         }
@@ -1816,7 +1842,7 @@ mod tests {
         assert_eq!(ask(&mut t, b"\x1b_SyncTERM:VER\x1b\\"), ver);
         assert_eq!(
             ask(&mut t, b"\x1b]10;?\x07\x1b]11;?\x1b\\"),
-            "\x1b]10;rgb:aaaa/aaaa/aaaa\x1b\\\x1b]11;rgb:0000/0000/0000\x1b\\"
+            "\x1b]10;rgb:aa/aa/aa\x1b\\\x1b]11;rgb:00/00/00\x1b\\"
         );
     }
 
@@ -1851,10 +1877,10 @@ mod tests {
         let look = t.screen.look.clone();
         let bg = |x: usize| t.screen.row(4)[x].resolve_with(false, &look).1;
         assert_eq!(bg(0), bg(5));
-        // CSI u brings back the place, not the colors; ESC 8 both.
+        // CSI u and ESC 8 bring back the place, not the colors (CTerm).
         t.feed(b"\x1b[6;1H\x1b[s\x1b[31mA\x1b[u\x1b[1CB\x1b7\x1b[32m\x1b8C");
         let row = t.screen.row(5);
-        assert_eq!((row[1].ch, row[1].fg, row[2].fg), (b'B', Color::Pc(4), Color::Pc(4)));
+        assert_eq!((row[1].ch, row[1].fg, row[2].fg), (b'B', Color::Pc(4), Color::Pc(2)));
         // A control after ESC is done, and the ESC dropped.
         t.feed(b"\x1b[8;1Habc\x1b\r\ndef");
         assert_eq!(line(&t, 8), "def");
@@ -1896,7 +1922,8 @@ mod tests {
         assert_eq!(t.take_replies(), b"\x1bP2$u9/17/25/33\x1b\\");
         // Clear them all, set two of our own.
         t.feed(b"\x1b[3g\x1b[2;4H\x1bH\x1b[2;30H\x1bH\x1b[2;1H\tX\tY\tZ");
-        assert_eq!(line(&t, 1), format!("   X{}Y{}Z", " ".repeat(25), " ".repeat(9)));
+        // With no stop left, the tab goes on to the next line, as in CTerm.
+        assert_eq!((line(&t, 1), line(&t, 2)), (format!("   X{}Y", " ".repeat(25)), "Z".to_string()));
         t.feed(b"\x1b[4 d\x1b[2$w\x1b[2;30H\x1b[g\x1b[2$w");
         assert_eq!(t.take_replies(), b"\x1bP2$u30\x1b\\\x1bP2$u\x1b\\");
         // Back along the row and up; back tab.
@@ -2167,11 +2194,27 @@ mod tests {
         assert_eq!(t.screen.wrap, Wrap::Vt);
     }
 
+    /// A region set for a taller screen than the caller's is ignored, and
+    /// the cursor stays where it was (CTerm); one that fits homes it.
+    #[test]
+    fn a_region_past_the_screen_is_ignored() {
+        let mut t = term();
+        t.feed(b"\x1b[3;20r\x1b[10;10H\x1b[1;49r\x1b[6n");
+        assert_eq!((t.take_replies(), t.screen.scroll_region()), (b"\x1b[10;10R".to_vec(), (2, 19)));
+        t.feed(b"\x1b[1;25r\x1b[6n");
+        assert_eq!((t.take_replies(), t.screen.scroll_region()), (b"\x1b[1;1R".to_vec(), (0, 24)));
+    }
+
     #[test]
     fn save_restore_cursor() {
         let mut t = term();
         t.feed(b"\x1b[5;5H\x1b[s\x1b[1;1H\x1b[uX");
         assert_eq!(t.screen.row(4)[4].ch, b'X');
+        // ESC 7 and ESC 8 are the same, the colors set since staying (CTerm):
+        // a clock drawn in yellow leaves the text after it in its color.
+        t.feed(b"\x1b[31m\x1b[3;3H\x1b7\x1b[1;70H\x1b[32m12:34\x1b8Z");
+        let z = t.screen.row(2)[2];
+        assert_eq!((z.ch, z.fg), (b'Z', Color::Pc(2)));
     }
 
     #[test]
@@ -2521,6 +2564,53 @@ mod tests {
         assert!(std::ptr::eq(a.data, b.data));
     }
 
+    /// A font selection is for what is written after it: a board can draw
+    /// its logo in CP437, a line of Russian in CP866 and go back, and
+    /// every line keeps its font on screen, in the scrollback and copied
+    /// (as SyncTERM keeps a font in each cell).
+    #[test]
+    fn text_keeps_the_font_it_was_written_in() {
+        let mut t = Terminal::new(80, 3, 10);
+        let font = |t: &Terminal, x: usize, y: usize| t.screen.look.font_for(&t.screen.row(y)[x]);
+        t.feed(b"gone\r\n");
+        t.feed(b"\xc9\xcd\xbb\r\n\x1b[0;5 D");
+        t.feed(&[0x8F, 0xE0, 0xA8, 0xA2, 0xA5, 0xE2]);
+        t.feed(b"\r\n\x1b[0;0 D\xc9\xcd\xbb");
+        assert_eq!((font(&t, 0, 0), font(&t, 0, 1), font(&t, 0, 2)), (0, 5, 0));
+        let rows: Vec<&[Cell]> = (0..3).map(|y| t.screen.row(y)).collect();
+        let box_ = "\u{2554}\u{2550}\u{2557}";
+        let text = format!("{box_}\n\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}\n{box_}\n");
+        assert_eq!(crate::export::text_in(&rows, t.text_codepage()), text);
+        // What has scrolled away since keeps its font too.
+        t.feed(b"\r\nlive\r\n\r\n\r\n\x1b[0;42 D");
+        let sb = |i: usize| t.screen.look.font_for(&t.screen.scrollback_line(t.screen.scrollback_len() - i)[0]);
+        assert_eq!((sb(1), sb(2), sb(3)), (0, 0, 5));
+        // Bright text in slot 1's font stays in it when the mode goes off.
+        t.feed(b"\x1b[1;40 D\x1b[?31h\x1b[1mB\x1b[?31l");
+        assert_eq!(font(&t, 0, 2), 40);
+        // A whole screen's font set by its system still turns it all (a
+        // C64's case): cells are given theirs only when a BBS switches.
+        let mut c64 = Terminal::new(40, 25, 0);
+        c64.feed(b"A");
+        c64.screen.look.fonts[0] = 33;
+        assert_eq!(c64.screen.look.font_for(&c64.screen.row(0)[0]), 33);
+    }
+
+    /// An accent sent after its letter (decomposed text) takes no cell: the
+    /// letter shows accented where the PC has the letter, plain where not,
+    /// and the rest of the row stays in its columns.
+    #[test]
+    fn accents_combine_with_their_letter() {
+        let mut t = term();
+        t.encoding = Encoding::Utf8;
+        t.feed("e\u{301}Xa\u{308}n\u{303}q\u{301}\u{302}|".as_bytes());
+        assert_eq!(line(&t, 0), "\u{e9}X\u{e4}\u{f1}q|");
+        assert_eq!(t.screen.cursor(), (6, 0));
+        // At the end of a row too, and after a wide character nothing moves.
+        t.feed("\x1b[1;80He\u{301}\u{4e2d}\u{301}*".as_bytes());
+        assert_eq!((t.screen.row(0)[79].ch, line(&t, 1)), (0x82, "? *".to_string()));
+    }
+
     #[test]
     fn typing_in_the_bbs_code_page() {
         let mut t = term();
@@ -2591,8 +2681,8 @@ mod tests {
         assert!(t.screen.row(0).iter().all(|c| c.link == 0));
         t.feed(b"\x1b[=6n");
         assert_eq!(t.take_replies(), b"\x1b[=6;1n");
-        // A link costs a cell nothing.
-        assert_eq!(std::mem::size_of::<Cell>(), 24);
+        // A link costs a cell nothing (the font it keeps, four bytes).
+        assert_eq!(std::mem::size_of::<Cell>(), 28);
     }
 
     /// DECRQM, as Synchronet asks at every connect.
@@ -2608,6 +2698,9 @@ mod tests {
         assert_eq!(asked(b"\x1b[?2004$p"), "\x1b[?2004;2$y");
         assert_eq!(asked(b"\x1b[?2004h\x1b[?2004$p"), "\x1b[?2004;1$y");
         assert_eq!(asked(b"\x1b[?7$p\x1b[?1049$p"), "\x1b[?7;1$y\x1b[?1049;0$y");
+        // Origin mode, as CTerm answers it (and its report of the modes set).
+        assert_eq!(asked(b"\x1b[?6$p\x1b[?6h\x1b[?6$p"), "\x1b[?6;2$y\x1b[?6;1$y");
+        assert_eq!(asked(b"\x1b[=2n"), "\x1b[=2;6;7;25;2004;1000n");
     }
 
     #[test]

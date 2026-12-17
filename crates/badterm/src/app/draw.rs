@@ -76,7 +76,6 @@ impl App {
             return ui::text(s, 0, 0, cols, &format!(" Not connected \u{2502} {help}"), fg, bg);
         };
         let notice = notice.or_else(|| self.hover.clone());
-        let (line, alt) = call_status(tab, notice, self.tabs.len());
         // With more than one call, a chip for each comes first.
         let mut x = 0;
         if self.tabs.len() > 1 {
@@ -89,6 +88,7 @@ impl App {
             ui::text(s, x, 0, 1, "\u{2502}", fg, bg);
             x += 1;
         }
+        let (line, alt) = call_status(tab, notice, self.tabs.len(), cols.saturating_sub(x));
         let a = if alt { theme.status_alt } else { theme.status };
         ui::text(s, x, 0, cols.saturating_sub(x), &line, a.fg(), a.bg());
     }
@@ -330,7 +330,8 @@ impl App {
         self.renderer.set_layout(base, cell_w, cols, frame.rows.len());
         // Steady: what blinks stays on.
         let steady = !self.settings.blinking;
-        self.renderer.draw(&frame, steady || (self.tick / 2).is_multiple_of(2), steady || self.tick.is_multiple_of(2));
+        let (text_on, cursor_on) = blink_phases(self.tick, shown_encoding);
+        self.renderer.draw(&frame, steady || text_on, steady || cursor_on);
         if self.flash_until.is_some() {
             self.renderer.flash(text_rows);
         }
@@ -450,18 +451,30 @@ fn rows_to_copy(
     }
 }
 
+/// The first of these lines that fits in `cols` cells, or the last.
+fn fitting(lines: Vec<String>, cols: usize) -> String {
+    let n = lines.len();
+    lines
+        .into_iter()
+        .enumerate()
+        .find(|(i, l)| l.chars().count() <= cols || i + 1 == n)
+        .map(|(_, l)| l)
+        .unwrap_or_default()
+}
+
 /// The status bar for a call: the line, and whether it's in the scrollback's
-/// colors. `calls` is how many are open, for which keys it suggests.
-fn call_status(tab: &Tab, notice: Option<String>, calls: usize) -> (String, bool) {
+/// colors. `calls` is how many are open, for which keys it suggests; `cols`
+/// how wide it is (a 40-column screen has room for less).
+pub(super) fn call_status(tab: &Tab, notice: Option<String>, calls: usize, cols: usize) -> (String, bool) {
     let session = &tab.session;
     let screen = &session.term.screen;
     if tab.scroll > 0 {
-        let line = format!(
-            " SCROLLBACK {}/{}  \u{2191}\u{2193} PgUp PgDn Home  Any other key returns",
-            tab.scroll,
-            screen.scrollback_len()
-        );
-        return (line, true);
+        let where_ = format!(" SCROLLBACK {}/{}", tab.scroll, screen.scrollback_len());
+        let lines = vec![
+            format!("{where_}  \u{2191}\u{2193} PgUp PgDn Home  Any other key returns"),
+            format!("{where_}  Any other key returns"),
+        ];
+        return (fitting(lines, cols), true);
     }
     let e = &session.entry;
     if let Some(t) = session.transfer() {
@@ -525,6 +538,7 @@ fn call_status(tab: &Tab, notice: Option<String>, calls: usize) -> (String, bool
             if e.baud > 0 {
                 flags.push_str(&format!(" {}bps", e.baud));
             }
+            let help = notice.is_none();
             let right = notice.unwrap_or_else(|| {
                 if calls > 1 {
                     format!("{HOTKEY}: {} Next tab {} Dir {} Hangup {} Help", key("T"), key("D"), key("H"), key("Z"))
@@ -539,14 +553,22 @@ fn call_status(tab: &Tab, notice: Option<String>, calls: usize) -> (String, bool
                     )
                 }
             });
-            format!(
-                " {} \u{2502} {:02}:{:02}:{:02}{} \u{2502} {right}",
-                truncate(&e.name, 16),
-                t / 3600,
-                t / 60 % 60,
-                t % 60,
-                flags
-            )
+            let time = format!("{:02}:{:02}:{:02}{flags}", t / 3600, t / 60 % 60, t % 60);
+            // Narrower, the name goes, then the time; a notice is said
+            // whole, and the help is cut to the keys that matter most.
+            let short = format!("{HOTKEY}: {} Help {} Hangup", key("Z"), key("H"));
+            let mut lines = vec![
+                format!(" {} \u{2502} {time} \u{2502} {right}", truncate(&e.name, 16)),
+                format!(" {time} \u{2502} {right}"),
+            ];
+            if help {
+                lines.push(format!(" {time} \u{2502} {short}"));
+            }
+            lines.push(format!(" {right}"));
+            if help {
+                lines.push(format!(" {short}"));
+            }
+            fitting(lines, cols)
         }
     };
     (line, false)
@@ -579,6 +601,26 @@ pub(super) fn bbs_graphics(session: &Session) -> Option<crate::render::Graphics<
     })
 }
 
+/// Whether blinking text and the cursor show at tick `tick`. A PC's screen
+/// blinks as a VGA (and SyncTERM) does: the cursor every 133 ms, a tick, and
+/// text every 266. The 8-bit machines' and the others' blink at half that.
+fn blink_phases(tick: u64, encoding: Option<Encoding>) -> (bool, bool) {
+    let other = matches!(
+        encoding,
+        Some(
+            Encoding::Petscii
+                | Encoding::C128
+                | Encoding::Atascii
+                | Encoding::Viewdata
+                | Encoding::Mode7
+                | Encoding::Igs
+                | Encoding::Skypix
+        )
+    );
+    let t = if other { tick / 2 } else { tick };
+    ((t / 2).is_multiple_of(2), t.is_multiple_of(2))
+}
+
 /// A failure as people read it: without the system's "(os error 111)".
 fn plain_error(err: &str) -> String {
     let mut s = err.to_string();
@@ -594,6 +636,20 @@ fn plain_error(err: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Text blinks about twice a second on a PC's screen, as on a VGA and
+    /// in SyncTERM (266 ms on, 266 off), and the cursor twice as fast.
+    #[test]
+    fn blinking_at_a_pcs_rate() {
+        let toggles = |enc: Option<Encoding>, which: fn((bool, bool)) -> bool| {
+            let ms = (0..60u64).filter(|&t| which(blink_phases(t, enc)) != which(blink_phases(t + 1, enc))).count();
+            60 * TICK.as_millis() as usize / ms
+        };
+        for enc in [None, Some(Encoding::Cp437), Some(Encoding::Utf8)] {
+            assert_eq!((toggles(enc, |p| p.0), toggles(enc, |p| p.1)), (266, 133));
+        }
+        assert_eq!((toggles(Some(Encoding::Petscii), |p| p.0), toggles(Some(Encoding::Petscii), |p| p.1)), (532, 266));
+    }
 
     /// Windows with one, two and no kept buffers all show the picture,
     /// whatever changes and whenever the whole of it is asked for.

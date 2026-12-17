@@ -51,17 +51,25 @@ pub struct Cell {
     /// The web address the BBS made the text a link to (OSC 8): an ID in the
     /// screen's [`Links`], or 0 for none.
     pub link: u16,
+    /// The CTerm font the cell keeps, whatever the slots hold later: set
+    /// on every cell on the screen and in the scrollback when the BBS
+    /// changes the fonts (`CSI SP D`, `CSI ?31h`, `CSI ?34h`), so text keeps
+    /// the font it was written in, as SyncTERM keeps a font in every cell.
+    /// `None` is drawn in the font the slots give it now: what was written
+    /// since, and a screen whose font is changed whole (a C64's case, the
+    /// entry's font).
+    pub font: Option<u8>,
 }
 
 impl Default for Cell {
     fn default() -> Self {
-        Cell { ch: b' ', fg: DEFAULT_FG, bg: DEFAULT_BG, flags: 0, tile: 0, link: 0 }
+        Cell { ch: b' ', fg: DEFAULT_FG, bg: DEFAULT_BG, flags: 0, tile: 0, link: 0, font: None }
     }
 }
 
 impl Cell {
     pub fn new(ch: u8, fg: Color, bg: Color) -> Self {
-        Cell { ch, fg, bg, flags: 0, tile: 0, link: 0 }
+        Cell { ch, fg, bg, flags: 0, tile: 0, link: 0, font: None }
     }
 
     /// Drawn by the front end, not the BBS: in its own colors.
@@ -200,8 +208,11 @@ impl Look {
         }
     }
 
-    /// The CTerm font a cell is drawn in.
+    /// The CTerm font a cell is drawn in: its own, or the slot's.
     pub fn font_for(&self, cell: &Cell) -> u8 {
+        if let Some(font) = cell.font {
+            return font;
+        }
         let bright = self.bright_font && cell.flags & flags::BOLD != 0;
         let blink = self.blink_font && cell.flags & flags::BLINK != 0;
         self.fonts[bright as usize | (blink as usize) << 1]
@@ -302,7 +313,6 @@ impl Wrap {
 struct SavedCursor {
     x: usize,
     y: usize,
-    pen: Cell,
 }
 
 pub struct Screen {
@@ -341,6 +351,12 @@ pub struct Screen {
     /// Whether a reset leaves iCE colors on: the entry's choice.
     pub base_ice: bool,
     scrollback: VecDeque<Vec<Cell>>,
+    /// How many of the scrollback's newest lines came in since the cells
+    /// were last given their fonts ([`Screen::keep_fonts`]).
+    scrollback_unkept: usize,
+    /// How many lines have gone into the scrollback, ever: a view of it
+    /// stays on the same lines as more come in.
+    scrollback_pushed: u64,
     /// Which scrollback lines show any pictures, so looking for the tiles
     /// in use skips the (many) lines of text.
     scrollback_pictured: VecDeque<bool>,
@@ -397,6 +413,8 @@ impl Screen {
             base_font: 0,
             base_ice: false,
             scrollback: VecDeque::new(),
+            scrollback_unkept: 0,
+            scrollback_pushed: 0,
             scrollback_pictured: VecDeque::new(),
             scrollback_limit,
             tiles: Tiles::default(),
@@ -455,6 +473,11 @@ impl Screen {
         self.wrap = if self.wrap_forced { Wrap::Vt } else { self.base_wrap };
         self.cursor_visible = true;
         self.ice_colors = self.base_ice;
+        // The scrollback keeps the fonts it was written in.
+        let l = &self.look;
+        if l.fonts != [self.base_font, 0, 0, 0] || l.bright_font || l.blink_font {
+            self.keep_fonts();
+        }
         // A reset keeps the fonts the BBS loaded, as CTerm does.
         let loaded = std::mem::take(&mut self.look.loaded);
         self.look = Look { loaded, ..Look::default() };
@@ -516,7 +539,6 @@ impl Screen {
                     let mut used = std::collections::HashSet::new();
                     used.extend(self.cells.iter().map(|c| c.link));
                     used.extend(self.scrollback.iter().flatten().map(|c| c.link));
-                    used.extend(self.saved.as_ref().map(|s| s.pen.link));
                     self.links.collect(&used);
                 }
                 self.links.add(uri)
@@ -547,6 +569,17 @@ impl Screen {
             } else {
                 self.pending_wrap = true;
             }
+        }
+    }
+
+    /// Where the glyph just written is, the cursor having moved on from it
+    /// (to the next row, if it was the last of one).
+    pub fn last_written(&self) -> Option<(usize, usize)> {
+        match (self.x, self.y) {
+            _ if self.pending_wrap => Some((self.x, self.y)),
+            (0, 0) => None,
+            (0, y) => Some((self.cols - 1, y - 1)),
+            (x, y) => Some((x - 1, y)),
         }
     }
 
@@ -600,11 +633,18 @@ impl Screen {
         self.x = self.x.saturating_sub(1);
     }
 
-    /// To the next tab stop, or the last column (where Synchronet counts a
-    /// tab past the last stop to go).
+    /// To the next tab stop; with none left on the line, to the start of
+    /// the next line, scrolling at the bottom of the region, as CTerm does
+    /// (and as DOS, which writes spaces up to the stop, ends up).
     pub fn tab(&mut self) {
         self.settle();
-        self.x = (self.x + 1..self.cols).find(|&x| self.tab_stops[x]).unwrap_or(self.cols - 1);
+        match (self.x + 1..self.cols).find(|&x| self.tab_stops[x]) {
+            Some(x) => self.x = x,
+            None => {
+                self.x = 0;
+                self.line_feed();
+            }
+        }
     }
 
     /// Back `n` tab stops (CBT), to the first column at most.
@@ -715,25 +755,45 @@ impl Screen {
 
     pub fn save_cursor(&mut self) {
         self.settle_document();
-        self.saved = Some(SavedCursor { x: self.x, y: self.y, pen: self.pen });
+        self.saved = Some(SavedCursor { x: self.x, y: self.y });
     }
 
-    /// Back to the saved position; with `pen`, the saved colors too.
-    /// `ESC 8` brings both back (DECRC); `CSI u` only the position, as in
-    /// ANSI.SYS and CTerm.
-    pub fn restore_cursor(&mut self, pen: bool) {
+    /// Back to the saved position (`CSI u`, `ESC 8`): the colors stay as
+    /// they are now, as in ANSI.SYS and CTerm.
+    pub fn restore_cursor(&mut self) {
         if let Some(s) = self.saved {
             self.move_to(s.x, s.y);
-            if pen {
-                self.pen = s.pen;
-            }
         }
+    }
+
+    /// Every cell keeps the font it is drawn in now, before the BBS changes
+    /// the fonts: a font selection applies to what is written after it.
+    /// (SyncTERM fixes a cell's font when it is written.)
+    pub fn keep_fonts(&mut self) {
+        let look = &self.look;
+        let keep = |c: &mut Cell| {
+            if c.font.is_none() {
+                c.font = Some(look.font_for(c));
+            }
+        };
+        self.cells.iter_mut().for_each(keep);
+        let n = self.scrollback_unkept.min(self.scrollback.len());
+        self.scrollback.iter_mut().rev().take(n).flatten().for_each(keep);
+        self.scrollback_unkept = 0;
+    }
+
+    /// How many lines have gone into the scrollback since the screen was
+    /// made (the oldest may have left it since).
+    pub fn scrollback_pushed(&self) -> u64 {
+        self.scrollback_pushed
     }
 
     fn push_scrollback(&mut self, line: Vec<Cell>) {
         if self.scrollback_limit == 0 {
             return;
         }
+        self.scrollback_pushed += 1;
+        self.scrollback_unkept += 1;
         if self.scrollback.len() >= self.scrollback_limit {
             self.scrollback.pop_front();
             self.scrollback_pictured.pop_front();
@@ -742,18 +802,15 @@ impl Screen {
         self.scrollback.push_back(line);
     }
 
-    /// Scroll the region up `n` lines. Lines leaving the top of the screen
-    /// go to scrollback, also from a region above a status line (a chat or a
-    /// message reader); a region lower down is a window, whose lines would
-    /// read badly out of their place.
+    /// Scroll the region up `n` lines. The lines leaving its top go to the
+    /// scrollback, whatever row it starts on, as in CTerm: a chat or a
+    /// message reader under a title keeps its history too.
     pub fn scroll_up(&mut self, n: usize) {
         let (top, bottom) = (self.scroll_top, self.scroll_bottom);
         let n = n.min(bottom - top + 1);
-        if top == 0 {
-            for y in 0..n {
-                let line = self.row(y).to_vec();
-                self.push_scrollback(line);
-            }
+        for y in top..top + n {
+            let line = self.row(y).to_vec();
+            self.push_scrollback(line);
         }
         let c = self.cols;
         self.cells.copy_within((top + n) * c..(bottom + 1) * c, top * c);
@@ -1047,11 +1104,15 @@ impl Screen {
         }
         let (fg, bg, _) = cell.resolve_with(self.ice_colors, &self.look);
         let row = y % th;
-        let bits = if cell.flags & flags::UNDERLINE != 0 && row == th - 1 {
+        let mut bits = if cell.flags & flags::UNDERLINE != 0 && row == th - 1 {
             0xFF
         } else {
             (self.glyphs.unwrap_or(vga_glyph_row))(&self.look, self.look.font_for(cell), cell.ch, row, th)
         };
+        // A link's dotted line, as it is drawn.
+        if cell.link != 0 && row == th - 1 {
+            bits |= 0x88;
+        }
         if bits & (0x80 >> (x % tw)) != 0 { fg } else { bg }
     }
 
@@ -1142,7 +1203,7 @@ mod tests {
         let mut s = doc();
         s.save_cursor();
         s.move_to(3, 3);
-        s.restore_cursor(true);
+        s.restore_cursor();
         s.put(b'e');
         assert_eq!(text(&s, 1), "e");
         let mut s = doc();
@@ -1190,13 +1251,40 @@ mod tests {
         assert_eq!(s.scrollback_len(), 7);
         assert_eq!(Screen::row_text(s.scrollback_line(0)), "0");
         assert_eq!(text(&s, 4), "stat");
-        // A window lower down keeps nothing.
+        // A region under a title keeps its lines as well (as CTerm does).
         s.clear_scrollback();
+        s.draw_text(0, 0, b"head", DEFAULT_FG, DEFAULT_BG);
         s.set_scroll_region(1, 3);
-        for _ in 0..5 {
+        s.move_to(0, 3);
+        for i in 0..5u8 {
+            s.carriage_return();
             s.line_feed();
+            s.put(b'a' + i);
         }
-        assert_eq!(s.scrollback_len(), 0);
+        assert_eq!(s.scrollback_len(), 5);
+        assert_eq!(Screen::row_text(s.scrollback_line(3)), "a");
+        assert_eq!((text(&s, 0), text(&s, 3)), ("head".to_string(), "e".to_string()));
+    }
+
+    /// A tab with no stop left on the line goes on to the next one, as in
+    /// CTerm: from the last stop's column on, and every tab once the stops
+    /// are cleared; at the bottom it scrolls.
+    #[test]
+    fn a_tab_past_the_last_stop_goes_to_the_next_line() {
+        let mut s = Screen::new(80, 3, 10);
+        for _ in 0..9 {
+            s.tab();
+        }
+        assert_eq!(s.cursor(), (72, 0));
+        s.tab();
+        assert_eq!(s.cursor(), (0, 1));
+        s.move_to(79, 1);
+        s.tab();
+        assert_eq!(s.cursor(), (0, 2));
+        s.clear_tab_stops(true);
+        s.put(b'x');
+        s.tab();
+        assert_eq!((s.cursor(), s.scrollback_len(), text(&s, 1)), ((0, 2), 1, "x".to_string()));
     }
 
     #[test]
@@ -1221,8 +1309,7 @@ mod tests {
 
     #[test]
     fn ice_colors_resolve() {
-        let c =
-            Cell { ch: b'A', fg: Color::Pc(1), bg: Color::Pc(4), flags: flags::BOLD | flags::BLINK, tile: 0, link: 0 };
+        let c = Cell { flags: flags::BOLD | flags::BLINK, ..Cell::new(b'A', Color::Pc(1), Color::Pc(4)) };
         assert_eq!(c.resolve(false), (VGA[9], VGA[4], true));
         assert_eq!(c.resolve(true), (VGA[9], VGA[12], false));
     }

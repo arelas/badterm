@@ -52,6 +52,9 @@ pub(super) struct Tab {
     pub(super) redial: Option<Redial>,
     /// Lines scrolled back from the live screen; 0 when live.
     pub(super) scroll: usize,
+    /// The screen's count of lines gone into its scrollback, when the view
+    /// last caught up with it ([`Tab::hold_view`]).
+    pub(super) scrolled_in: u64,
     pub(super) script: Option<Script>,
     /// Off screen, the BBS has sent something since the tab was last shown.
     pub(super) unseen: bool,
@@ -98,10 +101,24 @@ impl Tab {
             redials: 0,
             redial: None,
             scroll: 0,
+            scrolled_in: 0,
             script: None,
             unseen: false,
             attention: false,
             failure_closed: false,
+        }
+    }
+
+    /// A view of the scrollback stays on the lines it shows while the BBS
+    /// sends more, as in SyncTERM and desktop terminals: it moves back by as
+    /// many lines as went into the scrollback, as far as the scrollback goes.
+    pub(super) fn hold_view(&mut self) {
+        let sc = &self.session.term.screen;
+        let more = sc.scrollback_pushed().saturating_sub(self.scrolled_in);
+        self.scrolled_in = sc.scrollback_pushed();
+        if self.scroll > 0 {
+            self.scroll =
+                self.scroll.saturating_add(usize::try_from(more).unwrap_or(usize::MAX)).min(sc.scrollback_len());
         }
     }
 
