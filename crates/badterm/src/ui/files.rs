@@ -12,6 +12,7 @@
 //!
 //! Choosing a folder and saving can also make a new folder (F7).
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use badterm_core::screen::Screen;
@@ -37,9 +38,18 @@ enum Purpose {
 const THIS_FOLDER: &str = ".";
 
 struct Item {
+    /// As shown (a name that is not the system's text, shown as best it can be).
     name: String,
+    /// As it is: what a path to it is made of.
+    file: OsString,
     dir: bool,
     size: u64,
+}
+
+impl Item {
+    fn new(name: &str, dir: bool) -> Item {
+        Item { name: name.into(), file: name.into(), dir, size: 0 }
+    }
 }
 
 /// What the line being typed is for.
@@ -185,10 +195,10 @@ impl FilePicker {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.purpose != Purpose::Open => {
                 let mut items = Vec::new();
                 if self.purpose == Purpose::Folder {
-                    items.push(Item { name: THIS_FOLDER.into(), dir: true, size: 0 });
+                    items.push(Item::new(THIS_FOLDER, true));
                 }
                 if dir.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
-                    items.push(Item { name: "..".into(), dir: true, size: 0 });
+                    items.push(Item::new("..", true));
                 }
                 (self.items, self.selected, self.top) = (items, 0, 0);
                 (self.dir, self.error, self.replace, self.missing) = (dir, None, None, true);
@@ -206,7 +216,8 @@ impl FilePicker {
         let mut items: Vec<Item> = entries
             .filter_map(|e| e.ok())
             .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
+                let file = e.file_name();
+                let name = file.to_string_lossy().into_owned();
                 if name.starts_with('.') {
                     return None;
                 }
@@ -220,21 +231,21 @@ impl FilePicker {
                 if !dir && !self.extensions.is_empty() && !self.extensions.iter().any(|x| lower.ends_with(x)) {
                     return None;
                 }
-                Some(Item { name, dir, size: meta.len() })
+                Some(Item { name, file, dir, size: meta.len() })
             })
             .collect();
         items.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
         if dir.parent().is_some() {
-            items.insert(0, Item { name: "..".into(), dir: true, size: 0 });
+            items.insert(0, Item::new("..", true));
         }
         if folders_only {
-            items.insert(0, Item { name: THIS_FOLDER.into(), dir: true, size: 0 });
+            items.insert(0, Item::new(THIS_FOLDER, true));
         }
         // Coming up out of a folder: select it.
-        let came_from = self.dir.file_name().map(|n| n.to_string_lossy().into_owned());
+        let came_from = self.dir.file_name();
         self.selected = came_from
             .filter(|_| self.dir.parent() == Some(dir.as_path()))
-            .and_then(|n| items.iter().position(|i| i.name == n))
+            .and_then(|n| items.iter().position(|i| i.file == n))
             .unwrap_or(0);
         self.items = items;
         self.top = 0;
@@ -305,7 +316,7 @@ impl FilePicker {
             Key::Tab => self.typing = Some((Typing::Path, TextField::new(&typing_start(&self.dir), 1000))),
             Key::Char(' ') if self.multi => {
                 if let Some(item) = self.items.get(self.selected).filter(|i| !i.dir) {
-                    let path = self.dir.join(&item.name);
+                    let path = self.dir.join(&item.file);
                     match self.marked.iter().position(|p| *p == path) {
                         Some(i) => {
                             self.marked.remove(i);
@@ -322,7 +333,7 @@ impl FilePicker {
                 } else if item.name == ".." {
                     self.up();
                 } else if item.dir {
-                    self.open(self.dir.join(&item.name));
+                    self.open(self.dir.join(&item.file));
                 } else if self.purpose == Purpose::Save {
                     // Take its name; Enter again saves over it (and asks).
                     self.name = TextField::new(&item.name.clone(), 255);
@@ -330,7 +341,7 @@ impl FilePicker {
                 } else if !self.marked.is_empty() {
                     return PickerAction::Chosen(std::mem::take(&mut self.marked));
                 } else {
-                    return PickerAction::Chosen(vec![self.dir.join(&item.name)]);
+                    return PickerAction::Chosen(vec![self.dir.join(&item.file)]);
                 }
             }
             // Jump to the next name starting with the letter typed.
@@ -455,7 +466,7 @@ impl FilePicker {
                 text(s, x, yy, w, "", t.entries.fg(), t.entries.bg());
                 continue;
             };
-            let marked = !item.dir && self.marked.contains(&self.dir.join(&item.name));
+            let marked = !item.dir && self.marked.contains(&self.dir.join(&item.file));
             let mark = if marked { '\u{221A}' } else { ' ' };
             let name_w = w.saturating_sub(13);
             let line = if item.name == THIS_FOLDER {
@@ -570,6 +581,37 @@ mod tests {
         }
         std::fs::write(dir.join("sub").join("inner.ans"), b"x").unwrap();
         dir
+    }
+
+    /// A name that is not UTF-8 (an old archive's Latin-1, unpacked on
+    /// Linux) is shown as best it can be, and chosen as it is: the path
+    /// chosen is the file's. (Linux only: macOS and Windows take no such
+    /// names.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_utf8_is_chosen_as_it_is() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("badterm-picker-latin1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let odd = dir.join(std::ffi::OsStr::from_bytes(b"caf\xe9-latin1.txt"));
+        std::fs::write(&odd, b"x").unwrap();
+        std::fs::write(dir.join("plain.txt"), b"x").unwrap();
+        let mut p = FilePicker::new(dir.clone(), true, &[]);
+        let names: Vec<&str> = p.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["..", "caf\u{FFFD}-latin1.txt", "plain.txt"]);
+        // Chosen alone.
+        key(&mut p, Key::Down);
+        assert_eq!(chosen(key(&mut p, Key::Enter)), vec![odd.clone()]);
+        // And marked with another.
+        key(&mut p, Key::Home);
+        key(&mut p, Key::Down);
+        key(&mut p, Key::Char(' '));
+        key(&mut p, Key::Char(' '));
+        let both = chosen(key(&mut p, Key::Enter));
+        assert_eq!(both, vec![odd.clone(), dir.join("plain.txt")]);
+        assert!(both.iter().all(|f| f.is_file()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
