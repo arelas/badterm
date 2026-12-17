@@ -696,6 +696,10 @@ mod tests {
         let rows: Vec<String> = (0..25).map(|y| Screen::row_text(s.row(y))).collect();
         assert!(rows.iter().any(|r| r.contains("SyncTERM's list:") && r.contains("syncterm.lst")), "{rows:#?}");
         assert!(rows.iter().any(|r| r.contains("Ctrl-H hidden")), "{rows:#?}");
+        // The art and script pickers say so too.
+        let mut s = Screen::new(80, 25, 0);
+        super::super::art::draw_picker_titled(&mut s, &mut p, "Run a Script", "Enter run");
+        assert!(Screen::row_text(s.row(24)).contains("Ctrl-H hidden"));
         key(&mut p, Key::Down);
         key(&mut p, Key::Down);
         key(&mut p, Key::Enter);

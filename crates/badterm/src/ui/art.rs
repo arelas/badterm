@@ -183,7 +183,7 @@ pub fn draw_picker_titled(
     page(s, title);
     frame(s, 2, 2, cols - 4, 21, title, t.window.fg(), t.window.bg());
     let cursor = picker.draw(s, 4, 3, cols - 8, 18);
-    let help = format!("{enter}   Bksp up   Tab type a path   Esc cancel");
+    let help = format!("{enter}   Bksp up   Tab type a path   Ctrl-H hidden   Esc cancel");
     key_line(s, 1, 24, cols - 2, &help, t.help_key, t.help);
     cursor
 }
