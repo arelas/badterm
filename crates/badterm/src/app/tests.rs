@@ -942,3 +942,56 @@ fn notices_take_turns_and_are_seen_whole() {
     assert!(ui::wrap("one two", 78) == ["one two"] && ui::wrap("", 10) == [""]);
     assert_eq!(ui::wrap("abcdefghij klm", 4), ["abcd", "efgh", "ij", "klm"]);
 }
+
+/// A BBS that plays its goodbye tune in the foreground and hangs up at once:
+/// the tune is heard whole and the text after it shown before the call is
+/// over (here, before the directory offers to keep the BBS), as in SyncTERM.
+#[test]
+fn a_goodbye_tune_plays_before_the_call_ends() {
+    let mut s = Seat::new("goodbye");
+    s.bbs.write_all(b"Logging off\r\n\x1b[|MF T255 L32 CDE\x0eBYE").unwrap();
+    s.bbs.shutdown(std::net::Shutdown::Both).unwrap();
+    s.until(|app| app.tabs[0].session.state == State::Closed);
+    let said = |app: &App| Screen::row_text(app.tabs[0].session.term.screen.row(1)).trim_end().to_string();
+    // Hung up, and the tune still playing: the call goes on to its end.
+    assert!(s.app.tabs[0].ending && !s.app.dialer_open);
+    assert_eq!(said(&s.app), "");
+    let start = Instant::now();
+    while !s.app.dialer_open {
+        assert!(start.elapsed() < Duration::from_secs(5), "the call never ended");
+        std::thread::sleep(Duration::from_millis(10));
+        s.app.tabs[0].session.tick();
+        s.app.session_events(0);
+    }
+    // Over once the tune was: its text shown, and the BBS worth keeping.
+    assert!(start.elapsed() >= Duration::from_millis(50), "{:?}", start.elapsed());
+    assert_eq!(said(&s.app), "BYE");
+    assert!(!s.app.tabs[0].ending);
+}
+
+/// A switch pressed again and again (Alt-M round its three settings) says at
+/// once what it is now, as 1.0 did: what an earlier press said is not true
+/// any more, on the bar or waiting its turn. Other notices keep their turns.
+#[test]
+fn a_switch_says_at_once_where_it_is() {
+    let mut s = Seat::new("switch");
+    let bar = |app: &mut App| {
+        app.draw_status();
+        Screen::row_text(app.status.row(0)).trim_end().to_string()
+    };
+    for _ in 0..3 {
+        s.key(HOT, ch('m'));
+    }
+    assert_eq!(s.app.settings.music, Music::On);
+    assert_eq!(bar(&mut s.app), " BBS sound and music on");
+    // Nothing older takes its turn after it.
+    s.app.next_notice(Instant::now() + NOTICE_READ);
+    assert_eq!(bar(&mut s.app), " BBS sound and music on");
+    assert!(s.app.notices.is_empty());
+    // A notice of another kind waits for its turn, and keeps it.
+    s.app.notify("The BBS stopped waiting for the upload");
+    s.key(HOT, ch('m'));
+    assert_eq!(bar(&mut s.app), " BBS sound and music on, including ESC[M");
+    s.app.next_notice(Instant::now() + NOTICE_READ);
+    assert_eq!(bar(&mut s.app), " The BBS stopped waiting for the upload");
+}

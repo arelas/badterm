@@ -644,6 +644,13 @@ impl Igs {
         }
     }
 
+    /// Whether the stream waits on a pause or a note (`t`, `q`, a sound's
+    /// length), which ends in its time; a color cycle, which may go on for
+    /// as long as the BBS likes, is not counted.
+    pub fn pausing(&self) -> bool {
+        self.hold.is_some() && self.cycle.is_none()
+    }
+
     /// A key was pressed: as on the ST, it cuts a pause or a color cycle
     /// short.
     pub fn interrupt(&mut self) {
@@ -2212,6 +2219,9 @@ mod tests {
         // One step taken at once: each pen has the one before's color.
         assert_eq!(pens(&g), [start[2], start[0], start[1]]);
         assert_eq!(at(&g, 5, 5), 0, "the rest waits for the cycle");
+        // Not a pause: one may go on for as long as the BBS likes, and a
+        // call that has hung up is not kept going for it.
+        assert!(g.hold.is_some() && !g.pausing());
         g.poll(Instant::now() + Duration::from_secs(1));
         assert_eq!(pens(&g), [start[1], start[2], start[0]]);
         assert_eq!(at(&g, 5, 5), 15, "then carries on");
@@ -2223,7 +2233,7 @@ mod tests {
     #[test]
     fn pauses_hold_the_stream() {
         let mut g = igs(b"G#t>1:C>2,2:Z>0,0,9,9:");
-        assert!(g.hold.is_some());
+        assert!(g.hold.is_some() && g.pausing());
         assert_eq!(at(&g, 5, 5), 0);
         g.poll(Instant::now() + Duration::from_secs(2));
         assert_eq!(at(&g, 5, 5), 1);

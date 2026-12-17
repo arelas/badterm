@@ -63,6 +63,10 @@ pub(super) struct Tab {
     pub(super) attention: bool,
     /// The box saying why the call could not be made was closed.
     pub(super) failure_closed: bool,
+    /// The BBS hung up while what it sent was still being shown (a tune in
+    /// the foreground, text paced at its baud rate): the call ends once it
+    /// has been.
+    pub(super) ending: bool,
 }
 
 impl Tab {
@@ -106,6 +110,7 @@ impl Tab {
             unseen: false,
             attention: false,
             failure_closed: false,
+            ending: false,
         }
     }
 

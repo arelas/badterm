@@ -305,6 +305,13 @@ impl Session {
         !self.paced.is_empty()
     }
 
+    /// Whether what the BBS sent is still being shown: paced at the baud
+    /// rate, or held by the terminal (see [`Terminal::showing`]). A call
+    /// the BBS has hung up is over, as in SyncTERM, once it is not.
+    pub fn showing(&self) -> bool {
+        self.pacing() || self.term.showing()
+    }
+
     /// Show as much paced data as the emulated baud rate allows by now: ten
     /// bits per byte, as with a modem's start and stop bits.
     pub fn pump(&mut self) {

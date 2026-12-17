@@ -187,6 +187,20 @@ pub struct MouseRegion {
     /// A button's key: typed, it sends `text` (255: any key).
     pub hotkey: Option<u8>,
     pub text: Vec<u8>,
+    /// A radio button's or a check box's group, and whether it is selected.
+    pub group: Option<Group>,
+}
+
+/// A radio button or a check box (RIPscrip 1.54's button groups).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Group {
+    /// The button group (`1B`'s group number).
+    pub number: usize,
+    /// One of the group selected at a time (a radio button), or any of
+    /// them (a check box).
+    pub radio: bool,
+    /// Selected: drawn inverted, as SyncTERM draws it.
+    pub selected: bool,
 }
 
 /// The most mouse areas there are at once (RIPscrip 1.54's limit).
@@ -226,6 +240,8 @@ struct ButtonStyle {
     bright: u8,
     dark: u8,
     surface: u8,
+    /// The button group, for radio buttons and check boxes.
+    group: usize,
     flags2: usize,
     /// The hot key's underline or highlight; the corners of the edges.
     underline: u8,
@@ -244,8 +260,10 @@ mod button {
     pub const BEVEL: usize = 512;
     pub const MOUSE: usize = 1024;
     pub const UNDERLINE: usize = 2048;
+    pub const RADIO: usize = 16384;
     pub const SUNKEN: usize = 32768;
     // The second flags.
+    pub const CHECK_BOX: usize = 1;
     pub const HIGHLIGHT: usize = 2;
     pub const LEFT: usize = 8;
     pub const RIGHT: usize = 16;
@@ -468,7 +486,7 @@ impl Rip {
         if area.is_none() && self.deferred.is_none() {
             return false;
         }
-        if let Some(r) = area.as_ref().filter(|r| r.invert) {
+        if let Some(r) = area.as_ref().filter(|r| held_looks_otherwise(r)) {
             self.invert_area(r);
         }
         self.held = Some(area);
@@ -491,7 +509,11 @@ impl Rip {
                     // sends.
                     self.text_window = (0, 0, COLS - 1, ROWS - 1);
                     s.set_scroll_region(0, s.rows() - 1);
+                    s.left_edge = 0;
                     self.action(s, "ETW");
+                }
+                if let Some(g) = r.group {
+                    self.choose(&r, g);
                 }
                 r.text
             }
@@ -513,10 +535,33 @@ impl Rip {
     /// A held click let go of: its area drawn back as it was.
     fn let_go(&mut self) -> Option<Option<MouseRegion>> {
         let held = self.held.take()?;
-        if let Some(r) = held.as_ref().filter(|r| r.invert) {
+        if let Some(r) = held.as_ref().filter(|r| held_looks_otherwise(r)) {
             self.invert_area(r);
         }
         Some(held)
+    }
+
+    /// A radio button or a check box clicked: a radio button is selected and
+    /// the one selected before in its group is not; a check box turns on or
+    /// off. Drawn so, as in SyncTERM.
+    fn choose(&mut self, clicked: &MouseRegion, g: Group) {
+        let Some(i) = self.regions.iter().rposition(|r| r == clicked) else { return };
+        if g.radio && g.selected {
+            return;
+        }
+        let others: Vec<usize> = (0..self.regions.len())
+            .filter(|&j| j != i)
+            .filter(|&j| {
+                self.regions[j].group.is_some_and(|o| g.radio && o.radio && o.number == g.number && o.selected)
+            })
+            .collect();
+        for j in others.into_iter().chain([i]) {
+            let r = self.regions[j].clone();
+            self.invert_area(&r);
+            if let Some(o) = self.regions[j].group.as_mut() {
+                o.selected = !o.selected;
+            }
+        }
     }
 
     /// The mouse areas taken away (one held is drawn back first, and its
@@ -529,8 +574,13 @@ impl Rip {
     /// An area (and its button's bevel) in the opposite colors: each
     /// palette entry n as 15 - n, as SyncTERM inverts it.
     fn invert_area(&mut self, r: &MouseRegion) {
-        let (x0, y0) = (r.x0.saturating_sub(r.edge), r.y0.saturating_sub(r.edge));
-        let (x1, y1) = ((r.x1 + r.edge).min(WIDTH - 1), (r.y1 + r.edge).min(HEIGHT - 1));
+        self.invert_box((r.x0, r.y0, r.x1, r.y1), r.edge);
+    }
+
+    /// [`Rip::invert_area`], of a box and the `edge` round it.
+    fn invert_box(&mut self, (x0, y0, x1, y1): (usize, usize, usize, usize), edge: usize) {
+        let (x0, y0) = (x0.saturating_sub(edge), y0.saturating_sub(edge));
+        let (x1, y1) = ((x1 + edge).min(WIDTH - 1), (y1 + edge).min(HEIGHT - 1));
         for y in y0..=y1 {
             for x in x0..=x1.max(x0) {
                 if x < WIDTH && y < HEIGHT {
@@ -818,10 +868,19 @@ impl Rip {
         match (level, op) {
             (0, b'w') => {
                 let (x0, y0, x1, y1) = (a.n2(), a.n2(), a.n2(), a.n2());
+                // Its wrap, if it came (one cut short keeps the wrap there is).
+                let wrap = (!a.rest().is_empty()).then(|| a.n1());
                 // All four 0: no text window, and text is not shown at all.
                 self.text_hidden = (x0, y0, x1, y1) == (0, 0, 0, 0);
-                if self.text_hidden {
+                // A wrap that is neither 0 nor 1 leaves the window as it
+                // was, as in SyncTERM.
+                if self.text_hidden || wrap.is_some_and(|w| w > 1) {
                     return;
+                }
+                // Wrap 0: a line longer than the window is cut off, not
+                // wrapped (SyncTERM turns autowrap off).
+                if let Some(w) = wrap {
+                    s.autowrap = w == 1;
                 }
                 // The corners come from the BBS: the first is clipped to the
                 // screen before the second is held to it, as SyncTERM does.
@@ -832,6 +891,8 @@ impl Rip {
                     return;
                 }
                 self.text_window = (x0, y0, x1, y1);
+                // A line that wraps goes on at the window's left edge.
+                s.left_edge = x0;
                 s.set_scroll_region(self.text_window.1, self.text_window.3);
                 s.move_to(self.text_window.0, self.text_window.1);
             }
@@ -1022,8 +1083,7 @@ impl Rip {
                 let (width, height, orientation, flags, bevel) = (a.n2(), a.n2(), a.n2(), a.n4(), a.n2());
                 let mut color = || a.n2() as u8 & 15;
                 let (dfore, dback, bright, dark, surface) = (color(), color(), color(), color(), color());
-                // The radio group is not used.
-                a.skip(2);
+                let group = a.n2();
                 let flags2 = a.n2();
                 let mut color = || a.n2() as u8 & 15;
                 let (underline, corner) = (color(), color());
@@ -1038,16 +1098,24 @@ impl Rip {
                     bright,
                     dark,
                     surface,
+                    group,
                     flags2,
                     underline,
                     corner,
                 };
             }
             (1, b'U') => {
-                let (x0, y0, x1, y1, hotkey, _flags) = (a.i2(), a.i2(), a.i2(), a.i2(), a.n2(), a.n1());
+                let (x0, y0, x1, y1, hotkey, flags) = (a.i2(), a.i2(), a.i2(), a.i2(), a.n2(), a.n1());
                 a.skip(1);
                 let text = a.rest().to_vec();
-                self.draw_button((x0, y0, x1, y1), hotkey.min(255) as u8, &text, io);
+                let selected = flags & 1 != 0;
+                // A radio button or a check box drawn selected has its host
+                // command processed at once (RIPscrip 1.54, as SyncTERM).
+                if let Some(command) = self.draw_button((x0, y0, x1, y1), hotkey.min(255) as u8, selected, &text, io)
+                    && let Some(out) = self.expand_or_ask(s, command, io)
+                {
+                    io.replies.extend(out);
+                }
             }
             (1, b'I') => {
                 let (x, y, mode, clip) = (a.i2(), a.i2(), a.n2(), a.n1() == 1);
@@ -1184,6 +1252,7 @@ impl Rip {
             ..Rip::default()
         };
         s.set_scroll_region(0, s.rows() - 1);
+        (s.left_edge, s.autowrap) = (0, true);
         s.erase_display(2);
         s.move_to(0, 0);
     }
@@ -1320,7 +1389,7 @@ impl Rip {
             return log::debug!("RIP: more than {MAX_REGIONS} mouse areas");
         }
         let (x1, y1) = (x1.max(x0).min(WIDTH - 1), y1.max(y0).min(HEIGHT - 1));
-        self.regions.push(MouseRegion { x0, y0, x1, y1, invert, edge: 0, clear, hotkey: None, text });
+        self.regions.push(MouseRegion { x0, y0, x1, y1, invert, edge: 0, clear, hotkey: None, text, group: None });
     }
 
     fn copy_to_clipboard(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
@@ -1410,7 +1479,17 @@ impl Rip {
     /// `1U`: a button in the current style (see [`ButtonStyle`]), with a
     /// mouse area when it has a host command. Its text is
     /// `icon<>label<>command`. Drawn as icy_engine and SyncTERM draw them.
-    fn draw_button(&mut self, (x0, y0, x1, y1): (i32, i32, i32, i32), hotkey: u8, text: &[u8], io: &Io) {
+    /// A radio button or a check box (the style's group) may be drawn
+    /// `selected`, inverted; then its command is returned, to be processed
+    /// at once. (Other buttons ignore `selected`, as RIPscrip says.)
+    fn draw_button(
+        &mut self,
+        (x0, y0, x1, y1): (i32, i32, i32, i32),
+        hotkey: u8,
+        selected: bool,
+        text: &[u8],
+        io: &Io,
+    ) -> Option<Vec<u8>> {
         let st = self.button;
         let mut parts = split_on(text, b"<>");
         let (icon_name, label, command) =
@@ -1427,8 +1506,7 @@ impl Rip {
         };
         let clip = if st.flags & button::CLIPBOARD != 0 {
             // A clipboard button with nothing on the clipboard is not drawn.
-            let Some(clip) = self.clipboard.clone() else { return };
-            Some(clip)
+            Some(self.clipboard.clone()?)
         } else {
             None
         };
@@ -1518,17 +1596,32 @@ impl Rip {
             self.button_label(label, (tx, ty), hotkey);
         }
         (self.fill, self.fill_color, self.color, self.line_style, self.thick, self.xor, self.vertical) = saved;
-        if !command.is_empty() {
-            let v = self.view;
-            let at = |p: i32, o: usize| (p + o as i32).max(0) as usize;
-            let area = (at(x0, v.x0), at(y0, v.y0), at(x1, v.x0), at(y1, v.y0));
+        let v = self.view;
+        let at = |p: i32, o: usize| (p + o as i32).max(0) as usize;
+        let area = (at(x0, v.x0), at(y0, v.y0), at(x1, v.x0), at(y1, v.y0));
+        let edge = if st.flags & button::BEVEL != 0 { st.bevel } else { 0 };
+        // A radio button, else a check box (a style can't be both).
+        let group = match (st.flags & button::RADIO != 0, st.flags2 & button::CHECK_BOX != 0) {
+            (false, false) => None,
+            (radio, _) => Some(Group { number: st.group, radio, selected }),
+        };
+        // A button in a group is clicked to choose it, command or none.
+        let mouse = group.is_some() && st.flags & button::MOUSE != 0;
+        if !command.is_empty() || mouse {
             let invert = st.flags & button::INVERT != 0;
             self.region(area, invert, false, host_command(command));
             if let Some(r) = self.regions.last_mut() {
                 r.hotkey = (hotkey != 0).then_some(hotkey);
-                r.edge = if st.flags & button::BEVEL != 0 { st.bevel } else { 0 };
+                r.edge = edge;
+                r.group = group;
             }
         }
+        if !group.is_some_and(|g| g.selected) {
+            return None;
+        }
+        self.invert_box(area, edge);
+        // A template (RIPscrip's `[n:]`) is not BadTerm's yet: not sent.
+        (!command.is_empty() && !command.starts_with(b"[")).then(|| host_command(command))
     }
 
     /// A rectangle's edges: `light` along the top and left, `dark` along
@@ -1631,6 +1724,16 @@ fn chisel_inset(height: i32) -> (i32, i32) {
 }
 
 /// A host command's text, with `^M`-style control characters made real.
+/// Whether a mouse area looks otherwise while it is held down: inverted, if
+/// it inverts; a radio button or a check box as it would be chosen (a radio
+/// button already selected stays as it is).
+fn held_looks_otherwise(r: &MouseRegion) -> bool {
+    match r.group {
+        Some(g) => !(g.radio && g.selected),
+        None => r.invert,
+    }
+}
+
 fn host_command(text: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     let mut i = 0;
@@ -2107,6 +2210,78 @@ mod tests {
         assert_eq!(Screen::row_text(t.screen.row(6)), "          def");
         // The same window again left the cursor where it was.
         assert_eq!(Screen::row_text(t.screen.row(7)), "          x");
+    }
+
+    /// RIP_TEXT_WINDOW's wrap: a line longer than the window goes on in
+    /// the window's next line, from its left edge (as SyncTERM makes the
+    /// window the terminal's margins); with wrap 0 it is cut off at the
+    /// edge. Text outside the window would be over the picture.
+    #[test]
+    fn a_line_wraps_inside_the_text_window() {
+        let digits = b"0123456789".repeat(6);
+        let mut t = term(b"!|w140U271610\r\n");
+        t.feed(&digits);
+        t.feed(b"|wrapped\r\nnext\r\n");
+        let row = |t: &Terminal, y: usize| Screen::row_text(t.screen.row(y));
+        let pad = " ".repeat(40);
+        assert_eq!(row(&t, 30), format!("{pad}{}", String::from_utf8_lossy(&digits[..40])));
+        assert_eq!(row(&t, 31), format!("{pad}{}|wrapped", String::from_utf8_lossy(&digits[40..])));
+        assert_eq!(row(&t, 32), format!("{pad}next"));
+        // Wrap 0: cut off at the window's right edge, the cursor held there.
+        let mut t = term(b"!|w140U271600\r\n");
+        t.feed(&digits);
+        t.feed(b"!\r\nnext");
+        assert_eq!(row(&t, 30), format!("{pad}{}!", String::from_utf8_lossy(&digits[..39])));
+        assert_eq!(row(&t, 31), format!("{pad}next"));
+        // A reset makes the whole screen the window again, wrapping.
+        t.feed(b"\r\n!|*\r\n");
+        t.feed(&b"x".repeat(90));
+        assert_eq!(row(&t, 1), "x".repeat(10));
+        // A window cut short of its wrap keeps the wrap there is.
+        t.feed(b"\r\n!|w000A2G16\r\n");
+        t.feed(&b"y".repeat(90));
+        assert_eq!((row(&t, 10), row(&t, 11)), ("y".repeat(80), "y".repeat(10)));
+    }
+
+    /// Radio buttons and check boxes (RIPscrip 1.54's button groups), as
+    /// SyncTERM has them: one sent selected is drawn inverted and its
+    /// command processed at once; a click selects a radio button and
+    /// deselects the one before it, or turns a check box on or off, and the
+    /// buttons stay so. Their commands go as any button's.
+    #[test]
+    fn radio_buttons_and_check_boxes_show_what_is_chosen() {
+        // Radio 1-3 in group 1 (Radio 2 sent selected), Check 1-2 in group 2;
+        // their surfaces are 7, inverted 8.
+        let mut t = term(
+            b"!|*|e|1B0000020E0W020F000F080701000E00000000|1U14144G1Y0000<>Radio 1<>R1^M\
+              |1U5K148W1Y0010<>Radio 2<>R2^M|1UA014DC1Y0000<>Radio 3<>R3^M\
+              |1B00000201DS020F000F080702010E00000000|1U143C4G460000<>Check 1<>C1^M\
+              |1U5K3C8W460000<>Check 2<>C2^M\r\n",
+        );
+        let radios = |t: &Terminal| [px(t, 45, 45), px(t, 205, 45), px(t, 365, 45)];
+        let checks = |t: &Terminal| [px(t, 45, 125), px(t, 205, 125)];
+        assert_eq!((radios(&t), checks(&t)), ([7, 8, 7], [7, 7]));
+        assert_eq!(t.take_replies(), b"R2\r");
+        // Radio 3 chosen, Radio 2 no longer; chosen again, it stays.
+        assert_eq!(t.rip_press(365, 45), Some(b"R3\r".to_vec()));
+        assert_eq!(radios(&t), [7, 7, 8]);
+        assert_eq!(t.rip_press(365, 45), Some(b"R3\r".to_vec()));
+        assert_eq!(radios(&t), [7, 7, 8]);
+        // Check boxes go on and off, each as it is clicked.
+        assert_eq!(t.rip_press(45, 125), Some(b"C1\r".to_vec()));
+        assert_eq!(checks(&t), [8, 7]);
+        t.rip_press(205, 125);
+        assert_eq!(checks(&t), [8, 8]);
+        t.rip_press(45, 125);
+        assert_eq!((radios(&t), checks(&t)), ([7, 7, 8], [7, 8]));
+        // Held down, Radio 1 shows chosen; let go off it, nothing changes.
+        assert!(t.rip_down(45, 45));
+        assert_eq!(radios(&t), [8, 7, 8]);
+        assert_eq!(t.rip_up(Some((600, 300))), None);
+        assert_eq!(radios(&t), [7, 7, 8]);
+        // A button in no group ignores "selected": drawn as ever, not sent.
+        let mut t = term(b"!|*|1B00000201DS020F000F080700000E00000000|1U14144G1Y0010<>Plain<>P^M\r\n");
+        assert_eq!((px(&t, 45, 45), t.take_replies()), (7, Vec::new()));
     }
 
     #[test]

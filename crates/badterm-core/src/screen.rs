@@ -355,6 +355,9 @@ pub struct Screen {
     saved: Option<SavedCursor>,
     scroll_top: usize,
     scroll_bottom: usize,
+    /// Where a line starts: the column a line that wraps goes on in, and a
+    /// carriage return goes back to. 0, or a RIP text window's left edge.
+    pub left_edge: usize,
     pub autowrap: bool,
     /// DECOM (`CSI ? 6 h`): positions count from the scrolling region's
     /// top, and stay in it.
@@ -422,6 +425,7 @@ impl Screen {
             saved: None,
             scroll_top: 0,
             scroll_bottom: rows - 1,
+            left_edge: 0,
             autowrap: true,
             origin: false,
             cursor_visible: true,
@@ -484,6 +488,7 @@ impl Screen {
         self.saved = None;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
+        self.left_edge = 0;
         self.autowrap = true;
         self.origin = false;
         self.tab_stops = default_tab_stops(self.cols);
@@ -572,7 +577,7 @@ impl Screen {
     pub fn put(&mut self, ch: u8) {
         if self.pending_wrap {
             self.pending_wrap = false;
-            self.x = 0;
+            self.x = self.line_start();
             self.line_feed();
         }
         let idx = self.y * self.cols + self.x;
@@ -581,12 +586,17 @@ impl Screen {
             self.x += 1;
         } else if self.autowrap {
             if self.wrap == Wrap::Immediate {
-                self.x = 0;
+                self.x = self.line_start();
                 self.line_feed();
             } else {
                 self.pending_wrap = true;
             }
         }
+    }
+
+    /// The column a line starts in (see [`Screen::left_edge`]).
+    fn line_start(&self) -> usize {
+        self.left_edge.min(self.cols - 1)
     }
 
     /// Where the glyph just written is, the cursor having moved on from it
@@ -610,7 +620,7 @@ impl Screen {
     /// document the wrap is done first; in VT mode it is dropped.
     fn settle(&mut self) {
         if std::mem::take(&mut self.pending_wrap) && self.held_for_a_file() {
-            self.x = 0;
+            self.x = self.line_start();
             self.line_feed();
         }
     }
@@ -629,7 +639,7 @@ impl Screen {
         if self.wrap == Wrap::Art {
             self.settle();
         }
-        self.x = 0;
+        self.x = self.line_start();
         self.pending_wrap = false;
     }
 
@@ -637,7 +647,7 @@ impl Screen {
     /// document, a line feed after a full row takes the place of the wrap.
     pub fn line_feed(&mut self) {
         if std::mem::take(&mut self.pending_wrap) && self.held_for_a_file() {
-            self.x = 0;
+            self.x = self.line_start();
         }
         if self.y == self.scroll_bottom {
             self.scroll_up(1);
@@ -669,7 +679,7 @@ impl Screen {
         match (self.x + 1..self.cols).find(|&x| self.tab_stops[x]) {
             Some(x) => self.x = x,
             None => {
-                self.x = 0;
+                self.x = self.line_start();
                 self.line_feed();
             }
         }
@@ -990,11 +1000,14 @@ impl Screen {
     }
 
     /// Put a picture on the screen with its top left at the cursor's cell,
-    /// as sixel does: with `scrolling`, the screen scrolls to make room
-    /// and the cursor ends on the row below the picture's last full band,
-    /// at the column it started in; without, it goes at the top left of
-    /// the screen, what doesn't fit is cut off and the cursor stays put.
-    pub fn place_image(&mut self, img: &crate::sixel::Image, scrolling: bool) {
+    /// as sixel does: with `scrolling`, the screen scrolls to make room for
+    /// the `drawn` pixels at its top and the cursor ends on the row below
+    /// their last full band, at the column it started in; the rest of the
+    /// picture (an opaque sixel's background, declared and not drawn) is
+    /// painted where it falls on the screen, as CTerm does. Without
+    /// `scrolling`, it goes at the top left of the screen, what doesn't fit
+    /// is cut off and the cursor stays put.
+    pub fn place_image(&mut self, img: &crate::sixel::Image, drawn: usize, scrolling: bool) {
         if img.width == 0 || img.height == 0 {
             return;
         }
@@ -1009,7 +1022,7 @@ impl Screen {
         }
         self.settle();
         let cx = self.x;
-        let last = img.height / th;
+        let last = drawn.min(img.height) / th;
         for r in 0..=last {
             if r > 0 {
                 self.line_feed();
@@ -1018,6 +1031,13 @@ impl Screen {
                 let y = self.y;
                 self.tile_row(img, r, cx, y, cols);
             }
+        }
+        let y = self.y;
+        for r in last + 1..rows {
+            if y + r - last >= self.rows {
+                break;
+            }
+            self.tile_row(img, r, cx, y + r - last, cols);
         }
         self.x = cx;
     }

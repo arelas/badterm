@@ -120,7 +120,20 @@ fn numbers(data: &[u8]) -> (Vec<u32>, usize) {
 /// A picture draws in the foreground until it picks a color, as in CTerm;
 /// unset pixels are the background (opaque) unless `p2` is 1, when they
 /// stay see-through. Colors are picked from, and defined in, `registers`.
-pub fn decode(params: &[u32], data: &[u8], (foreground, background): (Rgb, Rgb), registers: &mut Registers) -> Image {
+pub fn decode(params: &[u32], data: &[u8], colors: (Rgb, Rgb), registers: &mut Registers) -> Image {
+    decode_drawn(params, data, colors, registers).0
+}
+
+/// [`decode`], and how tall the part of it is that its data drew: an opaque
+/// picture's raster size may declare more, its background below, which CTerm
+/// paints where it falls on the screen and never scrolls to (see
+/// [`crate::screen::Screen::place_image`]).
+pub fn decode_drawn(
+    params: &[u32],
+    data: &[u8],
+    (foreground, background): (Rgb, Rgb),
+    registers: &mut Registers,
+) -> (Image, usize) {
     let p1 = params.first().copied().unwrap_or(0);
     let transparent = params.get(1).copied() == Some(1);
     // Pixel height from p1 (deprecated; raster attributes override it).
@@ -221,9 +234,14 @@ pub fn decode(params: &[u32], data: &[u8], (foreground, background): (Rgb, Rgb),
         }
     }
 
-    // A raster size that was given is the least the picture covers.
+    // A raster size that was given is the least the picture covers, its
+    // background where no data is (opaque only). Drawn, as CTerm counts it,
+    // are the bands begun, as far as the raster size goes.
+    let mut drawn = height;
     if !transparent {
         width = width.max(raster.0);
+        let begun = ((band + 1) * 6 * aspect).min(MAX_SIZE);
+        drawn = height.max(raster.1.min(begun));
         height = height.max(raster.1);
     }
     let fill = if transparent { 0 } else { solid(background) };
@@ -235,7 +253,7 @@ pub fn decode(params: &[u32], data: &[u8], (foreground, background): (Rgb, Rgb),
             }
         }
     }
-    Image { width, height, pixels }
+    (Image { width, height, pixels }, drawn)
 }
 
 #[cfg(test)]

@@ -69,7 +69,8 @@ impl App {
         let t = match replace {
             Some(t) => {
                 self.stop_script(t, None);
-                // The call it had hangs up.
+                // The call it had hangs up, and its sound goes with it.
+                self.player.forget(self.tabs[t].id);
                 self.tabs[t] = tab;
                 t
             }
@@ -253,34 +254,47 @@ impl App {
         }
         self.feed_script(t);
         if closed {
-            // The music ends with the call: a BBS cannot reach a line that is
-            // down to stop what it queued, and a loop would play on for ever.
-            let tab = &mut self.tabs[t];
-            self.player.forget(tab.id);
-            if tab.login.as_ref().is_some_and(|l| l.rip) {
-                tab.login = None;
-            }
-            let was_on = tab.session.was_connected();
-            self.stop_script(t, Some("stopped, as the call ended"));
-            // A BBS called by its address, that answered: worth keeping?
-            if was_on
-                && t == self.active
-                && self.settings.offer_to_save
-                && !self.dialer_open
-                && let Some(e) = self.call_to_keep()
-            {
-                self.dialer.offer_to_save(e);
-                self.dialer_open = true;
-            }
-            self.schedule_redial(t);
-            // Off screen, the end of a call is news (a busy one that will
-            // be redialed is not yet).
-            if self.tabs[t].redial.is_none() {
-                self.call_for(t, if was_on { "disconnected" } else { "could not connect" });
+            // What the BBS sent before it hung up is shown and heard first,
+            // as in SyncTERM: a goodbye tune in the foreground plays whole,
+            // and the text after it shows, before the call is over.
+            if self.tabs[t].session.showing() {
+                self.tabs[t].ending = true;
+            } else {
+                self.call_ended(t);
             }
         }
         self.session_events(t);
         self.request_redraw();
+    }
+
+    /// Tab `t`'s call is over, and all it sent has been shown.
+    fn call_ended(&mut self, t: usize) {
+        // The music ends with the call: a BBS cannot reach a line that is
+        // down to stop what it queued, and a loop would play on for ever.
+        let tab = &mut self.tabs[t];
+        tab.ending = false;
+        self.player.forget(tab.id);
+        if tab.login.as_ref().is_some_and(|l| l.rip) {
+            tab.login = None;
+        }
+        let was_on = tab.session.was_connected();
+        self.stop_script(t, Some("stopped, as the call ended"));
+        // A BBS called by its address, that answered: worth keeping?
+        if was_on
+            && t == self.active
+            && self.settings.offer_to_save
+            && !self.dialer_open
+            && let Some(e) = self.call_to_keep()
+        {
+            self.dialer.offer_to_save(e);
+            self.dialer_open = true;
+        }
+        self.schedule_redial(t);
+        // Off screen, the end of a call is news (a busy one that will
+        // be redialed is not yet).
+        if self.tabs[t].redial.is_none() {
+            self.call_for(t, if was_on { "disconnected" } else { "could not connect" });
+        }
     }
 
     /// Dial a busy or unreachable BBS again after a while, a few times.
@@ -297,6 +311,8 @@ impl App {
     /// Make tab `t`'s waiting redial now, in the same tab.
     pub(super) fn redial_now(&mut self, t: usize) {
         let Some(r) = self.tabs.get_mut(t).and_then(|tab| tab.redial.take()) else { return };
+        // (What the call before is still playing as it ends goes with it.)
+        self.player.forget(self.tabs[t].id);
         let mut tab = self.start_call(r.entry, r.index);
         tab.redials = r.attempt;
         // Off screen, it stays there (with its mark) until it is wanted.
@@ -420,6 +436,11 @@ impl App {
                 }
             }
         }
+        // A call that hung up while what it sent was still being shown has
+        // ended, now that it has been.
+        if self.tabs.get(t).is_some_and(|tab| tab.ending && !tab.session.showing()) {
+            self.call_ended(t);
+        }
     }
 
     pub(super) fn describe_outcome(&self, t: usize, outcome: &Outcome) -> String {
@@ -514,7 +535,7 @@ impl App {
         }
         self.apply_sound();
         let name = self.tabs[t].session.entry.name.clone();
-        self.notify(format!("{} for {name}", next.name()));
+        self.notify_switch(format!("{} for {name}", next.name()));
         true
     }
 
@@ -580,10 +601,10 @@ impl App {
         let now = Instant::now();
         let mode = self.bell_mode(t);
         if due(&mut self.last_bell, now, BELL_GAP) {
-            if mode == BellMode::System {
-                crate::sound::system_bell();
-            } else if mode.sound() {
-                self.player.bell();
+            match ring(mode) {
+                Some(Ring::System) => crate::sound::system_bell(),
+                Some(Ring::Beep) => self.player.bell(),
+                None => {}
             }
         }
         if mode.visual() && on_screen && due(&mut self.last_flash, now, FLASH_GAP) {
@@ -812,6 +833,26 @@ pub(super) fn due(last: &mut Option<Instant>, now: Instant, gap: Duration) -> bo
     ready
 }
 
+/// What the bell sounds like.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Ring {
+    /// The system's own alert (Windows and macOS).
+    System,
+    /// BadTerm's beep.
+    Beep,
+}
+
+/// What a bell sounds like in `mode`, if anything: the system's alert where
+/// there is one, and BadTerm's beep where there is none (Linux), as for a
+/// setting from another system.
+pub(super) fn ring(mode: BellMode) -> Option<Ring> {
+    match mode {
+        BellMode::System if cfg!(any(windows, target_os = "macos")) => Some(Ring::System),
+        m if m.sound() => Some(Ring::Beep),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -855,5 +896,16 @@ mod tests {
         let sauce = badterm_core::sauce::split(&file).1.expect("a record");
         assert_eq!((sauce.title.as_str(), sauce.width, sauce.lines), ("A BBS", 80, 1));
         assert_eq!((sauce.cterm_font(), sauce.spacing), (25, Some(9)));
+    }
+
+    /// "The system's" bell, in a settings file or an entry from Windows or a
+    /// Mac, beeps on Linux, where the system has no alert of its own; there
+    /// it is the system's.
+    #[test]
+    fn the_systems_bell_beeps_where_there_is_none() {
+        let system = if cfg!(any(windows, target_os = "macos")) { Ring::System } else { Ring::Beep };
+        assert_eq!(ring(BellMode::System), Some(system));
+        assert_eq!([ring(BellMode::Sound), ring(BellMode::Both)], [Some(Ring::Beep); 2]);
+        assert_eq!([ring(BellMode::Visual), ring(BellMode::Off)], [None; 2]);
     }
 }
