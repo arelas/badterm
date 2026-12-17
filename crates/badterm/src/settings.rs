@@ -181,6 +181,10 @@ impl Folders {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Which BadTerm last wrote the file: 0 for 0.4.17 and before, which
+    /// had no number. Settings change with it where a release says so.
+    #[serde(default)]
+    pub version: u32,
     /// Phosphor mode: the CRT look (Alt-P).
     pub crt: CrtMode,
     /// How much phosphor mode's bright text glows.
@@ -276,12 +280,27 @@ impl Default for Settings {
             entry_font: 0,
             entry_screen: (80, 25),
             hotkeys: BTreeMap::new(),
+            version: VERSION,
             window: WindowState::default(),
         }
     }
 }
 
+/// The settings' own version (see [`Settings::version`]).
+const VERSION: u32 = 1;
+
 impl Settings {
+    /// Settings from an earlier BadTerm, changed as later ones need: from
+    /// 0.4.18 the update check is on, as BadTerm can now update itself,
+    /// for everybody once (before, it was off unless turned on).
+    fn brought_up_to_date(mut self) -> Settings {
+        if self.version < 1 {
+            self.check_updates = true;
+        }
+        self.version = VERSION;
+        self
+    }
+
     /// How a call's sound is set.
     pub fn sound_for(&self, term: &mut badterm_core::Terminal) {
         term.music_on_csi_m = self.music == Music::All;
@@ -292,7 +311,7 @@ impl Settings {
     /// Load the settings; a missing or unreadable file gives the defaults.
     pub fn load(path: &Path) -> Settings {
         match std::fs::read_to_string(path) {
-            Ok(s) => toml::from_str(&s).unwrap_or_else(|e| {
+            Ok(s) => toml::from_str::<Settings>(&s).map(Settings::brought_up_to_date).unwrap_or_else(|e| {
                 log::warn!("ignoring {}: {e}", path.display());
                 Settings::default()
             }),
@@ -313,11 +332,30 @@ impl Settings {
 mod tests {
     use super::*;
 
+    /// Settings from 0.4.17 get the update check once; later ones keep what
+    /// they say.
+    #[test]
+    fn the_update_check_comes_on_once() {
+        let dir = std::env::temp_dir().join(format!("badterm-settings-version-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "check_updates = false\nsplash = false\n").unwrap();
+        let s = Settings::load(&path);
+        assert!(s.check_updates && !s.splash && s.version == VERSION);
+        let mut off = s;
+        off.check_updates = false;
+        off.save(&path).unwrap();
+        assert!(!Settings::load(&path).check_updates, "turned off again, it stays off");
+        assert!(Settings::default().check_updates);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn round_trip_and_defaults() {
         let mut colors = Theme::default();
         colors.selected.fg = 14;
         let s = Settings {
+            version: VERSION,
             crt: CrtMode::Amber,
             glow: Glow::Strong,
             scanlines: Scanlines::Strong,
@@ -345,7 +383,7 @@ mod tests {
         let text = toml::to_string_pretty(&s).unwrap();
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
         assert!(text.contains("crt = \"amber\""), "{text}");
-        assert_eq!(toml::from_str::<Settings>("").unwrap(), Settings::default());
+        assert_eq!(toml::from_str::<Settings>("").unwrap().brought_up_to_date(), Settings::default());
     }
 
     #[test]
@@ -364,6 +402,6 @@ mod tests {
         assert_eq!((s.crt, s.scanlines, s.curvature), (CrtMode::Off, Scanlines::Medium, Curvature::Off));
         assert_eq!((s.nine_dot, s.aspect, s.scaling, s.bezel.as_str()), (false, Aspect::Square, ScaleMode::Fit, ""));
         // A settings file without them gets the same.
-        assert_eq!(toml::from_str::<Settings>("music = \"on\"").unwrap(), s);
+        assert_eq!(toml::from_str::<Settings>("music = \"on\"").unwrap().brought_up_to_date(), s);
     }
 }
