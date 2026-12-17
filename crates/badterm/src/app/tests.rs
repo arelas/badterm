@@ -464,6 +464,21 @@ fn session_config(home: &std::path::Path) -> SessionConfig {
     }
 }
 
+/// On a 40-column screen the status bar still says its whole message.
+#[test]
+fn a_narrow_status_bar_says_it_all() {
+    let s = Seat::new("narrow");
+    let tab = &s.app.tabs[0];
+    let line = |notice: Option<&str>, cols| super::draw::call_status(tab, notice.map(String::from), 1, cols).0;
+    let said = line(Some("Concealed text shown"), 40);
+    assert!(said.ends_with("Concealed text shown") && said.chars().count() <= 40, "{said:?}");
+    let help = line(None, 40);
+    assert!(help.contains("Help") && help.contains("Hangup") && help.chars().count() <= 40, "{help:?}");
+    // At 80 columns, all of it, as before.
+    assert!(line(None, 80).contains(&tab.session.entry.name.chars().take(16).collect::<String>()));
+    assert!(line(None, 80).contains("Exit"));
+}
+
 /// What is being read in the scrollback stays put as the BBS sends more.
 #[test]
 fn the_scrollback_holds_still_while_more_comes() {
