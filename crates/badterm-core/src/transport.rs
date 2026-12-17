@@ -416,7 +416,9 @@ pub fn wire_terminal_name(name: &str) -> String {
 /// and terminal type/speed, each ending in a NUL, after a NUL. As SyncTERM
 /// does, BBSes get the password as the client user name and the user name
 /// as the server user name, so they can log the caller straight in; an
-/// entry with `rlogin_swap` has them the other way round.
+/// entry with `rlogin_swap` has them the other way round. The speed is the
+/// entry's baud rate emulation where it has one, 115200 where not (as
+/// SyncTERM gives it, rlogin.c).
 pub fn rlogin_handshake(entry: &Entry) -> Vec<u8> {
     let term = wire_terminal_name(&terminal_type(entry));
     let (first, second) = if entry.rlogin_swap {
@@ -425,7 +427,8 @@ pub fn rlogin_handshake(entry: &Entry) -> Vec<u8> {
         (entry.password.as_str(), entry.username.as_str())
     };
     let mut out = vec![0];
-    for field in [first, second, &format!("{term}/115200")] {
+    let speed = if entry.baud > 0 { entry.baud } else { 115_200 };
+    for field in [first, second, &format!("{term}/{speed}")] {
         out.extend_from_slice(field.as_bytes());
         out.push(0);
     }
@@ -1357,5 +1360,8 @@ mod tests {
         assert_eq!(rlogin_handshake(&e), b"\0pw\0user\0ansi/115200\0");
         let e = Entry { rlogin_swap: true, encoding: crate::ansi::Encoding::Petscii, ..e };
         assert_eq!(rlogin_handshake(&e), b"\0user\0pw\0PETSCII/115200\0");
+        // A board called at a baud rate is told it.
+        let e = Entry { baud: 2400, ..e };
+        assert_eq!(rlogin_handshake(&e), b"\0user\0pw\0PETSCII/2400\0");
     }
 }
