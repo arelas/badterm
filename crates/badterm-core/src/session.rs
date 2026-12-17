@@ -22,6 +22,8 @@ use crate::transfer::{
 };
 pub use crate::transport::{AuthPrompt, ConnectOptions, NetEvent, PromptKind, Writer, spawn_connection};
 
+/// X/YMODEM's "no" (and a receiver's ask for checksums).
+const NAK: u8 = 0x15;
 /// How long the BBS must be quiet before the text at the cursor is taken
 /// for a prompt.
 const PROMPT_QUIET: Duration = Duration::from_millis(250);
@@ -110,6 +112,9 @@ pub struct Session {
     /// Bytes received since the BBS asked for an upload, held until the user
     /// picks files (they include the ZRINIT the sender needs to see).
     upload_wait: Option<Vec<u8>>,
+    /// The last byte the BBS sent that was shown: a receiver's first ask
+    /// ('C', 'G' or NAK), when an X/YMODEM upload is chosen after it.
+    last_shown: Option<u8>,
     auth_prompt: Option<AuthPrompt>,
     login: AutoLogin,
     /// When data last arrived, until a login prompt check has looked at it.
@@ -175,6 +180,7 @@ impl Session {
             rip_shows: false,
             skypix_load: None,
             upload_wait: None,
+            last_shown: None,
             auth_prompt: None,
             login,
             quiet_since: None,
@@ -433,6 +439,9 @@ impl Session {
         }
         let keep = scan.len().min(transfer::ZRQINIT.len() - 1);
         self.scan_tail = scan[scan.len() - keep..].to_vec();
+        if let Some(&b) = data.last() {
+            self.last_shown = Some(b);
+        }
         self.show(&data);
     }
 
@@ -663,6 +672,13 @@ impl Session {
         self.upload_wait = None;
         self.transfer = Some(Transfer::XyUpload(up));
         self.began_transfer();
+        // A receiver started before the files were chosen has asked
+        // already, and asks again only after its timeout (10 s for lrzsz):
+        // the last thing the BBS sent, if it is that ask, starts the upload
+        // now, as SyncTERM's `lastch` does.
+        if let Some(ask @ (b'C' | b'G' | NAK)) = self.last_shown.take() {
+            self.process(vec![ask]);
+        }
         Ok(())
     }
 

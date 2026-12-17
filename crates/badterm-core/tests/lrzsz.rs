@@ -385,6 +385,66 @@ fn upload_ymodem_batch_to_rb() {
     assert_eq!(std::fs::read(inbox.join("note.txt")).unwrap(), b_data);
 }
 
+/// The BBS's receiver is started first, as the upload picker says, and
+/// asks ('C') while the files are being chosen: the upload starts on that
+/// ask, not on the next one ten seconds later.
+#[test]
+fn a_ymodem_upload_starts_on_the_ask_already_sent() {
+    let Some(rb) = lrzsz("rb") else { return };
+    let inbox = temp_dir("lrz-rb-asked-inbox");
+    let local = temp_dir("lrz-rb-asked-local");
+    let (a, a_data) = test_file(&local, "asked.zip", 20_000);
+    let mut cmd = Command::new(rb);
+    cmd.current_dir(&inbox);
+
+    let (listener, port) = listen();
+    let server = bbs(listener, cmd, b"Command: rb\r\n", b"\r\nThanks!");
+    let (mut session, rx, _) = connect(port, "lrz-rb-asked");
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| row(s, 1) == "C");
+    // The user takes a moment to choose.
+    thread::sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    session.start_xy_upload(XyProtocol::Ymodem, vec![a.clone()]).unwrap();
+    pump_until(&mut session, &rx, &mut events, |_, ev| finished(ev).is_some());
+    let took = started.elapsed();
+
+    assert_eq!(finished(&events), Some(&Outcome::Completed(vec![a])));
+    assert!(took < Duration::from_secs(5), "the upload waited for the receiver's next ask: {took:?}");
+    assert_eq!(server.join().unwrap(), Some(0), "rb failed");
+    assert_eq!(std::fs::read(inbox.join("asked.zip")).unwrap(), a_data);
+}
+
+/// The same for XMODEM's checksum receiver, whose ask is a NAK.
+#[test]
+fn an_xmodem_upload_starts_on_the_nak_already_sent() {
+    let Some(rx_bin) = lrzsz("rx") else { return };
+    let inbox = temp_dir("lrz-rx-asked-inbox");
+    let local = temp_dir("lrz-rx-asked-local");
+    let (a, a_data) = test_file(&local, "asked.txt", 3_000);
+    let mut cmd = Command::new(rx_bin);
+    cmd.arg(inbox.join("asked.txt"));
+
+    let (listener, port) = listen();
+    let server = bbs(listener, cmd, b"Command: rx\r\n", b"");
+    let (mut session, rx, _) = connect(port, "lrz-rx-asked");
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| row(s, 0) == "Command: rx");
+    // rx asks at once; a NAK shows nothing.
+    let asked = Instant::now() + Duration::from_secs(1);
+    pump_until(&mut session, &rx, &mut events, |_, _| Instant::now() > asked);
+    let started = Instant::now();
+    session.start_xy_upload(XyProtocol::Xmodem, vec![a.clone()]).unwrap();
+    pump_until(&mut session, &rx, &mut events, |_, ev| finished(ev).is_some());
+    let took = started.elapsed();
+
+    assert_eq!(finished(&events), Some(&Outcome::Completed(vec![a])));
+    assert!(took < Duration::from_secs(5), "the upload waited for the receiver's next ask: {took:?}");
+    assert_eq!(server.join().unwrap(), Some(0), "rx failed");
+    let got = std::fs::read(inbox.join("asked.txt")).unwrap();
+    assert_eq!(&got[..a_data.len()], &a_data[..]);
+}
+
 #[test]
 fn upload_xmodem_to_rx() {
     let Some(rx_bin) = lrzsz("rx") else { return };
