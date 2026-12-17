@@ -993,7 +993,9 @@ impl Terminal {
             // been (by Avatar too), as in CTerm.
             0x00..=0x1A | 0x1C..=0x1F => self.byte(b),
             b'7' => self.screen.save_cursor(),
-            b'8' => self.screen.restore_cursor(true),
+            // DECSC and DECRC: the position only, as `CSI s` and `CSI u`
+            // (CTerm), not the colors too (a VT100).
+            b'8' => self.screen.restore_cursor(),
             b'c' => {
                 self.screen.reset();
                 self.sixel_display_mode = false;
@@ -1451,7 +1453,7 @@ impl Terminal {
                 }
             }
             b's' => s.save_cursor(),
-            b'u' => s.restore_cursor(false),
+            b'u' => s.restore_cursor(),
             // CTerm/PabloDraw 24-bit color: CSI 0;r;g;b t (bg) / CSI 1;r;g;b t (fg).
             b't' if self.params.len() == 4 => {
                 let c = Color::Rgb(rgb(self.params[1] as u8, self.params[2] as u8, self.params[3] as u8));
@@ -1859,10 +1861,10 @@ mod tests {
         let look = t.screen.look.clone();
         let bg = |x: usize| t.screen.row(4)[x].resolve_with(false, &look).1;
         assert_eq!(bg(0), bg(5));
-        // CSI u brings back the place, not the colors; ESC 8 both.
+        // CSI u and ESC 8 bring back the place, not the colors (CTerm).
         t.feed(b"\x1b[6;1H\x1b[s\x1b[31mA\x1b[u\x1b[1CB\x1b7\x1b[32m\x1b8C");
         let row = t.screen.row(5);
-        assert_eq!((row[1].ch, row[1].fg, row[2].fg), (b'B', Color::Pc(4), Color::Pc(4)));
+        assert_eq!((row[1].ch, row[1].fg, row[2].fg), (b'B', Color::Pc(4), Color::Pc(2)));
         // A control after ESC is done, and the ESC dropped.
         t.feed(b"\x1b[8;1Habc\x1b\r\ndef");
         assert_eq!(line(&t, 8), "def");
@@ -2181,6 +2183,11 @@ mod tests {
         let mut t = term();
         t.feed(b"\x1b[5;5H\x1b[s\x1b[1;1H\x1b[uX");
         assert_eq!(t.screen.row(4)[4].ch, b'X');
+        // ESC 7 and ESC 8 are the same, the colors set since staying (CTerm):
+        // a clock drawn in yellow leaves the text after it in its color.
+        t.feed(b"\x1b[31m\x1b[3;3H\x1b7\x1b[1;70H\x1b[32m12:34\x1b8Z");
+        let z = t.screen.row(2)[2];
+        assert_eq!((z.ch, z.fg), (b'Z', Color::Pc(2)));
     }
 
     #[test]

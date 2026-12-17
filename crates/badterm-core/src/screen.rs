@@ -313,7 +313,6 @@ impl Wrap {
 struct SavedCursor {
     x: usize,
     y: usize,
-    pen: Cell,
 }
 
 pub struct Screen {
@@ -536,7 +535,6 @@ impl Screen {
                     let mut used = std::collections::HashSet::new();
                     used.extend(self.cells.iter().map(|c| c.link));
                     used.extend(self.scrollback.iter().flatten().map(|c| c.link));
-                    used.extend(self.saved.as_ref().map(|s| s.pen.link));
                     self.links.collect(&used);
                 }
                 self.links.add(uri)
@@ -742,18 +740,14 @@ impl Screen {
 
     pub fn save_cursor(&mut self) {
         self.settle_document();
-        self.saved = Some(SavedCursor { x: self.x, y: self.y, pen: self.pen });
+        self.saved = Some(SavedCursor { x: self.x, y: self.y });
     }
 
-    /// Back to the saved position; with `pen`, the saved colors too.
-    /// `ESC 8` brings both back (DECRC); `CSI u` only the position, as in
-    /// ANSI.SYS and CTerm.
-    pub fn restore_cursor(&mut self, pen: bool) {
+    /// Back to the saved position (`CSI u`, `ESC 8`): the colors stay as
+    /// they are now, as in ANSI.SYS and CTerm.
+    pub fn restore_cursor(&mut self) {
         if let Some(s) = self.saved {
             self.move_to(s.x, s.y);
-            if pen {
-                self.pen = s.pen;
-            }
         }
     }
 
@@ -1186,7 +1180,7 @@ mod tests {
         let mut s = doc();
         s.save_cursor();
         s.move_to(3, 3);
-        s.restore_cursor(true);
+        s.restore_cursor();
         s.put(b'e');
         assert_eq!(text(&s, 1), "e");
         let mut s = doc();
