@@ -185,9 +185,11 @@ impl App {
         }
     }
 
+    /// A switch in the settings was changed: saved, and the bar says what
+    /// it is now.
     pub(super) fn settings_changed(&mut self, msg: impl Into<String>) {
         self.save_settings();
-        self.notify(msg);
+        self.notify_switch(msg);
     }
 
     pub(super) fn open_art_picker(&mut self) {

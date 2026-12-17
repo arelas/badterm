@@ -535,7 +535,7 @@ impl App {
         }
         self.apply_sound();
         let name = self.tabs[t].session.entry.name.clone();
-        self.notify(format!("{} for {name}", next.name()));
+        self.notify_switch(format!("{} for {name}", next.name()));
         true
     }
 

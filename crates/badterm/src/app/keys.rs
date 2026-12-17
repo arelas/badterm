@@ -467,7 +467,7 @@ impl App {
                         self.save_directory();
                     }
                     let name = self.session().map_or("", |s| s.entry.name.as_str());
-                    self.notify(format!("Phosphor mode for {name}: {}", next.name()));
+                    self.notify_switch(format!("Phosphor mode for {name}: {}", next.name()));
                 } else {
                     self.settings.crt = self.settings.crt.next();
                     let msg = format!("Phosphor mode: {}", self.settings.crt.name());
@@ -584,7 +584,7 @@ impl App {
                     let t = tabs::cycle(self.active, n, self.mods.shift_key());
                     self.show_tab(t);
                     let name = self.tabs[t].session.entry.name.clone();
-                    self.notify(format!("Tab {} of {n}: {name}", t + 1));
+                    self.notify_switch(format!("Tab {} of {n}: {name}", t + 1));
                 }
             }
             return true;
@@ -611,8 +611,8 @@ impl App {
             // A teletext page's concealed text (Viewdata, Mode 7).
             KeyCode::KeyK => {
                 match session.term.toggle_reveal() {
-                    Some(true) => self.notify("Concealed text shown"),
-                    Some(false) => self.notify("Concealed text hidden"),
+                    Some(true) => self.notify_switch("Concealed text shown"),
+                    Some(false) => self.notify_switch("Concealed text hidden"),
                     None => self.notify(format!(
                         "{} reveals concealed text on Viewdata and Mode 7 pages",
                         crate::hotkeys::label("K")
@@ -635,7 +635,7 @@ impl App {
                         self.save_directory();
                     }
                 }
-                self.notify(msg);
+                self.notify_switch(msg);
             }
             KeyCode::KeyE => {
                 let t = &mut session.term;
@@ -646,7 +646,7 @@ impl App {
                     e => e,
                 };
                 let msg = format!("Encoding: {}", t.encoding.name());
-                self.notify(msg);
+                self.notify_switch(msg);
             }
             KeyCode::KeyC => self.toggle_capture(t),
             KeyCode::KeyS => {

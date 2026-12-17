@@ -338,10 +338,12 @@ pub struct App {
     tick: u64,
     next_tick: Instant,
     notice: Option<(String, Instant)>,
-    /// When the notice on the status bar came up, and those waiting their
-    /// turn (see [`App::notify`]).
+    /// When the notice on the status bar came up, whether it says what a
+    /// switch is set to, and those waiting their turn, each with the same
+    /// (see [`App::notify`] and [`App::notify_switch`]).
     notice_since: Instant,
-    notices: std::collections::VecDeque<String>,
+    notice_switch: bool,
+    notices: std::collections::VecDeque<(String, bool)>,
     startup: Option<Entry>,
     /// When the bell last rang, and until when the screen flashes for it.
     last_bell: Option<Instant>,
@@ -457,6 +459,7 @@ impl App {
             next_tick: Instant::now() + TICK,
             notice: None,
             notice_since: Instant::now(),
+            notice_switch: false,
             notices: Default::default(),
             startup,
             last_bell: None,
@@ -577,8 +580,29 @@ impl App {
     /// time (a key's fingerprint whole).
     fn notify(&mut self, msg: impl Into<String>) {
         let width = self.view_cols().saturating_sub(2).max(20);
-        self.notices.extend(ui::wrap(&msg.into(), width));
+        self.notices.extend(ui::wrap(&msg.into(), width).into_iter().map(|line| (line, false)));
         self.next_notice(Instant::now());
+    }
+
+    /// Say what a switch (Alt-M, Alt-P...) is set to now. A switch pressed
+    /// again and again is stopped where the bar says it is, so the bar says
+    /// so at once, as a switch's feedback does: what an earlier press said
+    /// is not true any more, and goes, from the bar or its turn.
+    fn notify_switch(&mut self, msg: impl Into<String>) {
+        let width = self.view_cols().saturating_sub(2).max(20);
+        let lines = ui::wrap(&msg.into(), width);
+        let now = Instant::now();
+        self.notices.retain(|(_, switch)| !switch);
+        if self.notice_switch && self.notice.as_ref().is_some_and(|(_, until)| now < *until) {
+            // In the place of the one on the bar.
+            self.notice = None;
+            for line in lines.into_iter().rev() {
+                self.notices.push_front((line, true));
+            }
+        } else {
+            self.notices.extend(lines.into_iter().map(|line| (line, true)));
+        }
+        self.next_notice(now);
     }
 
     /// The next notice waiting takes the bar, once the one there has been
@@ -588,9 +612,10 @@ impl App {
         if shown && now < self.notice_since + NOTICE_READ {
             return;
         }
-        if let Some(next) = self.notices.pop_front() {
+        if let Some((next, switch)) = self.notices.pop_front() {
             self.notice = Some((next, now + NOTICE_TIME));
             self.notice_since = now;
+            self.notice_switch = switch;
             self.request_redraw();
         }
     }

@@ -898,3 +898,30 @@ fn a_goodbye_tune_plays_before_the_call_ends() {
     assert_eq!(said(&s.app), "BYE");
     assert!(!s.app.tabs[0].ending);
 }
+
+/// A switch pressed again and again (Alt-M round its three settings) says at
+/// once what it is now, as 1.0 did: what an earlier press said is not true
+/// any more, on the bar or waiting its turn. Other notices keep their turns.
+#[test]
+fn a_switch_says_at_once_where_it_is() {
+    let mut s = Seat::new("switch");
+    let bar = |app: &mut App| {
+        app.draw_status();
+        Screen::row_text(app.status.row(0)).trim_end().to_string()
+    };
+    for _ in 0..3 {
+        s.key(HOT, ch('m'));
+    }
+    assert_eq!(s.app.settings.music, Music::On);
+    assert_eq!(bar(&mut s.app), " BBS sound and music on");
+    // Nothing older takes its turn after it.
+    s.app.next_notice(Instant::now() + NOTICE_READ);
+    assert_eq!(bar(&mut s.app), " BBS sound and music on");
+    assert!(s.app.notices.is_empty());
+    // A notice of another kind waits for its turn, and keeps it.
+    s.app.notify("The BBS stopped waiting for the upload");
+    s.key(HOT, ch('m'));
+    assert_eq!(bar(&mut s.app), " BBS sound and music on, including ESC[M");
+    s.app.next_notice(Instant::now() + NOTICE_READ);
+    assert_eq!(bar(&mut s.app), " The BBS stopped waiting for the upload");
+}
