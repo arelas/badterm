@@ -54,6 +54,13 @@ pub(crate) const HIGH_WATER: usize = 256 * 1024;
 pub(crate) const HIGH_WATER_MODEM: usize = 8 * 1024;
 /// Sent in pieces this big, so a cancel drops the rest soon.
 const WRITE_PIECE: usize = 16 * 1024;
+/// What the system may hold of what is sent on a call (Linux doubles it).
+/// An upload keeps the line full, and what the system holds is beyond a
+/// cancel's reach and counted as sent: left to grow by itself (to 4 MB on
+/// Linux), a cancel at 1 MB/s reached the BBS after four seconds and the
+/// progress ran megabytes ahead. Room enough for a far, fast line (2.5 MB/s
+/// at 100 ms); SyncTERM pins 1 MiB.
+const SEND_BUFFER: usize = 256 * 1024;
 /// Rounds of keyboard-interactive prompts answered before giving up.
 const MAX_KBD_INTERACTIVE_ROUNDS: usize = 5;
 /// Times the user is asked for a password (or passphrase) before giving up.
@@ -605,10 +612,13 @@ fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     out
 }
 
-/// Nagle off, and keep-alives: after a minute of quiet, then every 15
-/// seconds (as many times as the system tries, eight to ten).
+/// Nagle off, keep-alives (after a minute of quiet, then every 15 seconds,
+/// as many times as the system tries, eight to ten), and [`SEND_BUFFER`].
 fn tune(s: &TcpStream) {
     let _ = s.set_nodelay(true);
+    if let Err(e) = socket2::SockRef::from(s).set_send_buffer_size(SEND_BUFFER) {
+        log::debug!("send buffer: {e}");
+    }
     let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
     #[cfg(any(
         target_os = "linux",
@@ -1320,9 +1330,12 @@ mod tests {
         let s = connect_any(&[dead_addr, good_addr]).unwrap();
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
         assert_eq!(s.peer_addr().unwrap(), good_addr);
-        // Nagle off, keep-alives on.
+        // Nagle off, keep-alives on, the send buffer held (Linux reports
+        // twice what was asked).
         assert!(s.nodelay().unwrap());
         assert!(socket2::SockRef::from(&s).keepalive().unwrap());
+        let held = socket2::SockRef::from(&s).send_buffer_size().unwrap();
+        assert!((SEND_BUFFER..=2 * SEND_BUFFER).contains(&held), "{held}");
     }
 
     #[test]
