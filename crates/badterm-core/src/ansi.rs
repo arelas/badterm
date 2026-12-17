@@ -1446,10 +1446,12 @@ impl Terminal {
             },
             // A region that isn't top above bottom is ignored, as CTerm and
             // the VT100 do; a bottom past the screen is the screen's.
+            // DECSTBM: a region reaching past the screen is ignored, the
+            // cursor staying put, as in CTerm.
             b'r' => {
                 let rows = self.screen.rows() as u32;
-                let (top, bottom) = (self.p(0, 1), self.p(1, rows).min(rows));
-                if top < bottom {
+                let (top, bottom) = (self.p(0, 1), self.p(1, rows));
+                if top < bottom && bottom <= rows {
                     self.screen.set_scroll_region(top as usize - 1, bottom as usize - 1);
                 }
             }
@@ -2178,6 +2180,17 @@ mod tests {
         t.feed(b"\x1b[=4l\x1bc\x1b[=5n");
         assert_eq!(t.take_replies(), b"\x1b[=5;1n");
         assert_eq!(t.screen.wrap, Wrap::Vt);
+    }
+
+    /// A region set for a taller screen than the caller's is ignored, and
+    /// the cursor stays where it was (CTerm); one that fits homes it.
+    #[test]
+    fn a_region_past_the_screen_is_ignored() {
+        let mut t = term();
+        t.feed(b"\x1b[3;20r\x1b[10;10H\x1b[1;49r\x1b[6n");
+        assert_eq!((t.take_replies(), t.screen.scroll_region()), (b"\x1b[10;10R".to_vec(), (2, 19)));
+        t.feed(b"\x1b[1;25r\x1b[6n");
+        assert_eq!((t.take_replies(), t.screen.scroll_region()), (b"\x1b[1;1R".to_vec(), (0, 24)));
     }
 
     #[test]
