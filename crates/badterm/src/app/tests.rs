@@ -839,6 +839,31 @@ fn a_window_at_the_edge_keeps_its_place() {
 /// Two notices at once (a new SSH host key, and the old encryption its
 /// board has) both show, each for long enough to read; one longer than the
 /// bar shows a bar at a time, so a fingerprint is seen whole.
+/// With no call on, a notice is read whole too: a settings file that could
+/// not be saved is named, the folder and all.
+#[test]
+fn a_notice_without_a_call_is_seen_whole() {
+    let mut s = Seat::new("idle-notice");
+    s.app.close_tab(0);
+    let bar = |app: &mut App| {
+        app.draw_status();
+        Screen::row_text(app.status.row(0)).trim_end().to_string()
+    };
+    assert!(bar(&mut s.app).starts_with(" Not connected \u{2502} "));
+    let said = "Could not save the settings: writing /home/somebody/.config/badterm/settings.toml: Permission \
+                denied (os error 13)";
+    s.app.notify(said);
+    let mut later = Instant::now();
+    let mut seen = vec![bar(&mut s.app)];
+    while !s.app.notices.is_empty() {
+        later += NOTICE_READ;
+        s.app.next_notice(later);
+        seen.push(bar(&mut s.app));
+    }
+    let read: Vec<&str> = seen.iter().map(|line| line.trim()).collect();
+    assert_eq!(read.join(" "), said, "{seen:#?}");
+}
+
 #[test]
 fn notices_take_turns_and_are_seen_whole() {
     let mut s = Seat::new("notices");

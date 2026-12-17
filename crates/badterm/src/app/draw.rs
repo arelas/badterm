@@ -71,9 +71,14 @@ impl App {
             return ui::text(s, 0, 0, cols, &ui::fit_words(&format!(" {help}"), cols), fg, bg);
         }
         let Some(tab) = self.tabs.get(self.active) else {
-            let help =
-                notice.unwrap_or_else(|| format!("{} Dialing directory  {} Help  {} Exit", hk("D"), hk("Z"), hk("X")));
-            let line = format!(" Not connected \u{2502} {help}");
+            // A notice has the bar to itself, as in a call: it is wrapped to
+            // the bar's width, and read whole.
+            let line = match notice {
+                Some(notice) => format!(" {notice}"),
+                None => {
+                    format!(" Not connected \u{2502} {} Dialing directory  {} Help  {} Exit", hk("D"), hk("Z"), hk("X"))
+                }
+            };
             return ui::text(s, 0, 0, cols, &ui::fit_words(&line, cols), fg, bg);
         };
         // With more than one call, a chip for each comes first.
