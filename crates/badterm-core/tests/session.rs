@@ -559,6 +559,9 @@ mod ssh {
         let (mut session, rx) = dial(ssh_entry(impostor, "secret"), cfg.clone());
         let err = closed_error(&mut session, &rx);
         assert!(err.contains("has CHANGED"), "{err}");
+        // The way out is the box's own (accept), not a file to edit.
+        assert!(err.contains("Accept the new key only if"), "{err}");
+        assert!(!err.contains(&known_hosts.display().to_string()), "{err}");
         assert_eq!(session.failure(), Some("Key changed"));
         // Refused, the pinned key stays; accepted, the next call trusts the
         // new one (and says so), and the one after is silent.

@@ -254,22 +254,17 @@ pub fn check_pin(
         // Verified now: remember that, replacing any self-signed pin.
         (_, true) => save(CA_VERIFIED).map(|()| None),
         (Some(CA_VERIFIED), false) if expired.is_some() => Err(format!(
-            "The TLS certificate of {host} expired{}: the BBS has not renewed it. If you trust it, accept it \
-             (it is pinned in {}).",
+            "The TLS certificate of {host} expired{}: the BBS has not renewed it. If you trust it, accept it.",
             expired.filter(|w| !w.is_empty()).map(|w| format!(" {w}")).unwrap_or_default(),
-            pins.display()
         )),
         (Some(CA_VERIFIED), false) => Err(format!(
             "The TLS certificate of {host} is no longer signed by a certificate authority, as it was before. \
-             Someone may be intercepting the connection. If the BBS really changed it, remove the line for \
-             {key} from {}.",
-            pins.display()
+             Someone may be intercepting the connection. Accept the new one only if the BBS really changed it."
         )),
         (Some(p), false) if p == fingerprint => Ok(None),
         (Some(_), false) => Err(format!(
             "The TLS certificate of {host} has CHANGED (now {fingerprint}). Someone may be intercepting the \
-             connection. If the BBS really changed it, remove the line for {key} from {}.",
-            pins.display()
+             connection. Accept the new one only if the BBS really changed it."
         )),
         (None, false) => save(fingerprint).map(|()| {
             Some(format!("Trusted the self-signed TLS certificate of {host} (first connection): {fingerprint}"))
@@ -308,7 +303,11 @@ mod tests {
         // Self-signed: trusted on first use, then held to its fingerprint.
         assert!(check_pin(&pins, "bbs.example", 992, "sha256:aa", false, None).unwrap().is_some());
         assert_eq!(check_pin(&pins, "BBS.example", 992, "sha256:aa", false, None), Ok(None));
-        assert!(check_pin(&pins, "bbs.example", 992, "sha256:bb", false, None).unwrap_err().contains("CHANGED"));
+        let err = check_pin(&pins, "bbs.example", 992, "sha256:bb", false, None).unwrap_err();
+        assert!(err.contains("CHANGED"), "{err}");
+        // The way out is to accept it (the failure box's A), not a file
+        // whose path does not fit the box.
+        assert!(err.contains("Accept the new one only if") && !err.contains(&pins.display().to_string()), "{err}");
         // Another port is another system.
         assert!(check_pin(&pins, "bbs.example", 993, "sha256:bb", false, None).unwrap().is_some());
 

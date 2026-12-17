@@ -795,11 +795,16 @@ pub fn verify_host_key(host: &str, port: u16, key: &PublicKey, known_hosts: &Pat
                 .map_err(|e| format!("saving host key to {}: {e}", known_hosts.display()))?;
             Ok(Some(format!("Trusted new SSH host key for {host}: {fingerprint}")))
         }
-        Err(russh::keys::Error::KeyChanged { line }) => Err(format!(
-            "The SSH host key for {host} has CHANGED (now {fingerprint}). Someone may be intercepting the \
-             connection. If the BBS really changed its key, delete line {line} of {}.",
-            known_hosts.display()
-        )),
+        // What to do about it is to accept the new key (the failure box's
+        // A, see `Session::accept_new_key`), not to edit a file whose path
+        // does not fit the box.
+        Err(russh::keys::Error::KeyChanged { line }) => {
+            log::warn!("{host}: its pinned key is line {line} of {}", known_hosts.display());
+            Err(format!(
+                "The SSH host key for {host} has CHANGED (now {fingerprint}). Someone may be intercepting the \
+                 connection. Accept the new key only if the BBS really changed it."
+            ))
+        }
         Err(e) => Err(format!("reading {}: {e}", known_hosts.display())),
     }
 }
@@ -976,6 +981,19 @@ impl From<AuthResult> for Attempt {
     }
 }
 
+/// What to do about a refused SSH login, from what the BBS still takes
+/// (`methods`) and whether any key was offered.
+fn refusal_hint(methods: &[MethodKind], keys_offered: bool) -> &'static str {
+    let passwords = methods.contains(&MethodKind::Password) || methods.contains(&MethodKind::KeyboardInteractive);
+    match (passwords, methods.contains(&MethodKind::PublicKey), keys_offered) {
+        (false, true, false) => {
+            "this BBS takes only SSH keys: give the entry a key file, or turn on its SSH agent keys"
+        }
+        (false, true, true) => "this BBS takes only SSH keys, and did not take the one offered: check the key file",
+        _ => "check the user name and password",
+    }
+}
+
 /// The SSH login sequence.
 struct Login<'a, H: client::Handler> {
     session: &'a mut client::Handle<H>,
@@ -993,10 +1011,14 @@ impl<H: client::Handler> Login<'_, H> {
             Attempt::Success => return Ok(()),
             Attempt::Failed(m) => m,
         };
+        let mut keys_offered = false;
         if methods.contains(&MethodKind::PublicKey) {
             match self.public_keys().await? {
                 Some(Attempt::Success) => return Ok(()),
-                Some(Attempt::Failed(m)) => methods = m,
+                Some(Attempt::Failed(m)) => {
+                    keys_offered = true;
+                    methods = m;
+                }
                 None => {}
             }
         }
@@ -1020,7 +1042,7 @@ impl<H: client::Handler> Login<'_, H> {
         }
         let offered: Vec<&str> = methods.iter().map(<&str>::from).collect();
         log::debug!("SSH login refused; server still offers {offered:?}");
-        bail!("SSH login as \"{user}\" was refused: check the user name and password")
+        bail!("SSH login as \"{user}\" was refused: {}", refusal_hint(&methods, keys_offered))
     }
 
     async fn ask(&self, kind: PromptKind, instructions: String, prompt: String, echo: bool) -> Option<String> {
@@ -1316,6 +1338,17 @@ mod tests {
         // as BBSes compare them.
         assert_eq!(wire_terminal_name("ANSI"), "ansi");
         assert_eq!(wire_terminal_name("PETSCII"), "PETSCII");
+    }
+
+    /// A refused login says what to do about it: a key, where the BBS
+    /// takes only keys, and none was offered.
+    #[test]
+    fn refused_logins_say_why() {
+        use MethodKind::*;
+        assert!(refusal_hint(&[PublicKey], false).contains("give the entry a key file"));
+        assert!(refusal_hint(&[PublicKey], true).contains("did not take the one offered"));
+        assert_eq!(refusal_hint(&[PublicKey, Password], true), "check the user name and password");
+        assert_eq!(refusal_hint(&[KeyboardInteractive], false), "check the user name and password");
     }
 
     #[test]
