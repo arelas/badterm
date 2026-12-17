@@ -396,9 +396,11 @@ fn telnet_binary_downloads_keep_cr_nul() {
         let got = download_from(&format!("crnul-{line:?}"), "sz", &["-b"], &data, line, None);
         assert!(got.as_deref() == Some(&data[..]), "ZMODEM over {line:?} telnet: the file did not come down whole");
     }
-    // YMODEM too.
-    let got = download_from("crnul-ymodem", "sb", &["-k"], &data, Line::Binary, Some(XyProtocol::Ymodem));
-    assert!(got.as_deref() == Some(&data[..]), "YMODEM over telnet: the file did not come down whole");
+    // YMODEM too, where lrzsz comes with sb (Homebrew's has only sz and rz).
+    if lrzsz("sb").is_some() {
+        let got = download_from("crnul-ymodem", "sb", &["-k"], &data, Line::Binary, Some(XyProtocol::Ymodem));
+        assert!(got.as_deref() == Some(&data[..]), "YMODEM over telnet: the file did not come down whole");
+    }
 }
 
 #[test]
