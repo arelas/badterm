@@ -55,6 +55,11 @@ pub struct SyncTerm {
     pub audio_ops: Vec<crate::audio::AudioOp>,
     /// `A;Wait`: read nothing more from the BBS until then.
     pub hold: Option<std::time::Instant>,
+    /// The files this call has stored or used: never dropped to make room,
+    /// as the BBS has been told they are here.
+    touched: std::collections::HashSet<String>,
+    /// The most the cache may hold, in bytes: 0 for [`MAX_CACHE`].
+    pub(crate) limit: u64,
 }
 
 /// An APC's fields, after `SyncTERM:X;`.
@@ -83,29 +88,73 @@ pub(crate) fn decode_b64(data: &str) -> Option<Vec<u8>> {
     BASE64.decode(data.as_bytes()).or_else(|_| BASE64_NOPAD.decode(data.trim_end_matches('=').as_bytes())).ok()
 }
 
-/// A cache file name the BBS gave: a plain name, no folders.
-pub(crate) fn safe_name(name: &str) -> Option<&str> {
-    let ok = !name.is_empty()
-        && name.len() <= 255
-        && !name.starts_with('.')
-        && !name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '\0') || c.is_control());
-    ok.then_some(name)
+/// Where in the cache a name the BBS gave is: `door/sfx/3`, folders and
+/// all, as Synchronet's doors name their sounds and SyncTERM keeps them.
+/// Every part is a plain name that goes nowhere else: none empty, none
+/// starting with a dot (`..`, and BadTerm's own `.staging` and records),
+/// none of Windows's device names, and not BadTerm's own `RIP` folder,
+/// which holds what a caller typed.
+pub(crate) fn safe_path(name: &str) -> Option<PathBuf> {
+    let parts: Vec<&str> = name.split('/').collect();
+    let plain = |p: &str| {
+        let stem = p.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.as_bytes()[3].is_ascii_digit());
+        !p.is_empty()
+            && !p.starts_with('.')
+            && !p.ends_with(['.', ' '])
+            && !device
+            && !p.chars().any(|c| matches!(c, '\\' | ':' | '\0') || c.is_control())
+    };
+    let ok = name.len() <= 255
+        && parts.len() <= 8
+        && parts.iter().all(|p| plain(p))
+        && !parts[0].eq_ignore_ascii_case("RIP");
+    ok.then(|| parts.iter().collect())
 }
 
-/// The bytes the cache in `dir` holds: its files, not its folders (the
-/// RIP and SkyPix folders, `.staging`), and not `replacing`, a file about
-/// to be written over.
+/// Whether `rel` (in the cache `dir`) can be written without going
+/// somewhere else: no part of it that is there already is a link.
+fn stays_in(dir: &Path, rel: &Path) -> bool {
+    let mut at = dir.to_path_buf();
+    rel.components().all(|c| {
+        at.push(c);
+        std::fs::symlink_metadata(&at).map_or(true, |m| !m.file_type().is_symlink())
+    })
+}
+
+/// The BBS's files in the cache `dir`, with their names as the BBS gave them
+/// (`door/sfx/3`), in its folders too. Not BadTerm's own: `RIP`, and
+/// anything starting with a dot (`.staging`, the records).
+fn cached_files(dir: &Path) -> Vec<(String, PathBuf, std::fs::Metadata)> {
+    fn walk(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<(String, PathBuf, std::fs::Metadata)>) {
+        let Ok(d) = std::fs::read_dir(dir) else { return };
+        for e in d.filter_map(|e| e.ok()) {
+            let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
+            let own = name.starts_with('.') || (depth == 0 && name.eq_ignore_ascii_case("RIP"));
+            let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
+            if own || meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            if meta.is_dir() && depth < 8 {
+                walk(&e.path(), &rel, depth + 1, out);
+            } else if meta.is_file() {
+                out.push((rel, e.path(), meta));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, "", 0, &mut out);
+    out
+}
+
+/// The bytes the BBS's files in the cache `dir` take, but `replacing`, a
+/// file about to be written over.
 fn used(dir: &Path, replacing: &Path) -> u64 {
-    std::fs::read_dir(dir)
-        .map(|d| {
-            d.filter_map(|e| e.ok())
-                .filter(|e| e.path() != replacing)
-                .filter_map(|e| e.metadata().ok())
-                .filter(|m| m.is_file())
-                .map(|m| m.len())
-                .sum()
-        })
-        .unwrap_or(0)
+    cached_files(dir).iter().filter(|(_, p, _)| p != replacing).map(|(_, _, m)| m.len()).sum()
 }
 
 /// Staged files (`C;Append`) older than STAGING_AGE: pieces of a file
@@ -125,15 +174,121 @@ fn sweep(staging: &Path) {
     }
 }
 
-/// glob(3)'s `*` and `?`.
+/// glob(3): `*` and `?` (neither crossing a `/`), and `[...]` with ranges
+/// and `!` or `^`. It goes back only to the last `*`, so no pattern takes
+/// long whatever the BBS sends.
 fn glob(pattern: &[u8], name: &[u8]) -> bool {
-    match (pattern.first(), name.first()) {
-        (None, None) => true,
-        (Some(b'*'), _) => glob(&pattern[1..], name) || !name.is_empty() && glob(pattern, &name[1..]),
-        (Some(b'?'), Some(_)) => glob(&pattern[1..], &name[1..]),
-        (Some(p), Some(n)) if p == n => glob(&pattern[1..], &name[1..]),
-        _ => false,
+    /// Whether the class at the start of `p` (after its `[`) takes `c`, and
+    /// how long the class is; None if it is not closed.
+    fn class(p: &[u8], c: u8) -> Option<(bool, usize)> {
+        let not = matches!(p.first(), Some(b'!' | b'^'));
+        let mut i = usize::from(not);
+        let mut hit = false;
+        let mut first = true;
+        while i < p.len() && (first || p[i] != b']') {
+            first = false;
+            if i + 2 < p.len() && p[i + 1] == b'-' && p[i + 2] != b']' {
+                hit |= (p[i]..=p[i + 2]).contains(&c);
+                i += 3;
+            } else {
+                hit |= p[i] == c;
+                i += 1;
+            }
+        }
+        (i < p.len()).then_some((hit != not && c != b'/', i + 1))
     }
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        let c = name[n];
+        let step = match pattern.get(p) {
+            Some(b'*') => {
+                star = Some((p + 1, n));
+                p += 1;
+                continue;
+            }
+            Some(b'?') if c != b'/' => Some(1),
+            Some(b'[') => match class(&pattern[p + 1..], c) {
+                Some((true, len)) => Some(1 + len),
+                Some((false, _)) => None,
+                None => (c == b'[').then_some(1),
+            },
+            Some(&q) if q == c => Some(1),
+            _ => None,
+        };
+        match (step, star) {
+            (Some(len), _) => {
+                p += len;
+                n += 1;
+            }
+            // Back to the last star, which takes one more, if not a `/`.
+            (None, Some((sp, sn))) if name[sn] != b'/' => {
+                star = Some((sp, sn + 1));
+                (p, n) = (sp, sn + 1);
+            }
+            _ => return false,
+        }
+    }
+    pattern[p..].iter().all(|&q| q == b'*')
+}
+
+/// What this BBS's cache keeps of its own: when each file was last used,
+/// and each file's MD5 sum with the size and time it was taken at, so `C;L`
+/// need not read every file each time. In files the BBS cannot name.
+#[derive(Default)]
+struct Records {
+    /// Name -> seconds since 1970.
+    used: std::collections::HashMap<String, u64>,
+    /// Name -> (size, modified in nanoseconds, MD5 in hex).
+    sums: std::collections::HashMap<String, (u64, u128, String)>,
+}
+
+const USED: &str = ".used";
+const SUMS: &str = ".sums";
+
+impl Records {
+    fn load(dir: &Path) -> Records {
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+        let used = read(USED)
+            .lines()
+            .filter_map(|l| {
+                let (name, at) = l.rsplit_once('\t')?;
+                Some((name.to_string(), at.parse().ok()?))
+            })
+            .collect();
+        let sums = read(SUMS)
+            .lines()
+            .filter_map(|l| {
+                let mut f = l.rsplitn(4, '\t');
+                let (sum, time, size, name) = (f.next()?, f.next()?, f.next()?, f.next()?);
+                Some((name.to_string(), (size.parse().ok()?, time.parse().ok()?, sum.to_string())))
+            })
+            .collect();
+        Records { used, sums }
+    }
+
+    fn save(&self, dir: &Path) {
+        let mut used: Vec<String> = self.used.iter().map(|(n, t)| format!("{n}\t{t}\n")).collect();
+        let mut sums: Vec<String> = self.sums.iter().map(|(n, (s, t, m))| format!("{n}\t{s}\t{t}\t{m}\n")).collect();
+        used.sort();
+        sums.sort();
+        for (file, lines) in [(USED, used), (SUMS, sums)] {
+            let part = dir.join(format!("{file}.new"));
+            if std::fs::write(&part, lines.concat()).and_then(|_| std::fs::rename(&part, dir.join(file))).is_err() {
+                let _ = std::fs::remove_file(&part);
+            }
+        }
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// A file's size and modification time, which a cached sum must match.
+fn stamp(meta: &std::fs::Metadata) -> (u64, u128) {
+    let time = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    (meta.len(), time.map_or(0, |d| d.as_nanos()))
 }
 
 /// Netpbm's header: the magic, then numbers, with `#` comments. Returns
@@ -313,6 +468,13 @@ impl SyncTerm {
             // BBS asks just before a query that is always answered.
             ("Q", "CacheAppend") => replies.extend_from_slice(b"\x1b[=7;102;1n"),
             ("A", _) => {
+                // A sound from the cache is a use of it.
+                if verb == "Load"
+                    && let Some(name) = fields.iter().rfind(|f| !f.starts_with("S="))
+                    && self.cache_path(name).is_some_and(|p| p.is_file())
+                {
+                    self.used_now(name);
+                }
                 let mut all = vec![verb];
                 all.extend(&fields);
                 if let Some(until) = self.audio.apc(&all, self.cache_dir.as_ref(), &mut self.audio_ops) {
@@ -334,34 +496,103 @@ impl SyncTerm {
     }
 
     /// A picture by verb: a cached file's name, or a base64 blob.
-    fn load(&self, verb: &str, arg: &str) -> Option<Image> {
+    fn load(&mut self, verb: &str, arg: &str) -> Option<Image> {
         let bytes = if verb.ends_with("Blob") { decode_b64(arg)? } else { self.read_cached(arg)? };
         if verb.contains("JXL") { decode_jxl(&bytes) } else { decode_ppm(&bytes) }
     }
 
+    fn max(&self) -> u64 {
+        if self.limit == 0 { MAX_CACHE } else { self.limit }
+    }
+
+    /// Where a name the BBS gave is in its cache, if it can be.
     fn cache_path(&self, name: &str) -> Option<PathBuf> {
-        Some(self.cache_dir.as_ref()?.join(safe_name(name)?))
+        let dir = self.cache_dir.as_ref()?;
+        let rel = safe_path(name)?;
+        stays_in(dir, &rel).then(|| dir.join(rel))
     }
 
-    fn read_cached(&self, name: &str) -> Option<Vec<u8>> {
-        std::fs::read(self.cache_path(name)?).ok()
+    /// A cached file, for a picture, a font or a sound: it is used now.
+    fn read_cached(&mut self, name: &str) -> Option<Vec<u8>> {
+        let bytes = std::fs::read(self.cache_path(name)?).ok()?;
+        self.used_now(name);
+        Some(bytes)
     }
 
-    /// `C;S;name;base64`: store a file in the cache.
-    fn store(&self, fields: &[&str]) {
+    /// `name` was stored or used just now. On disk, at most once an hour
+    /// for a file, as a door may play one sound a second.
+    fn used_now(&mut self, name: &str) {
+        self.touched.insert(name.to_string());
+        let Some(dir) = self.cache_dir.clone() else { return };
+        let mut r = Records::load(&dir);
+        let now = now_secs();
+        if r.used.get(name).is_none_or(|&t| now.saturating_sub(t) > 3600) {
+            r.used.insert(name.to_string(), now);
+            r.save(&dir);
+        }
+    }
+
+    /// Make room for `need` more bytes in the cache `dir` (writing over
+    /// `replacing`): the files used longest ago go, but never one this call
+    /// has stored or used. Whether there is room now.
+    fn make_room(&self, dir: &Path, replacing: &Path, need: u64) -> bool {
+        let mut have = used(dir, replacing);
+        if have + need <= self.max() {
+            return true;
+        }
+        let records = Records::load(dir);
+        let when = |name: &str, meta: &std::fs::Metadata| {
+            records.used.get(name).copied().unwrap_or_else(|| {
+                meta.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs())
+            })
+        };
+        let mut old: Vec<(u64, String, PathBuf, u64)> = cached_files(dir)
+            .into_iter()
+            .filter(|(name, path, _)| path != replacing && !self.touched.contains(name))
+            .map(|(name, path, meta)| (when(&name, &meta), name, path, meta.len()))
+            .collect();
+        old.sort();
+        let freeable: u64 = old.iter().map(|o| o.3).sum();
+        if have + need > self.max() + freeable {
+            return false;
+        }
+        let mut dropped = 0;
+        for (_, name, path, len) in old {
+            if have + need <= self.max() {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                have -= len;
+                dropped += 1;
+                log::debug!("cache: dropped {name}, the least lately used, to make room");
+            }
+        }
+        if dropped > 0 {
+            log::info!("cache: dropped {dropped} files used longest ago, to make room");
+        }
+        have + need <= self.max()
+    }
+
+    /// `C;S;name;base64`: store a file in the cache. An empty one leaves the
+    /// file empty, which frees its room however full the cache is.
+    fn store(&mut self, fields: &[&str]) {
         let (Some(name), Some(data)) = (fields.first(), fields.get(1)) else { return };
-        let (Some(path), Some(bytes)) = (self.cache_path(name), decode_b64(data)) else {
+        let (Some(path), Some(bytes), Some(dir)) = (self.cache_path(name), decode_b64(data), self.cache_dir.clone())
+        else {
             return log::warn!("not caching {name:?}: a bad name or data");
         };
-        let dir = path.parent().unwrap_or(Path::new("."));
-        if used(dir, &path) + bytes.len() as u64 > MAX_CACHE {
-            return log::warn!("not caching {name}: the cache for this BBS is full");
+        if !self.make_room(&dir, &path, bytes.len() as u64) {
+            return log::warn!("not caching {name}: the cache for this BBS is full of what this call uses");
         }
-        if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, &bytes)) {
-            log::warn!("caching {}: {e}", path.display());
+        let folder = path.parent().unwrap_or(&dir);
+        if let Err(e) = std::fs::create_dir_all(folder).and_then(|_| std::fs::write(&path, &bytes)) {
+            return log::warn!("caching {}: {e}", path.display());
         }
+        self.used_now(name);
     }
-
     /// `C;Append;name;offset;total;base64` (BadTerm's own, 0.4.14): one
     /// piece of a file of `total` bytes, its bytes from `offset`. A file
     /// sent whole in `C;S` is one string, and the screen waits behind all
@@ -375,7 +606,7 @@ impl SyncTerm {
     /// far) or runs past `total` drops what was kept, and the BBS starts
     /// again at 0. SyncTERM ignores the verb; a BBS sends it only to a
     /// BadTerm that says (XTVERSION) it is 0.4.14 or later.
-    fn append(&self, fields: &[&str]) {
+    fn append(&mut self, fields: &[&str]) {
         let [name, offset, total, data] = fields else {
             return log::warn!("not caching a piece: {} fields, not 4", fields.len());
         };
@@ -384,14 +615,15 @@ impl SyncTerm {
         else {
             return log::warn!("not caching a piece of {name:?}: a bad name, offset or length");
         };
-        let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let Some(dir) = self.cache_dir.clone() else { return };
         let staging = dir.join(STAGING);
-        let part = staging.join(safe_name(name).unwrap_or("piece"));
+        // One flat folder: a name's own folders are written into its name.
+        let part = staging.join(name.replace('%', "%25").replace('/', "%2F"));
         let Some(bytes) = decode_b64(data) else {
             let _ = std::fs::remove_file(&part);
             return log::warn!("not caching {name}: a piece's data is bad");
         };
-        if total > MAX_CACHE {
+        if total > self.max() {
             return log::warn!("not caching {name}: {total} bytes is more than the cache holds");
         }
         let have = if offset == 0 { 0 } else { std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0) };
@@ -422,33 +654,47 @@ impl SyncTerm {
         if offset + (bytes.len() as u64) < total {
             return;
         }
-        if used(&dir, &path) + total > MAX_CACHE {
+        if !self.make_room(&dir, &path, total) {
             let _ = std::fs::remove_file(&part);
-            return log::warn!("not caching {name}: the cache for this BBS is full");
+            return log::warn!("not caching {name}: the cache for this BBS is full of what this call uses");
         }
-        if let Err(e) = std::fs::rename(&part, &path) {
+        let folder = path.parent().unwrap_or(&dir);
+        if let Err(e) = std::fs::create_dir_all(folder).and_then(|_| std::fs::rename(&part, &path)) {
             let _ = std::fs::remove_file(&part);
-            log::warn!("caching {}: {e}", path.display());
+            return log::warn!("caching {}: {e}", path.display());
         }
+        self.used_now(name);
     }
 
-    /// `C;L[;pattern]`: the cached files and their MD5 sums.
+    /// `C;L[;pattern]`: the cached files and their MD5 sums. Each by its
+    /// own name, without its folders, as SyncTERM answers. Listing a file is
+    /// not using it, and its sum is worked out again only if it changed.
     fn list(&self, pattern: &str, replies: &mut Vec<u8>) {
         let mut out = b"\x1b_SyncTERM:C;L\n".to_vec();
         if let Some(dir) = &self.cache_dir {
-            let mut names: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-                .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
-                .filter(|(n, _)| glob(pattern.as_bytes(), n.as_bytes()))
-                .collect();
-            names.sort();
-            for (name, path) in names {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    out.extend_from_slice(format!("{name}\t{:x}\n", md5::compute(&bytes)).as_bytes());
-                }
+            let mut files: Vec<_> =
+                cached_files(dir).into_iter().filter(|(n, ..)| glob(pattern.as_bytes(), n.as_bytes())).collect();
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut records = Records::load(dir);
+            let mut changed = false;
+            for (name, path, meta) in files {
+                let (size, time) = stamp(&meta);
+                let sum = match records.sums.get(&name) {
+                    Some((s, t, sum)) if (*s, *t) == (size, time) => sum.clone(),
+                    _ => {
+                        let Ok(bytes) = std::fs::read(&path) else { continue };
+                        let sum = format!("{:x}", md5::compute(&bytes));
+                        records.sums.insert(name.clone(), (size, time, sum.clone()));
+                        changed = true;
+                        sum
+                    }
+                };
+                let leaf = name.rsplit('/').next().unwrap_or(&name);
+                out.extend_from_slice(format!("{leaf}\t{sum}\n").as_bytes());
+            }
+            if changed {
+                records.sums.retain(|n, _| dir.join(n).is_file());
+                records.save(dir);
             }
         }
         out.extend_from_slice(b"\x1b\\");
@@ -456,7 +702,7 @@ impl SyncTerm {
     }
 
     /// Draw `img` as DrawPPM's options say.
-    fn draw(&self, img: &Image, args: &Args, screen: &mut Screen) {
+    fn draw(&mut self, img: &Image, args: &Args, screen: &mut Screen) {
         let num = |n: &str, d: i64| args.num(n).unwrap_or(d);
         let sx = num("SX", 0).clamp(0, img.width as i64) as usize;
         let sy = num("SY", 0).clamp(0, img.height as i64) as usize;
@@ -642,6 +888,158 @@ mod tests {
     fn globbing() {
         assert!(glob(b"*", b"a.ppm") && glob(b"*.ppm", b"a.ppm") && glob(b"a?ppm", b"a.ppm"));
         assert!(!glob(b"*.jxl", b"a.ppm") && !glob(b"a", b"ab"));
+        // Classes, and nothing but a star or a class crossing a folder.
+        assert!(glob(b"[a-c]x", b"bx") && !glob(b"[!a-c]x", b"bx") && glob(b"[^a]x", b"zx") && glob(b"[]]", b"]"));
+        assert!(
+            glob(b"door/sfx/*", b"door/sfx/3") && !glob(b"*", b"door/sfx/3") && !glob(b"door?sfx/3", b"door/sfx/3")
+        );
+        assert!(glob(b"*/*/3", b"door/sfx/3") && glob(b"**", b"") && glob(b"a*", b"a") && !glob(b"[ab", b"a"));
+        // A pattern made to take for ever takes nothing.
+        let (name, pattern) = ("a".repeat(255), "*a".repeat(30) + "b");
+        let start = std::time::Instant::now();
+        assert!(!glob(pattern.as_bytes(), name.as_bytes()));
+        assert!(start.elapsed() < std::time::Duration::from_millis(10), "{:?}", start.elapsed());
+    }
+
+    /// A WAV file of `n` frames of silence, mono, 8 kHz.
+    fn wav(n: usize) -> Vec<u8> {
+        let mut f = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data".to_vec();
+        f.extend_from_slice(&((n * 2) as u32).to_le_bytes());
+        f.resize(f.len() + n * 2, 0);
+        f
+    }
+
+    fn scratch(name: &str) -> (PathBuf, SyncTerm) {
+        let dir = std::env::temp_dir().join(format!("badterm-cache-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = SyncTerm { cache_dir: Some(dir.clone()), ..Default::default() };
+        (dir, st)
+    }
+
+    fn store(st: &mut SyncTerm, s: &mut Screen, name: &str, bytes: &[u8]) {
+        apc(st, s, &format!("SyncTERM:C;S;{name};{}", BASE64.encode(bytes)));
+    }
+
+    /// A door's sounds, in its own folders, as Synchronet's doors keep them:
+    /// stored, listed by their own names, and played.
+    #[test]
+    fn names_with_folders() {
+        let (dir, mut st) = scratch("folders");
+        let mut s = Screen::new(80, 25, 0);
+        let sound = wav(800);
+        store(&mut st, &mut s, "door/sfx/3", &sound);
+        store(&mut st, &mut s, "door/music/intro.wav", &sound);
+        store(&mut st, &mut s, "top.wav", &sound);
+        assert!(dir.join("door/sfx/3").is_file());
+        let sum = format!("{:x}", md5::compute(&sound));
+        let list = |st: &mut SyncTerm, s: &mut Screen, p: &str| {
+            String::from_utf8(apc(st, s, &format!("SyncTERM:C;L;{p}"))).unwrap()
+        };
+        assert_eq!(list(&mut st, &mut s, "door/sfx/*"), format!("\x1b_SyncTERM:C;L\n3\t{sum}\n\x1b\\"));
+        assert_eq!(
+            list(&mut st, &mut s, "*"),
+            format!("\x1b_SyncTERM:C;L\ntop.wav\t{sum}\n\x1b\\"),
+            "a star stays in its folder"
+        );
+        apc(&mut st, &mut s, "SyncTERM:A;Load;S=1;door/sfx/3");
+        apc(&mut st, &mut s, "SyncTERM:A;Queue;S=1;C=2");
+        assert!(matches!(st.audio_ops[..], [crate::audio::AudioOp::Queue { channel: 2, .. }]), "the sound plays");
+        // Its sum is kept, and taken again when the file changes.
+        assert!(std::fs::read_to_string(dir.join(SUMS)).unwrap().contains(&sum));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let other = wav(801);
+        store(&mut st, &mut s, "door/sfx/3", &other);
+        assert!(list(&mut st, &mut s, "door/sfx/3").contains(&format!("{:x}", md5::compute(&other))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Names that would reach outside the cache, or into BadTerm's own
+    /// files, are written nowhere.
+    #[test]
+    fn names_that_go_elsewhere() {
+        let (dir, mut st) = scratch("elsewhere");
+        let mut s = Screen::new(80, 25, 0);
+        let outside = dir.with_extension("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+        let bad = [
+            "door/../../evil",
+            "/etc/x",
+            "a//b",
+            "a/",
+            ".staging/x",
+            "door/.hidden",
+            "RIP/variables.ini",
+            "rip/x",
+            "CON",
+            "nul.txt",
+            "com1",
+            "LPT9.dat",
+            "trailing.",
+            "trailing ",
+            "a\\b",
+            "c:x",
+            "link/x",
+            "1/2/3/4/5/6/7/8/9",
+        ];
+        for name in bad {
+            store(&mut st, &mut s, name, b"x");
+            apc(&mut st, &mut s, &format!("SyncTERM:C;Append;{name};0;1;{}", BASE64.encode(b"x")));
+        }
+        let left: Vec<_> = cached_files(&dir).into_iter().map(|f| f.0).collect();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "written through the link");
+        assert!(!dir.join("RIP").exists() && !dir.parent().unwrap().join("evil").exists());
+        // An ordinary name is fine, and so is a long folder path within bounds.
+        store(&mut st, &mut s, "1/2/3/4/5/6/7/8", b"x");
+        assert!(dir.join("1/2/3/4/5/6/7/8").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// A full cache makes room by dropping what was used longest ago, and
+    /// never a file this call has stored or used; an empty file always fits.
+    #[test]
+    fn a_full_cache_makes_room() {
+        let (dir, mut old) = scratch("room");
+        let mut s = Screen::new(80, 25, 0);
+        old.limit = 1000;
+        for name in ["a", "b", "c"] {
+            store(&mut old, &mut s, name, &[1; 300]);
+        }
+        // An earlier call's: a used longest ago, then b, then c.
+        let mut r = Records::load(&dir);
+        r.used.extend([("a".to_string(), 100), ("b".to_string(), 200), ("c".to_string(), 300)]);
+        r.save(&dir);
+        let mut st = SyncTerm { cache_dir: Some(dir.clone()), limit: 1000, ..Default::default() };
+        let names = || {
+            let mut n: Vec<String> = cached_files(&dir).into_iter().map(|f| f.0).collect();
+            n.sort();
+            n
+        };
+        // Listing a file is not using it.
+        apc(&mut st, &mut s, "SyncTERM:C;L;a");
+        store(&mut st, &mut s, "d", &[2; 300]);
+        assert_eq!(names(), ["b", "c", "d"]);
+        // Playing one is: c stays, b goes.
+        apc(&mut st, &mut s, "SyncTERM:C;LoadPBM;c");
+        store(&mut st, &mut s, "e", &[2; 300]);
+        assert_eq!(names(), ["c", "d", "e"]);
+        // Nothing left that this call has not used: refused, nothing dropped.
+        store(&mut st, &mut s, "f", &[3; 200]);
+        assert_eq!(names(), ["c", "d", "e"]);
+        // An empty store frees a file's room, however full.
+        store(&mut st, &mut s, "d", b"");
+        assert_eq!(std::fs::metadata(dir.join("d")).unwrap().len(), 0);
+        store(&mut st, &mut s, "f", &[3; 200]);
+        assert_eq!(names(), ["c", "d", "e", "f"]);
+        // BadTerm's own files are not counted.
+        std::fs::create_dir_all(dir.join("RIP")).unwrap();
+        std::fs::write(dir.join("RIP/big.icn"), [0; 900]).unwrap();
+        assert_eq!(used(&dir, Path::new("")), 800);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A JPEG XL file: `BADTERM_JXL=pic.jxl cargo test -p badterm-core jxl -- --ignored`

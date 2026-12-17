@@ -184,7 +184,7 @@ impl Audio {
                 // The fields after the S=: a file name, or the data.
                 let data = rest.iter().rfind(|f| !f.starts_with("S="))?;
                 let bytes = if verb == "Load" {
-                    let name = crate::syncterm::safe_name(data)?;
+                    let name = crate::syncterm::safe_path(data)?;
                     std::fs::read(cache?.join(name)).ok()?
                 } else {
                     crate::syncterm::decode_b64(data)?
