@@ -299,8 +299,9 @@ pub struct App {
     /// has the frame before it in the other one.
     last_changed: Vec<std::ops::Range<usize>>,
     secrets: Rc<dyn Store>,
-    /// False once the keychain has failed; passwords then stay in the file.
-    keychain_ok: bool,
+    /// Whether there is a keychain, once that is known (it has been asked,
+    /// or has failed); passwords stay in the file without one.
+    keychain_ok: Option<bool>,
     /// The calls, each in a tab, and which of them is on screen.
     tabs: Vec<Tab>,
     active: usize,
@@ -420,7 +421,7 @@ impl App {
             settings_file,
             player,
             secrets,
-            keychain_ok: true,
+            keychain_ok: None,
             tabs: Vec::new(),
             active: 0,
             last_id: 0,
@@ -567,10 +568,10 @@ impl App {
     }
 
     fn save_directory(&mut self) {
-        if self.keychain_ok
+        if self.keychain_ok != Some(false)
             && let Err(e) = secrets::migrate(&mut self.directory, &*self.secrets)
         {
-            self.keychain_ok = false;
+            self.keychain_ok = Some(false);
             log::warn!("keychain unavailable: {e}");
             self.notify("No keychain available; passwords are kept in the directory file");
         }
@@ -584,6 +585,18 @@ impl App {
         self.dialer.keep_selected(&self.directory, selected);
         // An entry's own music may have changed, for a call that is on.
         self.apply_sound();
+    }
+
+    /// Whether a password remembered now goes into a keychain (or, without
+    /// one, into the directory file): asked of the keychain the first time.
+    fn keychain_works(&mut self) -> bool {
+        *self.keychain_ok.get_or_insert_with(|| match secrets::available(&*self.secrets) {
+            Ok(()) => true,
+            Err(e) => {
+                log::info!("no keychain: {e}");
+                false
+            }
+        })
     }
 
     /// Take in what other BadTerms have saved in the directory.

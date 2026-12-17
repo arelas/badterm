@@ -537,6 +537,21 @@ fn the_directory_answers_the_mouse() {
     assert_eq!(s.app.front(), Front::Terminal);
 }
 
+/// Without a keychain, the SSH login's "remember" says the password goes
+/// into the directory file before the first one is remembered, not after.
+#[test]
+fn remember_says_where_the_password_goes() {
+    let mut s = Seat::new("keychain");
+    s.app.secrets = Rc::new(Memory { broken: true, ..Memory::default() });
+    assert!(!s.app.keychain_works());
+    let mut s = Seat::new("keychain-there");
+    assert!(s.app.keychain_works());
+    // Once it has failed, it is not asked again.
+    s.app.secrets = Rc::new(Memory { broken: true, ..Memory::default() });
+    s.app.keychain_ok = Some(false);
+    assert!(!s.app.keychain_works());
+}
+
 /// A damaged directory and settings file are each kept beside it, and the
 /// window says where, in full: the names are on the screen, not cut off.
 #[test]

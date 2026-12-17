@@ -369,9 +369,10 @@ impl App {
                     }
                 }
                 SessionEvent::AuthPrompt => {
+                    let keychain = self.keychain_works();
                     let tab = &mut self.tabs[t];
                     let Some(p) = tab.session.auth_prompt() else { continue };
-                    tab.login = Some(LoginPrompt::new(p, tab.index.is_some(), self.keychain_ok));
+                    tab.login = Some(LoginPrompt::new(p, tab.index.is_some(), keychain));
                     tab.scroll = 0;
                     if on_screen {
                         self.dialer_open = false;
