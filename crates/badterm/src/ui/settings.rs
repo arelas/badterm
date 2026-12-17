@@ -32,7 +32,7 @@ pub enum Action {
     Export(String),
 }
 
-const ITEMS: [&str; 32] = [
+const ITEMS: [&str; 33] = [
     "Phosphor mode",
     "Scanlines",
     "Character cells",
@@ -65,6 +65,7 @@ const ITEMS: [&str; 32] = [
     "New entries' font",
     "New entries' screen",
     "BadTerm's screens",
+    "Volume",
 ];
 const I_CRT: usize = 0;
 const I_SCANLINES: usize = 1;
@@ -95,6 +96,7 @@ const I_HOTKEYS: usize = 28;
 const I_ENTRY_FONT: usize = 29;
 const I_ENTRY_SCREEN: usize = 30;
 const I_ART: usize = 31;
+const I_VOLUME: usize = 32;
 /// Items typed in, like the folders: Enter opens a prompt.
 const TEXT_ITEMS: [usize; 3] = [I_PORT, I_INIT, I_DIAL];
 /// Items that open something rather than having a value.
@@ -103,7 +105,10 @@ const ACTIONS: [usize; 5] = [I_MACROS, I_HOTKEYS, I_COLORS, I_IMPORT, I_EXPORT];
 /// The tabs, and the items on each.
 const TABS: [(&str, &[usize]); 5] = [
     ("Display", &[I_CRT, I_GLOW, I_SCANLINES, I_CURVATURE, I_NINE_DOT, I_ASPECT, I_SCALING, I_BEZEL]),
-    ("General", &[I_SPLASH, I_MUSIC, I_BELL, I_REDIAL, I_UPDATES, I_ENTRY_FONT, I_ENTRY_SCREEN, I_MACROS, I_HOTKEYS]),
+    (
+        "General",
+        &[I_SPLASH, I_MUSIC, I_VOLUME, I_BELL, I_REDIAL, I_UPDATES, I_ENTRY_FONT, I_ENTRY_SCREEN, I_MACROS, I_HOTKEYS],
+    ),
     ("Folders", &[I_FOLDER, I_FOLDER + 1, I_FOLDER + 2, I_FOLDER + 3, I_FOLDER + 4]),
     ("Colors", &[I_SCHEME, I_ART, I_COLORS, I_IMPORT, I_EXPORT]),
     ("Modem", &[I_PORT, I_SPEED, I_FLOW, I_INIT, I_DIAL]),
@@ -154,6 +159,8 @@ pub struct SettingsUi {
     bezels: Vec<String>,
     /// The folders BadTerm uses when none is chosen.
     folder_defaults: Vec<PathBuf>,
+    /// Where sound goes, or why it doesn't.
+    pub sound: String,
 }
 
 impl SettingsUi {
@@ -500,6 +507,10 @@ impl SettingsUi {
             }
             I_REDIAL => s.redial = !s.redial,
             I_SPLASH => s.splash = !s.splash,
+            I_VOLUME => {
+                let v = s.volume / 10;
+                s.volume = 10 * if back { v.saturating_sub(1) } else { (v + 1).min(10) };
+            }
             I_ART => {
                 let all = metal::Art::ALL;
                 let i = all.iter().position(|&a| a == s.art).unwrap_or(0);
@@ -680,6 +691,10 @@ impl SettingsUi {
                 ScaleMode::Fit => "As large as fits, keeping the shape".to_string(),
                 ScaleMode::Stretch => "Fills the window; the shape follows it".to_string(),
             },
+            (I_MUSIC | I_VOLUME, ..) if self.sound.is_empty() => {
+                "Where sound goes is said here once there is some".into()
+            }
+            (I_MUSIC | I_VOLUME, ..) => format!("Sound goes to: {}", truncate(&self.sound, 50)),
             (I_ART, ..) => match settings.art {
                 metal::Art::Alive => "The logo's metal and fire".to_string(),
                 metal::Art::Still => "The logo's metal and fire, standing still".to_string(),
@@ -722,6 +737,7 @@ impl SettingsUi {
             I_INIT => s.modem.init.clone(),
             I_DIAL => s.modem.dial.clone(),
             I_ART => s.art.name().into(),
+            I_VOLUME => format!("{}%", s.volume),
             I_SPLASH => if s.splash { "On, 2 seconds" } else { "Off" }.into(),
             I_UPDATES => if s.check_updates { "On, once a day" } else { "Off" }.into(),
             I_SCHEME => self.scheme_name(&s.colors).unwrap_or("Custom").into(),

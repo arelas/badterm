@@ -34,8 +34,7 @@ impl App {
         };
         let mut session = Session::new(entry, cols as usize, rows as usize, config);
         session.term.keys.available = true;
-        session.term.music_on_csi_m = self.settings.music == Music::All;
-        session.term.music_enabled = self.settings.music != Music::Off;
+        self.settings.sound_for(&mut session.term);
         session.term.syncterm.cache_dir = Some(self.paths.bbs_cache.join(cache_folder(&session.entry)));
         session.term.download_dir = Some(downloads);
         session.term.fonts_dir = Some(self.paths.fonts.clone());
@@ -85,8 +84,8 @@ impl App {
         tab.attention = false;
         let title = tab.title.clone();
         self.active = t;
-        // Music and a selection belong to the call that was showing.
-        self.player.stop();
+        // Its music is heard now; a selection belonged to the one before.
+        self.player.show(tab.id);
         self.selection = None;
         self.dragging = false;
         self.mouse_held = None;
@@ -102,10 +101,10 @@ impl App {
         self.stop_script(t, None);
         let len = self.tabs.len();
         let on_screen = t == self.active;
-        self.tabs.remove(t);
+        let closed = self.tabs.remove(t);
+        self.player.forget(closed.id);
         if self.tabs.is_empty() {
             self.active = 0;
-            self.player.stop();
             self.selection = None;
             return self.set_title("BadTerm");
         }
@@ -234,10 +233,8 @@ impl App {
         if closed {
             // The music ends with the call: a BBS cannot reach a line that is
             // down to stop what it queued, and a loop would play on for ever.
-            if on_screen {
-                self.player.stop();
-            }
             let tab = &mut self.tabs[t];
+            self.player.forget(tab.id);
             if tab.login.as_ref().is_some_and(|l| l.rip) {
                 tab.login = None;
             }
@@ -303,16 +300,16 @@ impl App {
                     }
                     self.tabs[t].title = title;
                 }
-                // Only the call on screen plays music.
+                // (Only the call on screen is heard.)
                 SessionEvent::Term(TermEvent::Music(tones)) => {
-                    if on_screen && self.settings.music != Music::Off {
-                        self.player.play(tones);
+                    if self.settings.music != Music::Off {
+                        self.player.play(self.tabs[t].id, tones);
                     }
                 }
                 // SyncTERM's audio; Alt-M's "off" silences it too.
                 SessionEvent::Term(TermEvent::Audio(op)) => {
-                    if on_screen && self.settings.music != Music::Off {
-                        self.player.audio(op);
+                    if self.settings.music != Music::Off {
+                        self.player.audio(self.tabs[t].id, op);
                     }
                 }
                 SessionEvent::Notice(msg) => self.notify_from(t, msg),
@@ -506,8 +503,10 @@ impl App {
         }
         self.last_bell = Some(now);
         let mode = self.bell_mode(t);
-        if mode.sound() {
-            self.player.play(vec![badterm_core::music::Tone { hz: 880, ms: 120 }]);
+        if mode == BellMode::System {
+            crate::sound::system_bell();
+        } else if mode.sound() {
+            self.player.bell();
         }
         if mode.visual() && on_screen {
             self.flash_until = Some(now + FLASH);

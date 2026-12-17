@@ -294,6 +294,8 @@ impl App {
         crate::hotkeys::set(&settings.hotkeys);
         ui::theme::set_current(settings.colors);
         ui::metal::set_art(settings.art);
+        let mut player = Player::default();
+        player.set_volume(settings.volume);
         let secrets: Rc<dyn Store> = Rc::new(Keychain);
         let mut dialer = DialerUi::new(paths.files.clone(), secrets.clone());
         dialer.scripts_dir = paths.scripts.clone();
@@ -351,7 +353,7 @@ impl App {
             present_all: true,
             last_changed: Vec::new(),
             settings,
-            player: Player::default(),
+            player,
             secrets,
             keychain_ok: true,
             tabs: Vec::new(),

@@ -113,6 +113,8 @@ impl Encoding {
 }
 
 const MAX_PARAMS: usize = 32;
+/// The longest music string there is, as in CTerm.
+const MAX_MUSIC: usize = 1024;
 const MAX_STRING: usize = 4096;
 /// The Device Attributes reply: "CTerm" and the revision whose sequences
 /// BadTerm follows (1.332: the blob, flip and zoom graphics commands).
@@ -171,9 +173,15 @@ pub struct Terminal {
     pub music_enabled: bool,
     /// `MF` (the default, as in BASIC and CTerm): the BBS's text waits
     /// while a tune plays; `MB`: it plays behind. Kept from tune to tune.
-    music_fore: bool,
+    music: music::Player,
+    /// What the BBS set with `CSI = Ps M` (CTSAM).
+    music_asked: Option<u32>,
+    /// What holds the text is a tune.
+    music_hold: bool,
+    /// How long after it is sent on a sound is heard.
+    pub audio_delay: std::time::Duration,
     /// The tune began with `CSI M`, whose `M` may be the start of `MF`.
-    music_via_m: bool,
+    music_bare: bool,
     /// `CSI ? 80 h` (DECSDM): sixel pictures go at the top left of the
     /// screen and don't scroll it.
     pub sixel_display_mode: bool,
@@ -232,8 +240,11 @@ impl Terminal {
             encoding: Encoding::Cp437,
             music_on_csi_m: false,
             music_enabled: true,
-            music_fore: true,
-            music_via_m: false,
+            music: Default::default(),
+            music_asked: None,
+            music_hold: false,
+            audio_delay: Default::default(),
+            music_bare: false,
             sixel_display_mode: false,
             state: State::Ground,
             string_kind: State::IgnoreString,
@@ -326,6 +337,51 @@ impl Terminal {
 
     pub fn skypix(&self) -> Option<&crate::skypix::Skypix> {
         self.skypix.as_deref()
+    }
+
+    /// A whole music string has come.
+    fn music_string(&mut self) {
+        self.state = State::Ground;
+        let mut tune = std::mem::take(&mut self.osc);
+        // After CSI M and CSI |, a tune starting B, F, L, S (or N without a
+        // number) means M and that: CSI MF is MF, not F.
+        if self.music_bare {
+            let first = tune.first().map(|b| b.to_ascii_uppercase());
+            let digit_next = tune.get(1).is_some_and(u8::is_ascii_digit);
+            if matches!(first, Some(b'B' | b'F' | b'L' | b'S')) || first == Some(b'N') && !digit_next {
+                tune.insert(0, b'M');
+            }
+        }
+        let tones = self.music.play(&tune);
+        self.osc = tune;
+        if tones.is_empty() {
+            return;
+        }
+        let length = std::time::Duration::from_millis(tones.iter().map(|t| t.ms as u64).sum());
+        let end = self.syncterm.audio.music(length) + self.audio_delay;
+        self.events.push(TermEvent::Music(tones));
+        // In the foreground, nothing more shows until it has been heard, and
+        // what was playing before it (a minute at most).
+        if self.music.foreground && self.music_enabled {
+            let longest = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            self.syncterm.hold = Some(end.min(longest));
+            self.music_hold = true;
+        }
+    }
+
+    /// Play music, or not: a screen that waits for a tune stops waiting when
+    /// music is turned off.
+    pub fn play_music(&mut self, on: bool) {
+        self.music_enabled = on;
+        if !on && std::mem::take(&mut self.music_hold) && self.syncterm.hold.is_some() {
+            self.syncterm.hold = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Which sequences start music: `CSI |` always, from 1 `CSI N`, and at 2
+    /// `CSI M`. The BBS's word for it (`CSI = Ps M`), or the user's.
+    fn music_level(&self) -> u32 {
+        self.music_asked.unwrap_or(if self.music_on_csi_m { 2 } else { 1 })
     }
 
     /// After SkyPix has drawn: its replies, bells and cursor.
@@ -476,6 +532,7 @@ impl Terminal {
         }
         if self.syncterm.hold.is_some_and(|t| now >= t) {
             self.syncterm.hold = None;
+            self.music_hold = false;
             let held = std::mem::take(&mut self.held);
             self.feed(&held);
         }
@@ -537,46 +594,18 @@ impl Terminal {
                 _ => {}
             },
             State::Music => match b {
-                0x0E => {
-                    self.state = State::Ground;
-                    // After CSI M, a tune starting B, F, L, S (or N without
-                    // a number) means M and that: CSI MF is MF, not F.
-                    let mut tune = std::mem::take(&mut self.osc);
-                    if self.music_via_m {
-                        let first = tune.first().map(|b| b.to_ascii_uppercase());
-                        let digit_next = tune.get(1).is_some_and(u8::is_ascii_digit);
-                        if matches!(first, Some(b'B' | b'F' | b'L' | b'S')) || first == Some(b'N') && !digit_next {
-                            tune.insert(0, b'M');
-                        }
-                    }
-                    // The last MF or MB says how this and later tunes play.
-                    for w in tune.windows(2) {
-                        if w[0].eq_ignore_ascii_case(&b'M') {
-                            match w[1].to_ascii_uppercase() {
-                                b'F' => self.music_fore = true,
-                                b'B' => self.music_fore = false,
-                                _ => {}
-                            }
-                        }
-                    }
-                    let tones = music::parse(&tune);
-                    self.osc = tune;
-                    if !tones.is_empty() {
-                        let ms: u64 = tones.iter().map(|t| t.ms as u64).sum();
-                        let length = std::time::Duration::from_millis(ms);
-                        self.syncterm.audio.music(length);
-                        self.events.push(TermEvent::Music(tones));
-                        // In the foreground, nothing more shows until it ends
-                        // (a minute at most).
-                        if self.music_fore && self.music_enabled {
-                            let wait = length.min(std::time::Duration::from_secs(60));
-                            self.syncterm.hold = Some(std::time::Instant::now() + wait);
-                        }
+                0x0E => self.music_string(),
+                _ if music::is_music(b) => {
+                    if self.osc.len() < MAX_MUSIC {
+                        self.osc.push(b);
                     }
                 }
-                _ if self.osc.len() < MAX_STRING => self.osc.push(b),
-                // Too long to be music: give up on it.
-                _ => self.state = State::Ground,
+                // Not music after all, or a tune cut short: it is dropped,
+                // and this is the next of what the BBS is sending.
+                _ => {
+                    self.state = State::Ground;
+                    self.byte(b);
+                }
             },
             State::StringEsc => {
                 if b == b'\\' {
@@ -797,6 +826,8 @@ impl Terminal {
                 self.mouse = Default::default();
                 self.keys.reset();
                 self.bracketed_paste = false;
+                self.music = Default::default();
+                self.music_asked = None;
             }
             b'D' => self.screen.line_feed(),
             b'E' => {
@@ -992,6 +1023,11 @@ impl Terminal {
                 }
                 return;
             }
+            // CTSAM: which sequences start music.
+            b'=' if b == b'M' => {
+                self.music_asked = Some(self.params.first().copied().unwrap_or(0).min(2));
+                return;
+            }
             // CTerm's older way to load a font: the font's bytes follow.
             b'=' if b == b'{' => {
                 let slot = self.params.first().copied().unwrap_or(255).min(255) as u8;
@@ -1020,9 +1056,9 @@ impl Terminal {
             }
         }
         let no_params = self.params.is_empty();
-        if b == b'|' || no_params && (b == b'N' || b == b'M' && self.music_on_csi_m) {
+        if b == b'|' || no_params && (b == b'N' && self.music_level() >= 1 || b == b'M' && self.music_level() >= 2) {
             self.state = State::Music;
-            self.music_via_m = b == b'M';
+            self.music_bare = b != b'N';
             self.osc.clear();
             return;
         }
@@ -1383,18 +1419,65 @@ mod tests {
         let mut t = term();
         // Muted, so the text doesn't wait for the tunes (see below).
         t.music_enabled = false;
-        t.feed(b"Hi\x1b[NMLO3A\x0e there\x1b[|MLO3A8\x0e");
+        t.feed(b"Hi\x1b[NMLO2A\x0e there\x1b[|MLO2A8\x0e");
         assert_eq!(line(&t, 0), "Hi there");
-        let a = Tone { hz: 440, ms: 500 };
+        let a = Tone { hz: 440.0, ms: 500 };
         assert_eq!(t.take_events(), [TermEvent::Music(vec![a]), TermEvent::Music(vec![Tone { ms: 250, ..a }])]);
 
         // ESC [ M is delete-line unless music is wanted there.
         t.feed(b"\x1b[2;1Hx\x1b[1;1H\x1b[M");
         assert_eq!(line(&t, 0), "x");
         t.music_on_csi_m = true;
-        t.feed(b"\x1b[MMLO3A\x0e\x1b[1M");
+        t.feed(b"\x1b[MMLO2A4\x0e\x1b[1M");
         assert_eq!(t.take_events(), [TermEvent::Music(vec![a])]);
         assert_eq!(line(&t, 0), "");
+    }
+
+    /// CTSAM: the BBS says which sequences start music, until a reset.
+    #[test]
+    fn the_bbs_says_what_starts_music() {
+        let mut t = term();
+        t.music_enabled = false;
+        t.feed(b"\x1b[=2M\x1b[MFO3C\x0e");
+        assert!(matches!(t.take_events()[..], [TermEvent::Music(_)]));
+        assert_eq!(line(&t, 0), "");
+        t.feed(b"\x1b[=0M\x1b[NO3C\x0e");
+        assert!(t.take_events().iter().all(|e| !matches!(e, TermEvent::Music(_))));
+        t.feed(b"\x1b[|O3C\x0e");
+        assert!(t.take_events().iter().any(|e| matches!(e, TermEvent::Music(_))));
+        t.feed(b"\x1bc\x1b[NO3C\x0e");
+        assert!(matches!(t.take_events()[..], [TermEvent::Music(_)]));
+    }
+
+    /// A string that is not music, or is cut short, costs nothing of the
+    /// screen that follows.
+    #[test]
+    fn what_is_not_music_is_shown() {
+        let mut t = term();
+        t.feed(b"before \x1b[N\r\n\x1b[1;32mWelcome");
+        assert_eq!((line(&t, 0).as_str(), line(&t, 1).as_str()), ("before", "Welcome"));
+        assert!(t.screen.row(1)[0].flags & crate::screen::flags::BOLD != 0 && t.screen.row(1)[0].fg == Color::Pc(2));
+        t.feed(b"\x1b[NT120O3CDEF\x1b[3;1HNext!");
+        assert_eq!(line(&t, 2), "Next!");
+        assert!(t.take_events().iter().all(|e| !matches!(e, TermEvent::Music(_))));
+        // One that goes on for ever is cut, and ends where it says it does.
+        t.feed(b"\x1b[N");
+        t.feed(&b"C".repeat(5000));
+        t.feed(b"\x0e\x1b[4;1HAfter");
+        assert!(matches!(&t.take_events()[..], [TermEvent::Music(m)] if m.len() == 2 * MAX_MUSIC || m.len() > 100));
+    }
+
+    /// The text waits for what was already playing too, and not at all once
+    /// music is turned off.
+    #[test]
+    fn the_text_waits_for_all_of_the_music() {
+        let mut t = term();
+        t.feed(b"\x1b[NMBMLT60L1CC\x0e\x1b[NMFT240L8C\x0eText");
+        let left = t.next_poll().expect("held") - std::time::Instant::now();
+        assert!(left > std::time::Duration::from_millis(7900), "{left:?}");
+        t.play_music(false);
+        t.poll(t.next_poll().expect("held"));
+        assert_eq!(line(&t, 0), "Text");
     }
 
     #[test]

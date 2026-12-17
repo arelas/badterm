@@ -291,11 +291,13 @@ pub const SCREEN_MODES: [(u16, u16); 10] =
     [(80, 25), (80, 28), (80, 30), (80, 43), (80, 50), (80, 60), (40, 25), (132, 25), (132, 37), (132, 52)];
 
 /// What the bell (Ctrl-G) does.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BellMode {
+    /// The system's alert, as loud as it is set there and in its sounds
+    /// (Windows and macOS).
+    System,
     /// A beep.
-    #[default]
     Sound,
     /// The screen flashes.
     Visual,
@@ -303,11 +305,24 @@ pub enum BellMode {
     Off,
 }
 
+impl Default for BellMode {
+    /// What the system's other programs do, where there is such a thing.
+    fn default() -> BellMode {
+        if cfg!(any(windows, target_os = "macos")) { BellMode::System } else { BellMode::Sound }
+    }
+}
+
 impl BellMode {
-    pub const ALL: [BellMode; 4] = [BellMode::Sound, BellMode::Visual, BellMode::Both, BellMode::Off];
+    /// The ones to choose from on this system.
+    pub const ALL: &[BellMode] = if cfg!(any(windows, target_os = "macos")) {
+        &[BellMode::System, BellMode::Sound, BellMode::Visual, BellMode::Both, BellMode::Off]
+    } else {
+        &[BellMode::Sound, BellMode::Visual, BellMode::Both, BellMode::Off]
+    };
 
     pub fn name(self) -> &'static str {
         match self {
+            BellMode::System => "The system's",
             BellMode::Sound => "Beep",
             BellMode::Visual => "Flash",
             BellMode::Both => "Beep and flash",
@@ -316,7 +331,8 @@ impl BellMode {
     }
 
     pub fn sound(self) -> bool {
-        matches!(self, BellMode::Sound | BellMode::Both)
+        // (Settings from another system: here, a beep.)
+        matches!(self, BellMode::System | BellMode::Sound | BellMode::Both)
     }
 
     pub fn visual(self) -> bool {

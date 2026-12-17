@@ -262,13 +262,16 @@ impl Audio {
         None
     }
 
-    /// ANSI music started on channel 0, playing for `length`.
-    pub fn music(&mut self, length: Duration) {
+    /// ANSI music queued on channel 0, playing for `length`, after what is
+    /// queued there already. When it ends.
+    pub fn music(&mut self, length: Duration) -> Instant {
         let now = Instant::now();
-        self.busy[0] = match self.busy[0] {
-            Busy::Until(t) if t > now => Busy::Until(t + length),
-            _ => Busy::Until(now + length),
+        let end = match self.busy[0] {
+            Busy::Until(t) if t > now => t + length,
+            _ => now + length,
         };
+        self.busy[0] = Busy::Until(end);
+        end
     }
 
     fn playing(&self, channel: usize, now: Instant) -> bool {

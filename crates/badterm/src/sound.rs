@@ -10,9 +10,16 @@
 //! headphones are unplugged, the system's default changes. It is opened
 //! again, on whatever the default is then. While there is none, sounds go
 //! on unheard by the clock, so music is where it should be when there is.
+//! After a while with nothing to play it is let go of: an output kept open
+//! keeps a computer from sleeping.
+//!
+//! Each call has a mixer of its own. The one on screen is heard; the others
+//! go on by the clock, so a BBS that was told its music plays is right, and
+//! what one BBS sets is nothing to another. The bell is in none of them.
 
-use std::collections::VecDeque;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,25 +42,52 @@ const RETRY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 }
 const RETRY_LOST: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 2000 });
 const RETRY_NEVER: Duration = Duration::from_millis(if cfg!(test) { 80 } else { 30_000 });
 
+/// How long an output is kept with nothing to play.
+const REST: Duration = Duration::from_millis(if cfg!(test) { 1000 } else { 10_000 });
+/// How long after a sound is sent on it is heard: what is queued for the
+/// output, and the chunk before it.
+pub const DELAY: Duration = Duration::from_millis(100);
+
+/// The bell: a short high tone.
+const BELL: Tone = Tone { hz: 880.0, ms: 120 };
+
+/// What the sound thread is told; the numbers are calls' ids.
 enum Cmd {
-    Play(Vec<Tone>),
-    Audio(AudioOp),
-    Stop,
+    Play(u64, Vec<Tone>),
+    Audio(u64, AudioOp),
+    Bell,
+    /// This call is on screen: it is the one that is heard.
+    Show(u64),
+    /// Everything a call plays or has queued stops; its levels stay.
+    Stop(u64),
+    /// The call is over: nothing of it stays.
+    Drop(u64),
+    /// How loud all of it is, from 0 to 1.
+    Volume(f32),
 }
 
 /// The sound player. The audio thread and output start on first use.
 #[derive(Default)]
 pub struct Player {
     tx: Option<Sender<Cmd>>,
+    /// Told to the thread when it starts.
+    shown: u64,
+    volume: Option<f32>,
+    /// Where sound goes, or why it goes nowhere.
+    status: Arc<Mutex<String>>,
 }
 
 impl Player {
     fn send(&mut self, cmd: Cmd) {
+        let (shown, volume) = (self.shown, self.volume);
+        let status = self.status.clone();
         let tx = self.tx.get_or_insert_with(|| {
             let (tx, rx) = mpsc::channel();
+            let _ = tx.send(Cmd::Show(shown));
+            let _ = tx.send(Cmd::Volume(volume.unwrap_or(1.0)));
             thread::Builder::new()
                 .name("sound".into())
-                .spawn(move || run(rx, backend::open))
+                .spawn(move || run(rx, &status, backend::open))
                 .map_err(|e| log::warn!("starting the sound thread: {e}"))
                 .ok();
             tx
@@ -61,21 +95,77 @@ impl Player {
         let _ = tx.send(cmd);
     }
 
-    /// Queue tones after whatever music is playing.
-    pub fn play(&mut self, tones: Vec<Tone>) {
-        self.send(Cmd::Play(tones));
-    }
-
-    /// A SyncTERM audio command.
-    pub fn audio(&mut self, op: AudioOp) {
-        self.send(Cmd::Audio(op));
-    }
-
-    /// Stop everything and forget anything queued.
-    pub fn stop(&mut self) {
+    /// Tell the thread something that starts nothing by itself.
+    fn mention(&mut self, cmd: Cmd) {
         if self.tx.is_some() {
-            self.send(Cmd::Stop);
+            self.send(cmd);
         }
+    }
+
+    /// Queue tones after whatever music `call` is playing.
+    pub fn play(&mut self, call: u64, tones: Vec<Tone>) {
+        self.send(Cmd::Play(call, tones));
+    }
+
+    /// A SyncTERM audio command, from `call`.
+    pub fn audio(&mut self, call: u64, op: AudioOp) {
+        self.send(Cmd::Audio(call, op));
+    }
+
+    /// Ring the bell, over whatever is playing.
+    pub fn bell(&mut self) {
+        self.send(Cmd::Bell);
+    }
+
+    /// `call` is on screen now: it is the one that is heard.
+    pub fn show(&mut self, call: u64) {
+        self.shown = call;
+        self.mention(Cmd::Show(call));
+    }
+
+    /// Stop everything `call` plays, and forget anything it queued.
+    pub fn stop(&mut self, call: u64) {
+        self.mention(Cmd::Stop(call));
+    }
+
+    /// `call` is over.
+    pub fn forget(&mut self, call: u64) {
+        self.mention(Cmd::Drop(call));
+    }
+
+    /// How loud, in percent. Whether that is a change from what it was set
+    /// to before.
+    pub fn set_volume(&mut self, percent: u8) -> bool {
+        let v = percent.min(100) as f32 / 100.0;
+        // By ear: half way is about half as loud.
+        let before = self.volume.replace(v * v);
+        self.mention(Cmd::Volume(v * v));
+        before.is_some_and(|b| b != v * v)
+    }
+
+    /// Where the sound goes: the system's name for it, or why there is none.
+    /// Empty until something has been played.
+    pub fn status(&self) -> String {
+        self.status.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+/// The system's own alert, as its user has set it up. Where there is none
+/// worth the name (Linux), [`Player::bell`] is the bell.
+pub fn system_bell() {
+    #[cfg(windows)]
+    // SAFETY: plays a sound by its number; MB_OK is the default one.
+    unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "AppKit", kind = "framework")]
+        unsafe extern "C" {
+            fn NSBeep();
+        }
+        // SAFETY: takes nothing and may be called from any thread.
+        unsafe { NSBeep() };
     }
 }
 
@@ -88,37 +178,134 @@ trait Output {
     fn gone(&self) -> bool {
         false
     }
+    /// Nothing more comes for now: play what is still waiting for more.
+    fn settle(&mut self) {}
+    /// What it is, for the settings.
+    fn name(&self) -> &'static str {
+        ""
+    }
 }
 
 /// An output, or why there is none.
 type Opened = Result<Box<dyn Output>, String>;
 
-fn run(rx: Receiver<Cmd>, mut open: impl FnMut() -> Opened) {
-    let mut mixer = Mixer::new(audio::RATE);
-    let mut rate = audio::RATE;
+/// Every call's mixer, and the bell.
+struct Desk {
+    rate: u32,
+    calls: HashMap<u64, Mixer>,
+    shown: u64,
+    volume: f32,
+    /// What is left of the bell, and what makes it.
+    bell: Option<Tone>,
+    ringer: Synth,
+}
+
+impl Desk {
+    fn new(rate: u32) -> Desk {
+        Desk { rate, calls: HashMap::new(), shown: 0, volume: 1.0, bell: None, ringer: Synth::new(rate) }
+    }
+
+    fn command(&mut self, cmd: Cmd) {
+        let rate = self.rate;
+        match cmd {
+            Cmd::Play(call, tones) => self.calls.entry(call).or_insert_with(|| Mixer::new(rate)).play(tones),
+            Cmd::Audio(call, op) => self.calls.entry(call).or_insert_with(|| Mixer::new(rate)).audio(op),
+            Cmd::Bell => {
+                self.bell = Some(BELL);
+                self.ringer.next_note();
+            }
+            Cmd::Show(call) => self.shown = call,
+            Cmd::Stop(call) => {
+                if let Some(m) = self.calls.get_mut(&call) {
+                    m.stop();
+                }
+            }
+            Cmd::Drop(call) => drop(self.calls.remove(&call)),
+            Cmd::Volume(v) => self.volume = v,
+        }
+    }
+
+    /// Another output, at another rate: everything goes on from where it is.
+    fn set_rate(&mut self, rate: u32) {
+        self.rate = rate;
+        self.ringer = Synth::new(rate);
+        self.calls.values_mut().for_each(|m| m.set_rate(rate));
+    }
+
+    fn idle(&self) -> bool {
+        self.bell.is_none() && self.calls.values().all(Mixer::idle)
+    }
+
+    /// The next `ms` milliseconds: the call on screen and the bell. The
+    /// other calls play them to nobody.
+    fn output(&mut self, ms: u32) -> Vec<f32> {
+        let frames = self.rate * ms / 1000;
+        let mut out = vec![0f32; frames as usize * 2];
+        for (call, m) in self.calls.iter_mut().filter(|(_, m)| !m.idle()) {
+            let mixed = m.output(frames);
+            if *call == self.shown {
+                out = mixed;
+            }
+        }
+        if let Some(tone) = &mut self.bell {
+            let ms = tone.ms.min(ms);
+            for (both, b) in out.chunks_mut(2).zip(self.ringer.render(*tone, ms)) {
+                both.iter_mut().for_each(|s| *s = (*s + b).clamp(-1.0, 1.0));
+            }
+            tone.ms -= ms;
+            if tone.ms == 0 {
+                self.bell = None;
+            }
+        }
+        out.iter_mut().for_each(|s| *s *= self.volume);
+        out
+    }
+}
+
+fn run(rx: Receiver<Cmd>, status: &Mutex<String>, mut open: impl FnMut() -> Opened) {
+    let mut desk = Desk::new(audio::RATE);
     let mut out: Option<Box<dyn Output>> = None;
     let (mut again, mut wait) = (Instant::now(), RETRY);
     // Whether there ever was one, and whether it has been said that there is
     // none (once is enough).
     let (mut had, mut said) = (false, false);
+    let say = |what: String| {
+        if let Ok(mut s) = status.lock() {
+            *s = what;
+        }
+    };
     // When the next chunk is due, while nothing but the clock takes them.
     let mut due = Instant::now();
     loop {
-        // Wait for something to play.
-        if mixer.idle() {
-            match rx.recv() {
-                Ok(cmd) => mixer.command(cmd),
-                Err(_) => return,
-            }
+        // Wait for something to play, and after a while without the output.
+        if desk.idle() {
+            let cmd = match &mut out {
+                Some(o) => {
+                    o.settle();
+                    match rx.recv_timeout(REST) {
+                        Err(RecvTimeoutError::Timeout) => {
+                            (out, again, wait) = (None, Instant::now(), RETRY);
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return,
+                        Ok(cmd) => cmd,
+                    }
+                }
+                None => match rx.recv() {
+                    Ok(cmd) => cmd,
+                    Err(_) => return,
+                },
+            };
+            desk.command(cmd);
         }
         loop {
             match rx.try_recv() {
-                Ok(cmd) => mixer.command(cmd),
+                Ok(cmd) => desk.command(cmd),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
         }
-        if mixer.idle() {
+        if desk.idle() {
             continue;
         }
         // One that went away while nothing played is changed before the next
@@ -130,13 +317,14 @@ fn run(rx: Receiver<Cmd>, mut open: impl FnMut() -> Opened) {
             match open() {
                 Ok(o) => {
                     (wait, had, said) = (RETRY, true, false);
-                    if o.rate() != rate {
-                        rate = o.rate();
-                        mixer.set_rate(rate);
+                    if o.rate() != desk.rate {
+                        desk.set_rate(o.rate());
                     }
+                    say(o.name().to_string());
                     out = Some(o);
                 }
                 Err(e) => {
+                    say(format!("None: {e}"));
                     if !std::mem::replace(&mut said, true) {
                         log::warn!("audio: no sound: {e}");
                     }
@@ -145,7 +333,7 @@ fn run(rx: Receiver<Cmd>, mut open: impl FnMut() -> Opened) {
                 }
             }
         }
-        let samples = mixer.output(rate * CHUNK_MS / 1000);
+        let samples = desk.output(CHUNK_MS);
         if let Some(o) = &mut out {
             if !o.write(&samples) {
                 log::warn!("audio: the output went away; opening it again");
@@ -241,6 +429,9 @@ struct Buf {
     gain: (f32, f32),
     /// Fading away over (frames, of how many), after a crossfade or flush.
     decay: Option<(usize, usize)>,
+    /// It comes in, or goes, in a crossfade: the two together keep as loud
+    /// as either, rather than sinking half way.
+    cross: bool,
 }
 
 impl Buf {
@@ -270,20 +461,24 @@ impl Buf {
         let at = |k: usize, c: usize| pcm[k * 2 + c] as f32 / 32768.0;
         let (l, r) = (at(i, 0) + (at(j, 0) - at(i, 0)) * t, at(i, 1) + (at(j, 1) - at(i, 1)) * t);
         let mut g = 1.0;
+        let cross = self.cross;
+        let curve = |x: f32| if cross { (x * std::f32::consts::FRAC_PI_2).sin() } else { x };
         let played = self.pos as usize;
         if self.fade_in > 0 && played < self.fade_in {
-            g *= played as f32 / self.fade_in as f32;
+            g *= curve(played as f32 / self.fade_in as f32);
         }
         if self.fade_out > 0 && !self.looped && n - i < self.fade_out {
             g *= (n - i) as f32 / self.fade_out as f32;
         }
         if let Some((left, total)) = &mut self.decay {
-            g *= *left as f32 / (*total).max(1) as f32;
+            g *= curve(*left as f32 / (*total).max(1) as f32);
             *left = left.saturating_sub(1);
         }
         self.pos += step;
         if self.looped && self.pos as usize >= n {
             self.pos -= n as f64;
+            // Only its first pass fades in.
+            self.fade_in = 0;
         }
         (l * g * self.gain.0, r * g * self.gain.1)
     }
@@ -353,31 +548,31 @@ impl Mixer {
         self.music.is_empty() && self.music_buf.is_empty() && self.channels.iter().all(Channel::idle)
     }
 
-    fn command(&mut self, cmd: Cmd) {
-        match cmd {
-            Cmd::Play(t) => self.music.extend(t),
-            Cmd::Stop => {
-                self.music.clear();
-                self.music_buf.clear();
-                for c in &mut self.channels {
-                    c.queue.clear();
-                    c.fading.clear();
-                }
-                self.limiter.reset();
-            }
-            Cmd::Audio(op) => self.audio(op),
+    fn play(&mut self, tones: Vec<Tone>) {
+        self.music.extend(tones);
+    }
+
+    /// Stop everything and forget anything queued. The channels' levels stay.
+    fn stop(&mut self) {
+        self.music.clear();
+        self.music_buf.clear();
+        for c in &mut self.channels {
+            c.queue.clear();
+            c.fading.clear();
         }
+        self.limiter.reset();
     }
 
     fn audio(&mut self, op: AudioOp) {
         match op {
             AudioOp::Queue { channel, sound, fade_in, fade_out, crossfade, looped, volume } => {
                 let Some(c) = self.channels.get_mut(channel) else { return };
-                let buf =
-                    Buf { sound, pos: 0.0, fade_in, fade_out, looped, gain: (db(volume.0), db(volume.1)), decay: None };
+                let gain = (db(volume.0), db(volume.1));
+                let mut buf = Buf { sound, pos: 0.0, fade_in, fade_out, looped, gain, decay: None, cross: false };
                 if crossfade && let Some(mut head) = c.queue.pop_front() {
                     // What was playing fades out (looping on) as this fades in.
                     head.decay = Some((fade_in.max(1), fade_in.max(1)));
+                    (head.cross, buf.cross) = (true, true);
                     c.fading.push(head);
                     c.queue.push_front(buf);
                 } else {
@@ -458,9 +653,10 @@ impl Mixer {
         // The BBS's channels.
         let step = self.step;
         for c in &mut self.channels[FIRST_APC_CHANNEL..] {
-            if c.idle() {
+            if c.idle() && c.ramp.is_none() {
                 continue;
             }
+            let (mut gl, mut gr) = (db(c.level.0), db(c.level.1));
             for i in 0..frames as usize {
                 if let Some((target, left)) = &mut c.ramp {
                     let k = 1.0 / *left as f32;
@@ -471,8 +667,8 @@ impl Mixer {
                         c.level = *target;
                         c.ramp = None;
                     }
+                    (gl, gr) = (db(c.level.0), db(c.level.1));
                 }
-                let (gl, gr) = (db(c.level.0), db(c.level.1));
                 let (mut l, mut r) = (0.0, 0.0);
                 for b in c.fading.iter_mut().chain(c.queue.front_mut()) {
                     let (bl, br) = b.next(step);
@@ -511,13 +707,13 @@ impl Synth {
     /// `ms` milliseconds of `tone`, which has `tone.ms` left (including these).
     fn render(&mut self, tone: Tone, ms: u32) -> Vec<f32> {
         let n = (self.rate as u64 * ms as u64 / 1000) as usize;
-        if tone.hz == 0 {
+        if tone.hz == 0.0 {
             self.pos += n as u32;
             return vec![0.0; n];
         }
         let fade = (self.rate * FADE_MS / 1000).max(1) as f32;
         let left_total = (self.rate as u64 * tone.ms as u64 / 1000) as u32;
-        let step = tone.hz as f32 / self.rate as f32;
+        let step = tone.hz / self.rate as f32;
         let start = self.pos;
         let samples = (0..n)
             .map(|i| {
@@ -559,6 +755,11 @@ mod backend {
     type Writei = unsafe extern "C" fn(*mut c_void, *const c_void, c_ulong) -> c_long;
     type Recover = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
     type Close = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type Nonblock = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+    /// Fail when the card is in use, instead of waiting for it.
+    const NONBLOCK: c_int = 1;
+    /// Filled, and waiting for more before it starts.
+    const STATE_PREPARED: c_int = 2;
 
     struct Alsa {
         // Keeps the library loaded for as long as the functions are used.
@@ -567,6 +768,8 @@ mod backend {
         writei: Writei,
         recover: Recover,
         close: Close,
+        start: Close,
+        state: Close,
     }
 
     pub(super) fn open() -> Opened {
@@ -684,6 +887,10 @@ mod backend {
             RATE
         }
 
+        fn name(&self) -> &'static str {
+            "PulseAudio or PipeWire"
+        }
+
         fn write(&mut self, samples: &[f32]) -> bool {
             let pcm = to_i16(samples);
             let mut err = 0;
@@ -717,18 +924,23 @@ mod backend {
                 let recover: Recover = std::mem::transmute(sym(b"snd_pcm_recover\0")?);
                 let close: Close = std::mem::transmute(sym(b"snd_pcm_close\0")?);
                 let mut pcm = std::ptr::null_mut();
-                let err = open(&mut pcm, c"default".as_ptr(), STREAM_PLAYBACK, 0);
+                let nonblock: Nonblock = std::mem::transmute(sym(b"snd_pcm_nonblock\0")?);
+                let start: Close = std::mem::transmute(sym(b"snd_pcm_start\0")?);
+                let state: Close = std::mem::transmute(sym(b"snd_pcm_state\0")?);
+                let err = open(&mut pcm, c"default".as_ptr(), STREAM_PLAYBACK, NONBLOCK);
                 if err < 0 {
                     return Err(format!("snd_pcm_open failed ({err})"));
                 }
                 // Stereo 16-bit at 44.1 kHz, resampled by ALSA if need be,
                 // with 100 ms of buffering.
+                // (Writing to it does wait.)
+                nonblock(pcm, 0);
                 let err = set_params(pcm, FORMAT_S16_LE, ACCESS_RW_INTERLEAVED, 2, RATE, 1, 100_000);
                 if err < 0 {
                     close(pcm);
                     return Err(format!("snd_pcm_set_params failed ({err})"));
                 }
-                Ok(Alsa { _lib: lib, pcm, writei, recover, close })
+                Ok(Alsa { _lib: lib, pcm, writei, recover, close, start, state })
             }
         }
     }
@@ -736,6 +948,14 @@ mod backend {
     impl Output for Alsa {
         fn rate(&self) -> u32 {
             RATE
+        }
+
+        fn name(&self) -> &'static str {
+            "ALSA"
+        }
+
+        fn settle(&mut self) {
+            self.start();
         }
 
         fn write(&mut self, samples: &[f32]) -> bool {
@@ -757,6 +977,19 @@ mod backend {
                 }
             }
             true
+        }
+    }
+
+    impl Alsa {
+        /// It starts once its buffer is nearly full, which a short sound
+        /// never makes it: start it, then.
+        fn start(&mut self) {
+            // SAFETY: `pcm` is open.
+            unsafe {
+                if (self.state)(self.pcm) == STATE_PREPARED {
+                    (self.start)(self.pcm);
+                }
+            }
         }
     }
 
@@ -866,6 +1099,10 @@ mod backend {
 
         fn gone(&self) -> bool {
             self.pipe.is_lost()
+        }
+
+        fn name(&self) -> &'static str {
+            if cfg!(windows) { "Windows (WASAPI)" } else { "macOS (CoreAudio)" }
         }
     }
 }
@@ -1012,7 +1249,7 @@ mod tests {
         queue(&mut m, 2, &pcm, false, false, 0);
         m.output(m.limiter.latency() as u32 + 10);
         assert!(!m.idle());
-        m.command(Cmd::Stop);
+        m.stop();
         assert!(m.idle());
         assert!(m.output(500).iter().all(|&s| s == 0.0));
     }
@@ -1052,7 +1289,7 @@ mod tests {
         let t = took.clone();
         let (tx, rx) = mpsc::channel();
         let h = thread::spawn(move || {
-            run(rx, move || {
+            run(rx, &Mutex::default(), move || {
                 let (rate, n) = next.pop().flatten().ok_or("none")?;
                 Ok(Box::new(Brief(rate, n, t.clone())))
             });
@@ -1069,7 +1306,7 @@ mod tests {
             looped: true,
             volume: (0.0, 0.0),
         };
-        tx.send(Cmd::Audio(op(Sound::ready(pcm.into())))).unwrap();
+        tx.send(Cmd::Audio(0, op(Sound::ready(pcm.into())))).unwrap();
         until("it never came back", || took.lock().unwrap().iter().filter(|c| c.0 == 48_000).count() >= 25);
         let heard = |c: &(u32, Vec<f32>)| c.1.iter().any(|s| s.abs() > 0.01);
         {
@@ -1085,14 +1322,14 @@ mod tests {
             assert!((436..=446).contains(&turns), "{turns}");
         }
         // Commands are still heard: Stop is silence, and what comes after it plays.
-        tx.send(Cmd::Stop).unwrap();
+        tx.send(Cmd::Stop(0)).unwrap();
         until("it would not stop", || {
             let n = took.lock().unwrap().len();
             thread::sleep(Duration::from_millis(30));
             took.lock().unwrap().len() == n
         });
         let n = took.lock().unwrap().len();
-        tx.send(Cmd::Play(vec![Tone { hz: 440, ms: 60 }])).unwrap();
+        tx.send(Cmd::Play(0, vec![Tone { hz: 440.0, ms: 60 }])).unwrap();
         until("nothing plays after it", || took.lock().unwrap().iter().skip(n).any(heard));
         drop(tx);
         h.join().unwrap();
@@ -1121,7 +1358,7 @@ mod tests {
         let (t, o, mut first) = (took.clone(), old.clone(), true);
         let (tx, rx) = mpsc::channel();
         let h = thread::spawn(move || {
-            run(rx, move || {
+            run(rx, &Mutex::default(), move || {
                 Ok(if std::mem::take(&mut first) {
                     Box::new(Fading(o.clone())) as Box<dyn Output>
                 } else {
@@ -1129,7 +1366,7 @@ mod tests {
                 })
             });
         });
-        tx.send(Cmd::Play(vec![Tone { hz: 440, ms: 60 }])).unwrap();
+        tx.send(Cmd::Play(0, vec![Tone { hz: 440.0, ms: 60 }])).unwrap();
         until("the first never played", || old.1.load(SeqCst) >= 3);
         // It is over, and then its output goes.
         until("the first never ended", || {
@@ -1138,7 +1375,7 @@ mod tests {
             old.1.load(SeqCst) == n
         });
         old.0.store(true, SeqCst);
-        tx.send(Cmd::Play(vec![Tone { hz: 440, ms: 60 }])).unwrap();
+        tx.send(Cmd::Play(0, vec![Tone { hz: 440.0, ms: 60 }])).unwrap();
         until("the second never played", || took.lock().unwrap().len() >= 3);
         assert_eq!(old.2.load(SeqCst), 0, "its start went to an output that was gone");
         drop(tx);
@@ -1154,12 +1391,12 @@ mod tests {
         let (t, th) = (took.clone(), there.clone());
         let (tx, rx) = mpsc::channel();
         let h = thread::spawn(move || {
-            run(rx, move || {
+            run(rx, &Mutex::default(), move || {
                 let there = th.load(std::sync::atomic::Ordering::Relaxed);
                 there.then(|| Box::new(Brief(44_100, usize::MAX, t.clone())) as Box<dyn Output>).ok_or("none".into())
             });
         });
-        tx.send(Cmd::Play(vec![Tone { hz: 0, ms: 500 }, Tone { hz: 880, ms: 4000 }])).unwrap();
+        tx.send(Cmd::Play(0, vec![Tone { hz: 0.0, ms: 500 }, Tone { hz: 880.0, ms: 4000 }])).unwrap();
         thread::sleep(Duration::from_millis(650));
         there.store(true, std::sync::atomic::Ordering::Relaxed);
         until("the note never came", || {
@@ -1171,6 +1408,132 @@ mod tests {
         drop(t);
         drop(tx);
         h.join().unwrap();
+    }
+
+    /// Full scale on both sides for `frames`.
+    fn loud(frames: usize) -> Sound {
+        Sound::ready(vec![16384i16; frames * 2].into())
+    }
+
+    fn queued(sound: Sound, fade_in: usize, looped: bool) -> AudioOp {
+        AudioOp::Queue { channel: 2, sound, fade_in, fade_out: 0, crossfade: false, looped, volume: (0.0, 0.0) }
+    }
+
+    /// A loop fades in the first time it plays, not each time it comes round.
+    #[test]
+    fn a_loop_fades_in_once() {
+        let mut m = Mixer::new(audio::RATE);
+        m.audio(AudioOp::Volume { channel: 2, left: Some(0.0), right: Some(0.0), ramp: 0 });
+        m.audio(queued(loud(1000), 500, true));
+        let out = m.render(2500);
+        assert!(out[0] < 0.01 && (out[250 * 2] - 0.25).abs() < 0.01);
+        for frame in [900, 1001, 1250, 2001] {
+            assert!((out[frame * 2] - 0.5).abs() < 0.01, "frame {frame}: {}", out[frame * 2]);
+        }
+    }
+
+    /// What one BBS sets is nothing to the next, nor to one in another tab.
+    #[test]
+    fn calls_have_levels_of_their_own() {
+        let mut d = Desk::new(audio::RATE);
+        let quiet = AudioOp::Volume { channel: 2, left: Some(-60.0), right: Some(-60.0), ramp: 0 };
+        let peak = |d: &mut Desk| (0..10).flat_map(|_| d.output(20)).fold(0f32, |m, s| m.max(s.abs()));
+        d.command(Cmd::Show(1));
+        d.command(Cmd::Audio(1, quiet));
+        d.command(Cmd::Audio(1, queued(loud(4410), 0, false)));
+        assert!(peak(&mut d) < 0.001);
+        // Another call; and the first again, after it hung up.
+        for call in [2, 1] {
+            d.command(Cmd::Drop(1));
+            d.command(Cmd::Show(call));
+            d.command(Cmd::Audio(call, queued(loud(4410), 0, false)));
+            assert!((peak(&mut d) - 0.5 * db(-12.0)).abs() < 1e-3, "call {call}");
+        }
+        assert!(d.idle());
+    }
+
+    /// Music goes on in a call that is off screen, unheard, and is where it
+    /// should be when it is looked at again.
+    #[test]
+    fn music_goes_on_off_screen() {
+        let mut d = Desk::new(audio::RATE);
+        d.command(Cmd::Show(1));
+        // Half a second of silence, then half a second of sound, over and over.
+        let half = audio::RATE as usize / 2;
+        let pcm: Vec<i16> = (0..half * 4).map(|i| if i < half * 2 { 0 } else { 16384 }).collect();
+        d.command(Cmd::Audio(1, queued(Sound::ready(pcm.into()), 0, true)));
+        let heard = |d: &mut Desk, ms: u32| (0..ms / 20).flat_map(|_| d.output(20)).any(|s| s.abs() > 0.01);
+        assert!(!heard(&mut d, 400));
+        d.command(Cmd::Show(2));
+        assert!(!heard(&mut d, 300), "another call's music");
+        d.command(Cmd::Show(1));
+        assert!(heard(&mut d, 100), "700 ms on, it is sounding");
+        d.command(Cmd::Stop(1));
+        assert!(d.idle());
+    }
+
+    /// The bell rings at once, whatever a BBS plays and however low it set
+    /// it; and all of it is as loud as the user says.
+    #[test]
+    fn the_bell_is_nobodys_music() {
+        let mut d = Desk::new(audio::RATE);
+        d.command(Cmd::Show(1));
+        d.command(Cmd::Audio(1, AudioOp::Volume { channel: 0, left: Some(-60.0), right: Some(-60.0), ramp: 0 }));
+        d.command(Cmd::Play(1, vec![Tone { hz: 100.0, ms: 10_000 }]));
+        d.command(Cmd::Bell);
+        let out: Vec<f32> = (0..3).flat_map(|_| d.output(20)).step_by(2).collect();
+        let turns = out.windows(2).filter(|w| (w[0] > 0.01) != (w[1] > 0.01)).count();
+        assert!((95..=115).contains(&turns), "880 Hz for 60 ms: {turns}");
+        assert!(out.iter().any(|s| s.abs() > VOLUME * 0.9));
+        d.command(Cmd::Volume(0.25));
+        assert!((0..2).flat_map(|_| d.output(20)).all(|s| s.abs() <= VOLUME * 0.26));
+        d.command(Cmd::Stop(1));
+        assert!(!d.idle(), "a tab that stops does not stop it");
+        (0..4).for_each(|_| drop(d.output(20)));
+        assert!(d.idle());
+    }
+
+    /// After a while in silence the output is let go, and the next sound
+    /// opens it again and is whole.
+    #[test]
+    fn a_silent_output_is_let_go() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        struct Counted(Brief, Arc<AtomicUsize>);
+        impl Output for Counted {
+            fn rate(&self) -> u32 {
+                self.0.rate()
+            }
+            fn write(&mut self, samples: &[f32]) -> bool {
+                self.0.write(samples)
+            }
+            fn name(&self) -> &'static str {
+                "a test"
+            }
+        }
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, SeqCst);
+            }
+        }
+        let (took, closed): (Took, _) = (Default::default(), Arc::new(AtomicUsize::new(0)));
+        let status = Arc::new(Mutex::new(String::new()));
+        let (t, c, st) = (took.clone(), closed.clone(), status.clone());
+        let (tx, rx) = mpsc::channel();
+        let h = thread::spawn(move || {
+            run(rx, &st, move || Ok(Box::new(Counted(Brief(44_100, usize::MAX, t.clone()), c.clone()))));
+        });
+        let heard =
+            |t: &Took| -> usize { t.lock().unwrap().iter().flat_map(|c| &c.1).filter(|s| s.abs() > 0.001).count() };
+        tx.send(Cmd::Bell).unwrap();
+        until("never let go", || closed.load(SeqCst) == 1);
+        let first = heard(&took);
+        assert!(first > 9000, "the bell: {first}");
+        assert_eq!(*status.lock().unwrap(), "a test");
+        tx.send(Cmd::Bell).unwrap();
+        until("the second was not whole", || heard(&took) == first * 2);
+        drop(tx);
+        h.join().unwrap();
+        assert_eq!(closed.load(SeqCst), 2);
     }
 
     #[test]
@@ -1209,7 +1572,7 @@ mod tests {
     fn square_wave_with_fades() {
         let mut s = Synth::new(8000);
         // 10 ms of 1 kHz: 80 samples, 8 per cycle.
-        let tone = Tone { hz: 1000, ms: 10 };
+        let tone = Tone { hz: 1000.0, ms: 10 };
         let v = s.render(tone, 10);
         assert_eq!(v.len(), 80);
         // Faded in from silence, full volume in the middle, faded out.
@@ -1219,6 +1582,6 @@ mod tests {
         // Half the cycle high, half low.
         assert_eq!(v[40..48].iter().filter(|&&x| x > 0.0).count(), 4);
         // Rests are silent.
-        assert!(s.render(Tone { hz: 0, ms: 5 }, 5).iter().all(|&x| x == 0.0));
+        assert!(s.render(Tone { hz: 0.0, ms: 5 }, 5).iter().all(|&x| x == 0.0));
     }
 }

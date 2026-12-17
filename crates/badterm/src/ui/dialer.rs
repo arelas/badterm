@@ -592,7 +592,7 @@ impl DialerUi {
                 }
                 Key::Char(' ') | Key::Left | Key::Right if form.focus == F_BELL => {
                     let all: Vec<Option<BellMode>> =
-                        std::iter::once(None).chain(BellMode::ALL.into_iter().map(Some)).collect();
+                        std::iter::once(None).chain(BellMode::ALL.iter().copied().map(Some)).collect();
                     let i = all.iter().position(|&m| m == form.bell).unwrap_or(0);
                     let next = if key == Key::Left { (i + all.len() - 1) % all.len() } else { (i + 1) % all.len() };
                     form.bell = all[next];

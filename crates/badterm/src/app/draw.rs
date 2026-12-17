@@ -105,6 +105,7 @@ impl App {
             ui::help::draw(&mut self.page_screen);
         } else if self.settings_open {
             let own = self.own_crt_mode().map(|m| m.name());
+            self.settings_ui.sound = self.player.status();
             page_cursor = self.settings_ui.draw(
                 &mut self.page_screen,
                 &self.settings,

@@ -197,6 +197,8 @@ pub struct Settings {
     /// How the screen is scaled to the window.
     pub scaling: ScaleMode,
     pub music: Music,
+    /// How loud BadTerm is, in percent.
+    pub volume: u8,
     /// What the bell (Ctrl-G) does; a directory entry can choose its own.
     pub bell: BellMode,
     /// Call a busy or unreachable BBS again, a few times.
@@ -260,7 +262,8 @@ impl Default for Settings {
             aspect: Aspect::Square,
             scaling: ScaleMode::Fit,
             music: Music::On,
-            bell: BellMode::Sound,
+            volume: 100,
+            bell: BellMode::default(),
             redial: true,
             colors: Theme::default(),
             bezel: String::new(),
@@ -279,6 +282,13 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// How a call's sound is set.
+    pub fn sound_for(&self, term: &mut badterm_core::Terminal) {
+        term.music_on_csi_m = self.music == Music::All;
+        term.audio_delay = crate::sound::DELAY;
+        term.play_music(self.music != Music::Off);
+    }
+
     /// Load the settings; a missing or unreadable file gives the defaults.
     pub fn load(path: &Path) -> Settings {
         match std::fs::read_to_string(path) {
@@ -316,6 +326,7 @@ mod tests {
             aspect: Aspect::SixteenNine,
             scaling: ScaleMode::Stretch,
             music: Music::All,
+            volume: 40,
             bell: BellMode::Visual,
             redial: false,
             colors,

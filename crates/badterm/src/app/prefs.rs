@@ -153,15 +153,23 @@ impl App {
         ui::theme::set_current(self.settings.colors);
         ui::metal::set_art(self.settings.art);
         self.idle_screen = idle_screen();
-        if self.settings.music == Music::Off {
-            self.player.stop();
-        }
-        for t in &mut self.tabs {
-            t.session.term.music_on_csi_m = self.settings.music == Music::All;
-            t.session.term.music_enabled = self.settings.music != Music::Off;
-        }
+        self.apply_sound();
         if let Err(e) = self.settings.save(&self.paths.settings) {
             log::warn!("saving settings: {e:#}");
+        }
+    }
+
+    /// The sound settings, put into effect in every call.
+    pub(super) fn apply_sound(&mut self) {
+        // A new volume is heard as it is chosen.
+        if self.player.set_volume(self.settings.volume) {
+            self.player.bell();
+        }
+        for t in &mut self.tabs {
+            if self.settings.music == Music::Off {
+                self.player.stop(t.id);
+            }
+            self.settings.sound_for(&mut t.session.term);
         }
     }
 

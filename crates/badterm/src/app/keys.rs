@@ -261,13 +261,7 @@ impl App {
             }
             KeyCode::KeyM => {
                 self.settings.music = self.settings.music.next();
-                if self.settings.music == Music::Off {
-                    self.player.stop();
-                }
-                for t in &mut self.tabs {
-                    t.session.term.music_on_csi_m = self.settings.music == Music::All;
-                    t.session.term.music_enabled = self.settings.music != Music::Off;
-                }
+                self.apply_sound();
                 let msg = self.settings.music.name();
                 self.settings_changed(msg);
                 return true;
