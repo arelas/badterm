@@ -962,11 +962,14 @@ impl Screen {
     }
 
     /// Put a picture on the screen with its top left at the cursor's cell,
-    /// as sixel does: with `scrolling`, the screen scrolls to make room
-    /// and the cursor ends on the row below the picture's last full band,
-    /// at the column it started in; without, it goes at the top left of
-    /// the screen, what doesn't fit is cut off and the cursor stays put.
-    pub fn place_image(&mut self, img: &crate::sixel::Image, scrolling: bool) {
+    /// as sixel does: with `scrolling`, the screen scrolls to make room for
+    /// the `drawn` pixels at its top and the cursor ends on the row below
+    /// their last full band, at the column it started in; the rest of the
+    /// picture (an opaque sixel's background, declared and not drawn) is
+    /// painted where it falls on the screen, as CTerm does. Without
+    /// `scrolling`, it goes at the top left of the screen, what doesn't fit
+    /// is cut off and the cursor stays put.
+    pub fn place_image(&mut self, img: &crate::sixel::Image, drawn: usize, scrolling: bool) {
         if img.width == 0 || img.height == 0 {
             return;
         }
@@ -981,7 +984,7 @@ impl Screen {
         }
         self.settle();
         let cx = self.x;
-        let last = img.height / th;
+        let last = drawn.min(img.height) / th;
         for r in 0..=last {
             if r > 0 {
                 self.line_feed();
@@ -990,6 +993,13 @@ impl Screen {
                 let y = self.y;
                 self.tile_row(img, r, cx, y, cols);
             }
+        }
+        let y = self.y;
+        for r in last + 1..rows {
+            if y + r - last >= self.rows {
+                break;
+            }
+            self.tile_row(img, r, cx, y + r - last, cols);
         }
         self.x = cx;
     }

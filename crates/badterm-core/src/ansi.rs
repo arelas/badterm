@@ -1171,8 +1171,8 @@ impl Terminal {
             let background = self.screen.look.rgb(self.screen.pen.bg);
             let mut own = crate::sixel::Registers::default();
             let registers = if self.sixel_private_registers { &mut own } else { &mut self.sixel_registers };
-            let img = crate::sixel::decode(&params, &dcs[start + 1..], (fg, background), registers);
-            self.screen.place_image(&img, !self.sixel_display_mode);
+            let (img, drawn) = crate::sixel::decode_drawn(&params, &dcs[start + 1..], (fg, background), registers);
+            self.screen.place_image(&img, drawn, !self.sixel_display_mode);
         } else {
             log::debug!("unhandled DCS {:?}", String::from_utf8_lossy(&dcs[..dcs.len().min(32)]));
         }
@@ -2543,9 +2543,9 @@ mod tests {
     #[test]
     fn sixel_pictures_scroll_the_screen() {
         let mut t = term();
-        t.feed(b"\x1b[25;1HX\x1bPq\"1;1;8;32\x1b\\");
-        // 32 pixels: two rows; the screen scrolled two lines (the cursor
-        // ends on the row holding pixel 32).
+        t.feed(b"\x1b[25;1HX\x1bPq\"1;1;8;32~-~-~-~-~-~\x1b\\");
+        // 36 pixels drawn: two rows and a bit; the screen scrolled two lines
+        // (the cursor ends on the row holding pixel 36).
         assert_eq!(line(&t, 22), "X");
         assert!(t.screen.row(22)[1].tile != 0 && t.screen.row(23)[1].tile != 0);
         assert_eq!(t.screen.cursor(), (1, 24));
@@ -2553,6 +2553,32 @@ mod tests {
         t.feed(b"\x1b[?80h\x1b[10;10H\x1bPq\"1;1;8;16\x1b\\");
         assert!(t.screen.row(0)[0].tile != 0);
         assert_eq!(t.screen.cursor(), (9, 9));
+    }
+
+    /// An opaque sixel that declares far more than its data draws (a raster
+    /// size of 3000 pixels, and one band) is placed for the band, as CTerm
+    /// places it: the rest is its background, painted where it falls on the
+    /// screen, and the screen is not scrolled away for it.
+    #[test]
+    fn a_sixels_raster_size_does_not_scroll_the_screen_away() {
+        let mut t = term();
+        for i in 1..=24 {
+            t.feed(format!("line {i}\r\n").as_bytes());
+        }
+        t.feed(b"\x1b[3;1H\x1bP0;0q\"1;1;64;3000#1;2;100;0;0!64~\x1b\\AFTER");
+        assert_eq!([line(&t, 0), line(&t, 1), line(&t, 2)], ["line 1", "line 2", "AFTER3"]);
+        assert_eq!(t.screen.cursor(), (5, 2));
+        // The band's red, and below it the picture's background over what
+        // was there, as far as the screen goes, 64 pixels across.
+        let red = t.screen.tiles.get(t.screen.row(2)[6].tile).expect("the band");
+        assert_eq!(red.pixels[0], crate::sixel::solid(0xFF0000));
+        let below = t.screen.tiles.get(t.screen.row(24)[7].tile).expect("the background");
+        assert_eq!(below.pixels[0], crate::sixel::solid(0));
+        assert_eq!(t.screen.row(10)[8].tile, 0);
+        // The same with no raster size: only the band.
+        let mut t = term();
+        t.feed(b"\x1b[3;1H\x1bP0;0q#1;2;100;0;0!64~\x1b\\AFTER");
+        assert_eq!((t.screen.cursor(), t.screen.row(3)[0].tile), ((5, 2), 0));
     }
 
     #[test]
