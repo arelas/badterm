@@ -31,6 +31,12 @@ const SAMPLE_RATE: u32 = 8363;
 pub const COLS: usize = 80;
 pub const ROWS: usize = 25;
 
+/// The largest coordinate or size a command takes; anything bigger is
+/// far off the 640x200 screen anyway.
+const MAX_PARAM: u32 = 4096;
+/// The largest disk font size, in pixels.
+const MAX_FONT_SIZE: i32 = 200;
+
 /// SkyPix's standard palette, 0x0RGB.
 const PALETTE: [u16; 16] =
     [0x000, 0x11F, 0xDDD, 0xF00, 0x0F1, 0x3AF, 0xFF2, 0xC0E, 0x0B6, 0x0DD, 0x0AF, 0x07C, 0x00F, 0x70F, 0xC0E, 0xC08];
@@ -286,8 +292,16 @@ impl Skypix {
         self.digits.get(i).copied().unwrap_or(false)
     }
 
+    /// Parameter `i` as a coordinate or size: held to a few screens' worth,
+    /// so a damaged or hostile number cannot make a drawing loop endless.
     fn p(&self, i: usize) -> i32 {
-        self.params.get(i).copied().unwrap_or(0) as i32
+        self.raw(i).min(MAX_PARAM) as i32
+    }
+
+    /// Parameter `i` as sent, for the palette and the delay, which keep
+    /// their own ranges.
+    fn raw(&self, i: usize) -> u32 {
+        self.params.get(i).copied().unwrap_or(0)
     }
 
     fn ground(&mut self, b: u8) {
@@ -304,6 +318,7 @@ impl Skypix {
                     self.line_feed();
                 }
             }
+            0x0B => self.y = (self.y - ch).max(0),
             0x0C => self.clear(),
             0x0D => {
                 self.x = 0;
@@ -436,8 +451,73 @@ impl Skypix {
                 self.replies.extend_from_slice(reply.as_bytes());
             }
             b'h' | b'l' if self.params.first() == Some(&25) => self.cursor_on = f == b'h',
+            // Lines down or up, to the first column; a column.
+            b'E' => (self.x, self.y) = (0, (self.y + n * ch).min(HEIGHT as i32 - ch)),
+            b'F' => (self.x, self.y) = (0, (self.y - n * ch).max(0)),
+            b'G' => self.x = ((n - 1) * cw).min(WIDTH as i32 - cw),
+            // Characters in or out of the line: the rest of it moves.
+            b'@' => self.shift_line(n * cw),
+            b'P' => self.shift_line(-n * cw),
+            // Lines in or out at the cursor's: the ones below move.
+            b'L' => self.shift_rows(self.y, ch),
+            b'M' => self.shift_rows(self.y, -ch),
+            // The whole screen up or down.
+            b'S' => self.shift_rows(0, -n * ch),
+            b'T' => self.shift_rows(0, n * ch),
             _ => {}
         }
+    }
+
+    /// Move the rest of the cursor's text line `by` pixels right (left, if
+    /// negative), filling what opens with pen B.
+    fn shift_line(&mut self, by: i32) {
+        let ch = self.cell().1;
+        let x = self.x.clamp(0, WIDTH as i32) as usize;
+        let n = (by.unsigned_abs() as usize).min(WIDTH - x);
+        if n == 0 {
+            return;
+        }
+        let bg = self.pen_b;
+        for y in self.y.max(0)..(self.y + ch).min(HEIGHT as i32) {
+            let row = &mut self.pixels[y as usize * WIDTH..(y as usize + 1) * WIDTH];
+            if by > 0 {
+                row.copy_within(x..WIDTH - n, x + n);
+                row[x..x + n].fill(bg);
+            } else {
+                row.copy_within(x + n..WIDTH, x);
+                row[WIDTH - n..].fill(bg);
+            }
+        }
+    }
+
+    /// Move the screen's pixel rows from `top` on down `by` (up, if
+    /// negative), filling what opens with pen B.
+    fn shift_rows(&mut self, top: i32, by: i32) {
+        let top = top.clamp(0, HEIGHT as i32) as usize;
+        let n = (by.unsigned_abs() as usize).min(HEIGHT - top);
+        if n == 0 {
+            return;
+        }
+        let bg = self.pen_b;
+        let rows = HEIGHT - top;
+        let area = &mut self.pixels[top * WIDTH..];
+        if by > 0 {
+            area.copy_within(0..(rows - n) * WIDTH, n * WIDTH);
+            area[..n * WIDTH].fill(bg);
+        } else {
+            area.copy_within(n * WIDTH.., 0);
+            area[(rows - n) * WIDTH..].fill(bg);
+        }
+    }
+
+    /// Back to Topaz 8, the text staying on its baseline.
+    fn topaz(&mut self) {
+        if self.font.is_some() {
+            let was = self.cell().1;
+            self.y = (self.y + was - 8).clamp(0, HEIGHT as i32 - 8);
+        }
+        self.font = None;
+        self.disk = None;
     }
 
     fn sgr(&mut self) {
@@ -450,6 +530,9 @@ impl Skypix {
                     self.pen_a = 2;
                     self.pen_b = 0;
                     self.reverse = false;
+                    // In SkyPix, also back to Topaz 8 (the text stays on
+                    // its baseline).
+                    self.topaz();
                 }
                 7 => self.reverse = true,
                 27 => self.reverse = false,
@@ -502,11 +585,14 @@ impl Skypix {
         }
         let pen = self.pen_a;
         let half = |dy: i32| (a as f64 * (1.0 - (dy as f64 / b as f64).powi(2)).max(0.0).sqrt()).round() as i32;
-        let mut prev = half(-b);
-        for dy in -b..=b {
+        // Only the rows on the screen, and the row above the first of them
+        // for the outline's join.
+        let (top, bottom) = ((-b).max(-cy - 1), b.min(HEIGHT as i32 - cy));
+        let mut prev = half(top - 1);
+        for dy in top..=bottom {
             let w = half(dy);
             if filled {
-                for x in cx - w..=cx + w {
+                for x in (cx - w).max(0)..=(cx + w).min(WIDTH as i32 - 1) {
                     self.set(x, cy + dy, pen);
                 }
             } else {
@@ -581,7 +667,7 @@ impl Skypix {
             8 => self.pen = (p(1), p(2)),
             10 => {
                 let name = String::from_utf8_lossy(text).to_ascii_lowercase();
-                let size = p(1);
+                let size = p(1).min(MAX_FONT_SIZE);
                 // Topaz 8 (and back to it) is the console's own font.
                 let font = if size == 0 || name.starts_with("topaz") && size <= 9 {
                     None
@@ -602,12 +688,12 @@ impl Skypix {
             }
             11 => {
                 for i in 0..16 {
-                    self.palette[i] = (self.p(i + 1) as u16) & 0xFFF;
+                    self.palette[i] = (self.raw(i + 1) & 0xFFF) as u16;
                 }
             }
             12 => self.palette = PALETTE,
             13 => self.ellipse(p(1), p(2), p(3), p(4), true),
-            14 => self.hold = Some(Instant::now() + Duration::from_millis(p(1).clamp(0, 6000) as u64 * 1000 / 60)),
+            14 => self.hold = Some(Instant::now() + Duration::from_millis(self.raw(1).min(6000) as u64 * 1000 / 60)),
             // With no number, the default pen.
             15 if !self.given(1) => self.pen_a = 2,
             15 => self.pen_a = p(1) as u8 & 15,
@@ -656,7 +742,7 @@ impl Skypix {
             // The end of SkyPix: back to plain ANSI's look.
             99 => {
                 self.palette = PALETTE;
-                self.font = None;
+                self.topaz();
                 self.pen_a = 2;
                 self.pen_b = 0;
             }
@@ -669,8 +755,12 @@ impl Skypix {
     #[allow(clippy::too_many_arguments)]
     fn blit(&mut self, sx: i32, sy: i32, dx: i32, dy: i32, w: i32, h: i32, minterm: u8, mask: u8) {
         let Some(brush) = self.brush.take() else { return };
-        for j in 0..h.max(0) {
-            for i in 0..w.max(0) {
+        // Only where the brush and the screen both are.
+        let (bw, bh) = (brush.w as i32, brush.h as i32);
+        let (i0, i1) = (0.max(-sx).max(-dx), w.min(bw - sx).min(WIDTH as i32 - dx));
+        let (j0, j1) = (0.max(-sy).max(-dy), h.min(bh - sy).min(HEIGHT as i32 - dy));
+        for j in j0..j1 {
+            for i in i0..i1 {
                 let (bx, by) = (sx + i, sy + j);
                 if bx < 0 || by < 0 || bx as usize >= brush.w || by as usize >= brush.h {
                     continue;
@@ -791,5 +881,60 @@ mod tests {
         // The palette: 0xRGB, red highest.
         let s = sky(b"\x1b[11;3840;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0!");
         assert_eq!(s.palette()[0], 0xFF0000);
+    }
+
+    #[test]
+    fn ansi_resets_the_font_and_edits_lines() {
+        // A heading in a big font, then ESC [ 0 m: back to Topaz 8.
+        let s = sky(b"\x1b[10;24!diamond.font!\x1b[0mA");
+        assert_eq!(s.cursor().0, 1);
+        // A column; a line down or up to its start; Ctrl-K up a line.
+        assert_eq!(sky(b"abcdef\x1b[3G").cursor(), (2, 0));
+        assert_eq!(sky(b"abc\x1b[2E").cursor(), (0, 2));
+        assert_eq!(sky(b"\x1b[5;5H\x1b[2F").cursor(), (0, 2));
+        assert_eq!(sky(b"\x1b[5;5H\x0b").cursor(), (4, 3));
+        // A block in the first cell, then a character inserted before it,
+        // then deleted again.
+        let block = b"\x1b[15;3!\x1b[4;0;0;7;7!\x1b[H";
+        let mut s = sky(block);
+        s.feed(b"\x1b[@");
+        assert_eq!((at(&s, 0, 0), at(&s, 8, 0)), (0, 3));
+        s.feed(b"\x1b[P");
+        assert_eq!((at(&s, 0, 0), at(&s, 8, 0)), (3, 0));
+        // A line inserted above it, then deleted; the screen scrolled.
+        s.feed(b"\x1b[L");
+        assert_eq!((at(&s, 0, 0), at(&s, 0, 8)), (0, 3));
+        s.feed(b"\x1b[M");
+        assert_eq!((at(&s, 0, 0), at(&s, 0, 8)), (3, 0));
+        s.feed(b"\x1b[2T");
+        assert_eq!(at(&s, 0, 16), 3);
+        s.feed(b"\x1b[2S");
+        assert_eq!((at(&s, 0, 0), at(&s, 0, 16)), (3, 0));
+    }
+
+    #[test]
+    fn hostile_numbers_end_quickly() {
+        let sequences: [&'static [u8]; 7] = [
+            b"\x1b[2;2147483647;1!",
+            b"\x1b[5;0;0;2000000000;2000000000!",
+            b"\x1b[13;0;0;2000000000;2000000000!",
+            b"\x1b[6;0;0;10;10!\x1b[7;0;0;0;0;2000000000;2000000000;192;255!",
+            b"\x1b[10;100000!big.font!AB",
+            b"\x1b[4294967295A\x1b[4294967295C\x1b[4294967295;4294967295H",
+            b"\x1b[22;0;0;4294967295;4294967295;4294967295;4294967295!",
+        ];
+        for seq in sequences {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                sky(seq);
+                let _ = tx.send(());
+            });
+            let shown = String::from_utf8_lossy(seq).replace('\x1b', "ESC");
+            assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok(), "{shown} still running after a second");
+        }
+        // Still drawn where it is on the screen: a huge filled ellipse
+        // around the middle covers it.
+        let s = sky(b"\x1b[15;3!\x1b[13;320;100;4000;4000!");
+        assert_eq!((at(&s, 0, 0), at(&s, 639, 199)), (3, 3));
     }
 }

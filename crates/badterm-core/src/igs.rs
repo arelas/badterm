@@ -34,6 +34,10 @@ pub const ROWS: usize = 25;
 /// What `G#?>0:` answers.
 const VERSION: &[u8] = b"2.19";
 
+/// How many times one feed runs the commands `X 9` stored. They may run
+/// themselves, which would never end.
+const MAX_STORED_RUNS: usize = 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Res {
     Low,
@@ -198,7 +202,8 @@ impl Reader<'_> {
         loop {
             match self.next()? {
                 d @ b'0'..=b'9' => {
-                    num = num * 10 + (d - b'0') as i32;
+                    // A long number wraps, as IG's own arithmetic does.
+                    num = num.wrapping_mul(10).wrapping_add((d - b'0') as i32);
                     digits += 1;
                 }
                 // Line breaks may split a number (IG 2.18), and `_` marks
@@ -580,6 +585,7 @@ impl Igs {
         self.buf.extend_from_slice(data);
         let mut buf = std::mem::take(&mut self.buf);
         let mut pos = 0;
+        let mut stored_runs = 0;
         while pos < buf.len() && self.hold.is_none() {
             match self.mode {
                 Mode::Text => {
@@ -593,9 +599,17 @@ impl Igs {
                         Ok(chain) => {
                             pos = r.pos;
                             self.mode = if chain { Mode::Command } else { Mode::Text };
-                            // X 9: run the stored commands next.
+                            // X 9: run the stored commands next. Stored
+                            // commands can run themselves, so a feed runs
+                            // them a limited number of times, then drops them.
                             if let Some(run) = self.run_stored.take() {
-                                buf.splice(pos..pos, run);
+                                stored_runs += 1;
+                                if stored_runs > MAX_STORED_RUNS {
+                                    log::warn!("IGS: stored commands ran {MAX_STORED_RUNS} times; dropped");
+                                    self.stored.clear();
+                                } else {
+                                    buf.splice(pos..pos, run);
+                                }
                             }
                         }
                         Err(Incomplete) => {
@@ -1159,26 +1173,43 @@ impl Igs {
             _ => 13,
         } * scale;
         let (cw, ch) = (cell.min(8) * scale, cell * scale);
+        // Outlined (16): each character a pixel bigger all round, hollow,
+        // so two pixels wider, as the VDI draws it.
+        let outlined = t.effects & 16 != 0;
+        let advance = cw + if outlined { 2 } else { 0 };
+        let row = |c: u8, gy: i32| {
+            if !(0..ch).contains(&gy) {
+                return 0;
+            }
+            let mut bits = glyph_row(c, (gy / scale) as usize, cell as usize) as u32;
+            if t.effects & 1 != 0 {
+                bits |= bits >> 1;
+            }
+            if t.effects & 2 != 0 && gy % 2 == 1 {
+                bits &= 0x55;
+            }
+            if t.effects & 8 != 0 && gy == ascent + scale {
+                bits = 0xFF;
+            }
+            bits
+        };
+        let lit = |c: u8, gx: i32, gy: i32| (0..cw).contains(&gx) && row(c, gy) & (0x80 >> (gx / scale)) != 0;
+        let pad = if outlined { 1 } else { 0 };
         for (i, &c) in text.iter().enumerate() {
-            for gy in 0..ch {
-                let mut bits = glyph_row(c, (gy / scale) as usize, cell as usize) as u32;
-                if t.effects & 1 != 0 {
-                    bits |= bits >> 1;
-                }
-                if t.effects & 2 != 0 && gy % 2 == 1 {
-                    bits &= 0x55;
-                }
-                if t.effects & 8 != 0 && gy == ascent + scale {
-                    bits = 0xFF;
-                }
+            for gy in -pad..ch + pad {
                 let skew = if t.effects & 4 != 0 { (ch - gy) / 4 } else { 0 };
-                for gx in 0..cw {
-                    let on = bits & (0x80 >> (gx / scale)) != 0;
+                for gx in -pad..cw + pad {
+                    let on = if outlined {
+                        // The ring round the glyph, not the glyph itself.
+                        !lit(c, gx, gy) && (-1..=1).any(|dy| (-1..=1).any(|dx| lit(c, gx + dx, gy + dy)))
+                    } else {
+                        lit(c, gx, gy)
+                    };
                     if !on && self.attrs.mode != 1 {
                         continue;
                     }
                     // Along the text and down from its top, turned.
-                    let (ax, ay) = ((i as i32) * cw + gx + skew, gy - ascent);
+                    let (ax, ay) = ((i as i32) * advance + gx + skew, gy - ascent);
                     let (px, py) = match t.rotation % 4 {
                         1 => (x + ay, y - ax),
                         2 => (x - ax, y - ay),
@@ -1283,6 +1314,11 @@ impl Igs {
     /// command follows.
     fn command(&mut self, r: &mut Reader) -> Res2<bool> {
         let mut key = r.next()?;
+        // A chained line may end in LF alone, or CR LF: the next command
+        // follows on the next line.
+        while matches!(key, b'\r' | b'\n') {
+            key = r.next()?;
+        }
         // A new G# where a chained command was expected starts over.
         while key == b'G' && r.data.get(r.pos) == Some(&b'#') {
             r.pos += 1;
@@ -2067,6 +2103,29 @@ mod tests {
     }
 
     #[test]
+    fn a_chained_line_may_end_in_lf_alone() {
+        // `C>` chains: the next command is due, here on the next line after
+        // a bare LF; its G is not taken for anything else.
+        let g = igs(b"G#C>2,2:\nG#B>0,0,10,10,0:\n");
+        assert_eq!(at(&g, 5, 5), 1);
+    }
+
+    #[test]
+    fn outlined_text_is_a_hollow_ring() {
+        let lit = |fx: &str| {
+            let g = igs(format!("G#E>{fx},9,0:W>20,50,I@").as_bytes());
+            let w = g.width();
+            (0..g.pixels.len()).filter(|&i| g.pixels[i] != 0).map(|i| (i % w, i / w)).collect::<Vec<_>>()
+        };
+        let (plain, outlined) = (lit("0"), lit("16"));
+        assert!(!plain.is_empty() && outlined.len() > plain.len());
+        // Around the glyph, never on it, a pixel away at most.
+        assert!(outlined.iter().all(|p| !plain.contains(p)));
+        let near = |a: &(usize, usize), b: &(usize, usize)| a.0.abs_diff(b.0) <= 1 && a.1.abs_diff(b.1) <= 1;
+        assert!(outlined.iter().all(|o| plain.iter().any(|p| near(o, p))));
+    }
+
+    #[test]
     fn commands_split_across_reads() {
         let mut g = Igs::default();
         g.feed(b"G#C>2,2:B>0,0,");
@@ -2145,5 +2204,19 @@ mod tests {
         assert_eq!(at(&g, 5, 5), 0);
         g.poll(Instant::now() + Duration::from_secs(2));
         assert_eq!(at(&g, 5, 5), 1);
+    }
+
+    #[test]
+    fn stored_commands_that_run_themselves_stop() {
+        // `X 9,1` stored, then run: it runs itself again and again.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut g = igs(b"G#X 9,0,G#X 9,1:||}\r\nG#X 9,1:\r\n");
+            // What follows is read as usual.
+            g.feed(b"G#C>1,1:G#B>0,0,9,9,0:");
+            let _ = tx.send(at(&g, 5, 5));
+        });
+        let pixel = rx.recv_timeout(Duration::from_secs(1)).expect("still running after a second");
+        assert_ne!(pixel, 0);
     }
 }

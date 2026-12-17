@@ -8,12 +8,13 @@
 //! "MegaNums". A backslash at the end of a line continues it on the next;
 //! `\|`, `\\` and `\!` are literal characters in text.
 //!
-//! Drawing follows the Borland BGI the format was built on: colors are
-//! indices into a 16-entry palette of the EGA's 64 colors, lines have a
-//! style and thickness, areas are filled with one of BGI's patterns, and
-//! circles are corrected for the EGA's tall pixels. Text uses the 8x8 font,
-//! scaled up for larger sizes; BGI's vector fonts (Borland's own files) are
-//! drawn in it too.
+//! Drawing follows the Borland BGI the format was built on, pixel for
+//! pixel (see [`bgi`]): colors are indices into a 16-entry palette of the
+//! EGA's 64 colors, lines have a style and thickness, areas are filled with
+//! one of BGI's patterns, and circles are corrected for the EGA's tall
+//! pixels. Text uses the 8x8 font, scaled up for larger sizes; BGI's ten
+//! stroked fonts are Borland's files, read from the user's fonts folder
+//! (see [`font`]), or else drawn in the 8x8 font at about their size.
 //!
 //! Icons (`1I`, `1W`), scenes (`1R`) and file queries (`1F`) use the
 //! BBS's own folder, `RIP` in its file cache, as SyncTERM does; icons and
@@ -30,12 +31,17 @@
 //! [`BlockTransfer`]): files come to (and go from) the RIP folder.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::palette::Rgb;
 use crate::screen::{Cell, Screen};
 
 pub const WIDTH: usize = 640;
 pub const HEIGHT: usize = 350;
+
+mod bgi;
+mod font;
+use font::StrokeFont;
 /// The text screen over the canvas: 80x43 in the 8x8 font.
 pub const COLS: usize = 80;
 pub const ROWS: usize = 43;
@@ -58,6 +64,8 @@ pub struct Io<'a> {
     pub cache: Option<&'a Path>,
     /// Where downloads go, also searched for icons and scenes.
     pub downloads: Option<&'a Path>,
+    /// The user's fonts: BGI's stroked fonts are looked for there.
+    pub fonts: Option<&'a Path>,
     pub replies: &'a mut Vec<u8>,
 }
 
@@ -153,12 +161,9 @@ const FILL_PATTERNS: [[u8; 8]; 12] = [
     [0x88, 0x00, 0x22, 0x00, 0x88, 0x00, 0x22, 0x00],
 ];
 
-/// BGI's line styles: solid, dotted, center and dashed.
+/// BGI's line styles: solid, dotted, center and dashed (the first pixel
+/// of a line is the lowest bit).
 const LINE_STYLES: [u16; 4] = [0xFFFF, 0xCCCC, 0xFC78, 0xF8F8];
-
-/// The EGA draws circles this much flatter, so they look round on a 4:3
-/// screen of 640x350 (BGI's aspect ratio for it).
-const ASPECT: f64 = 0.775;
 
 /// One of the EGA's 64 colors (bits: secondary R G B, primary R G B).
 pub fn ega_rgb(c: u8) -> Rgb {
@@ -175,19 +180,73 @@ pub struct MouseRegion {
     pub y1: usize,
     /// Show the area inverted while it is clicked.
     pub invert: bool,
+    /// Clicked, it first makes the text window full-screen and clear.
+    pub clear: bool,
+    /// A button's key: typed, it sends `text` (255: any key).
+    pub hotkey: Option<u8>,
     pub text: Vec<u8>,
 }
 
+/// The most mouse areas there are at once (RIPscrip 1.54's limit).
+const MAX_REGIONS: usize = 128;
+
+/// The most the BBS's folder in the file cache may hold, RIP's icons
+/// and SkyPix's files included: BadTerm's README promises 256 MB.
+const MAX_FOLDER: u64 = 256 << 20;
+
+/// The bytes in `dir` and the folders below it (links are not followed).
+fn folder_size(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => folder_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// `1B`: how buttons are drawn.
 #[derive(Clone, Copy, Debug, Default)]
 struct ButtonStyle {
     width: usize,
     height: usize,
+    /// Where the label goes: 0 above, 1 left, 2 in the middle, 3 right,
+    /// 4 below.
+    orientation: usize,
+    flags: usize,
     bevel: usize,
+    /// The label, its shadow, the light and dark edges, the surface.
     dfore: u8,
     dback: u8,
     bright: u8,
     dark: u8,
     surface: u8,
+    flags2: usize,
+    /// The hot key's underline or highlight; the corners of the edges.
+    underline: u8,
+    corner: u8,
+}
+
+/// RIP_BUTTON_STYLE's flags.
+mod button {
+    pub const CLIPBOARD: usize = 1;
+    pub const INVERT: usize = 2;
+    pub const CHISEL: usize = 8;
+    pub const RECESS: usize = 16;
+    pub const SHADOW: usize = 32;
+    pub const ICON: usize = 128;
+    pub const PLAIN: usize = 256;
+    pub const BEVEL: usize = 512;
+    pub const MOUSE: usize = 1024;
+    pub const UNDERLINE: usize = 2048;
+    pub const SUNKEN: usize = 32768;
+    // The second flags.
+    pub const HIGHLIGHT: usize = 2;
+    pub const LEFT: usize = 8;
+    pub const RIGHT: usize = 16;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -214,14 +273,20 @@ pub struct Rip {
     color: u8,
     fill_color: u8,
     fill: [u8; 8],
+    /// The fill pattern is the BBS's own (`s`), which BGI floods its own way.
+    user_fill: bool,
     line_style: u16,
     thick: bool,
     xor: bool,
     view: Viewport,
     /// The drawing position (for text), relative to the viewport.
     pos: (i32, i32),
+    /// The text font: 0 the 8x8, 1-10 BGI's stroked ones.
+    font: usize,
     font_size: usize,
     vertical: bool,
+    /// The stroked fonts looked for so far (None inside: not found).
+    stroke_fonts: [Option<Option<Arc<StrokeFont>>>; 11],
     button: ButtonStyle,
     regions: Vec<MouseRegion>,
     clipboard: Option<(usize, usize, Vec<u8>)>,
@@ -239,10 +304,19 @@ pub struct Rip {
     pending: Option<Pending>,
     /// `$BEEP$` and the other sounds: ring the bell.
     pub bell: bool,
+    /// `ESC [ 1 !` turns RIP off (lines are text), `ESC [ 2 !` back on.
+    pub enabled: bool,
+    /// Buttons' hot keys work (`$HKEYON$`, `$HKEYOFF$`).
+    hotkeys: bool,
+    /// The byte before this one: a Ctrl-A or Ctrl-B after a backslash is
+    /// not a RIP line's start.
+    last: u8,
     /// A file transfer the BBS started, for the session.
     pub block: Option<BlockTransfer>,
     /// The text window, in text cells (x0, y0, x1, y1).
     text_window: (usize, usize, usize, usize),
+    /// `w` with all four corners 0: text is not shown, escapes included.
+    text_hidden: bool,
     /// The RIP line being read, from its `!`.
     line: Option<Vec<u8>>,
     /// A RIP line just ended with CR: its LF goes too.
@@ -313,13 +387,16 @@ impl Default for Rip {
             color: 15,
             fill_color: 15,
             fill: FILL_PATTERNS[1],
+            user_fill: false,
             line_style: 0xFFFF,
             thick: false,
             xor: false,
             view: FULL,
             pos: (0, 0),
+            font: 0,
             font_size: 1,
             vertical: false,
+            stroke_fonts: Default::default(),
             button: ButtonStyle::default(),
             regions: Vec::new(),
             clipboard: None,
@@ -331,8 +408,12 @@ impl Default for Rip {
             question: None,
             pending: None,
             bell: false,
+            enabled: true,
+            hotkeys: true,
+            last: 0,
             block: None,
             text_window: (0, 0, COLS - 1, ROWS - 1),
+            text_hidden: false,
             line: None,
             eat_lf: false,
             scene: None,
@@ -363,6 +444,12 @@ impl Rip {
     /// the user must answer a question first (see [`Rip::take_question`]).
     pub fn press(&mut self, s: &mut Screen, x: usize, y: usize, io: &mut Io) -> Option<Vec<u8>> {
         self.mouse = Some((x, y));
+        if self.region_at(x, y).is_some_and(|r| r.clear) {
+            // The area asks for a full, clear text window before it sends.
+            self.text_window = (0, 0, COLS - 1, ROWS - 1);
+            s.set_scroll_region(0, s.rows() - 1);
+            self.action(s, "ETW");
+        }
         let text = self.click(x, y).or_else(|| self.deferred.clone())?;
         self.expand_or_ask(s, text, io)
     }
@@ -486,13 +573,14 @@ impl Rip {
             }
             "MKILL" => self.regions.clear(),
             "BEEP" | "BLIP" | "MUSIC" | "ALARM" | "PHASER" | "REVPHASER" => self.bell = true,
+            "HKEYON" | "HKEYOFF" => self.hotkeys = name == "HKEYON",
             "CON" => s.cursor_visible = true,
             "COFF" => s.cursor_visible = false,
             // The rest (saving screens, the status bar, keyboard modes...)
             // do nothing here, but aren't the user's.
             "SAVEALL" | "RESTOREALL" | "SAVE" | "RESTORE" | "SMF" | "RMF" | "DTW" | "STW" | "RTW" | "SCB" | "RCB"
-            | "PCB" | "SBARON" | "SBAROFF" | "VT102ON" | "VT102OFF" | "DWAYON" | "DWAYOFF" | "HKEYON" | "HKEYOFF"
-            | "TABON" | "TABOFF" | "OFF" => {}
+            | "PCB" | "SBARON" | "SBAROFF" | "VT102ON" | "VT102OFF" | "DWAYON" | "DWAYOFF" | "TABON" | "TABOFF"
+            | "OFF" => {}
             n if n.starts_with("SAVE") || n.starts_with("RESTORE") || n.starts_with("APP") => {}
             _ => return false,
         }
@@ -503,25 +591,30 @@ impl Rip {
     /// What clicking the canvas at (x, y) sends, if it is in a mouse region
     /// (the last defined wins, as they are drawn over each other).
     pub fn click(&self, x: usize, y: usize) -> Option<Vec<u8>> {
-        self.regions
-            .iter()
-            .rev()
-            .find(|r| (r.x0..=r.x1).contains(&x) && (r.y0..=r.y1).contains(&y))
-            .map(|r| r.text.clone())
+        self.region_at(x, y).map(|r| r.text.clone())
+    }
+
+    fn region_at(&self, x: usize, y: usize) -> Option<&MouseRegion> {
+        self.regions.iter().rev().find(|r| (r.x0..=r.x1).contains(&x) && (r.y0..=r.y1).contains(&y))
     }
 
     /// Take a byte at the text level: `at_line_start` says whether it
     /// begins a line, where a RIP line may start.
     pub fn byte(&mut self, s: &mut Screen, b: u8, at_line_start: bool, io: &mut Io) -> Feed {
+        let prev = std::mem::replace(&mut self.last, b);
         if std::mem::take(&mut self.eat_lf) && b == b'\n' {
             return Feed::Done;
         }
         let Some(line) = self.line.as_mut() else {
-            if at_line_start && b == b'!' {
+            // `!` at the start of a line; Ctrl-A or Ctrl-B anywhere, but
+            // not after a backslash (RIPscrip's rule 12).
+            let starts = at_line_start && b == b'!' || matches!(b, 0x01 | 0x02) && prev != b'\\';
+            if self.enabled && starts {
                 self.line = Some(vec![b]);
                 return Feed::Done;
             }
-            return Feed::Pass;
+            // With no text window, what is not RIP is not shown.
+            return if self.enabled && self.text_hidden { Feed::Done } else { Feed::Pass };
         };
         // `!` must be followed by `|`; otherwise it was text.
         if line.len() == 1 && b != b'|' {
@@ -547,6 +640,25 @@ impl Rip {
                 self.eat_lf = b == b'\r';
                 Feed::Done
             }
+            // A bar not escaped ends a command: it runs now, as SyncTERM
+            // runs it, so a scene draws as it comes and one ending in
+            // `|#|#|#` with no line end is drawn.
+            b'|' if line.iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 0 => {
+                if line.last() == Some(&0) {
+                    line.pop();
+                }
+                if line.len() > 2 {
+                    let first = line[0];
+                    let done = std::mem::replace(line, vec![first]);
+                    self.run_line(s, &done, io);
+                    if let Some(line) = self.line.as_mut() {
+                        line.push(b'|');
+                    }
+                } else {
+                    line.push(b'|');
+                }
+                Feed::Done
+            }
             _ => {
                 if line.last() == Some(&0) {
                     line.pop();
@@ -557,6 +669,11 @@ impl Rip {
                 Feed::Done
             }
         }
+    }
+
+    /// The text window's left column, where a carriage return goes.
+    pub fn text_left(&self) -> usize {
+        self.text_window.0
     }
 
     /// A scene file a `1R` asked for: the caller plays it as if it came
@@ -596,8 +713,20 @@ impl Rip {
         match (level, op) {
             (0, b'w') => {
                 let (x0, y0, x1, y1) = (a.n2(), a.n2(), a.n2(), a.n2());
+                // All four 0: no text window, and text is not shown at all.
+                self.text_hidden = (x0, y0, x1, y1) == (0, 0, 0, 0);
+                if self.text_hidden {
+                    return;
+                }
+                // The corners come from the BBS: the first is clipped to the
+                // screen before the second is held to it, as SyncTERM does.
+                let (x0, y0) = (x0.min(COLS - 1), y0.min(ROWS - 1));
                 let (x1, y1) = (x1.clamp(x0, COLS - 1), y1.clamp(y0, ROWS - 1));
-                self.text_window = (x0.min(COLS - 1), y0.min(ROWS - 1), x1, y1);
+                // The same window again leaves the cursor where it is.
+                if self.text_window == (x0, y0, x1, y1) {
+                    return;
+                }
+                self.text_window = (x0, y0, x1, y1);
                 s.set_scroll_region(self.text_window.1, self.text_window.3);
                 s.move_to(self.text_window.0, self.text_window.1);
             }
@@ -650,9 +779,17 @@ impl Rip {
                 self.text(&text);
             }
             (0, b'Y') => {
-                let (_font, dir, size) = (a.n2(), a.n2(), a.n2());
+                let (font, dir, size) = (a.n2(), a.n2(), a.n2());
+                self.font = if font <= 10 { font } else { 0 };
                 self.vertical = dir == 1;
                 self.font_size = size.clamp(1, 10);
+                if self.font > 0 && self.stroke_fonts[self.font].is_none() {
+                    let found = io.fonts.and_then(|dir| StrokeFont::find(dir, self.font));
+                    if found.is_none() {
+                        log::info!("RIP font {} is not in the fonts folder: drawn in the 8x8 font", self.font);
+                    }
+                    self.stroke_fonts[self.font] = Some(found.map(Arc::new));
+                }
             }
             (0, b'X') => {
                 let (x, y) = (a.i2(), a.i2());
@@ -664,7 +801,11 @@ impl Rip {
             }
             (0, b'R') => {
                 let (x0, y0, x1, y1) = (a.i2(), a.i2(), a.i2(), a.i2());
-                self.polyline(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)], true);
+                // Four lines, as BGI's rectangle() draws them.
+                self.line(x0, y0, x1, y0);
+                self.line(x0, y1, x1, y1);
+                self.line(x1, y0, x1, y1);
+                self.line(x0, y0, x0, y1);
             }
             (0, b'B') => {
                 let (x0, y0, x1, y1) = (a.i2(), a.i2(), a.i2(), a.i2());
@@ -672,52 +813,32 @@ impl Rip {
             }
             (0, b'C') => {
                 let (x, y, r) = (a.i2(), a.i2(), a.i2());
-                let pts = arc_points(x, y, 0, 360, r as f64, r as f64 * ASPECT);
-                self.polyline(&pts, false);
+                self.ellipse(x, y, 0, 360, r, bgi::circle_ry(r));
             }
-            (0, b'O') => {
+            (0, b'O' | b'V') => {
                 let (x, y, st, end, xr, yr) = (a.i2(), a.i2(), a.i2(), a.i2(), a.i2(), a.i2());
-                let pts = arc_points(x, y, st, end, xr as f64, yr as f64);
-                self.polyline(&pts, false);
+                self.ellipse(x, y, st, end, xr, yr);
             }
             (0, b'o') => {
                 let (x, y, xr, yr) = (a.i2(), a.i2(), a.i2(), a.i2());
-                let pts = arc_points(x, y, 0, 360, xr as f64, yr as f64);
-                self.fill_polygon(&pts);
-                self.polyline(&pts, false);
+                self.fill_ellipse(x, y, xr, yr);
             }
             (0, b'A') => {
                 let (x, y, st, end, r) = (a.i2(), a.i2(), a.i2(), a.i2(), a.i2());
-                let pts = arc_points(x, y, st, end, r as f64, r as f64 * ASPECT);
-                self.polyline(&pts, false);
-            }
-            (0, b'V') => {
-                let (x, y, st, end, xr, yr) = (a.i2(), a.i2(), a.i2(), a.i2(), a.i2(), a.i2());
-                let pts = arc_points(x, y, st, end, xr as f64, yr as f64);
-                self.polyline(&pts, false);
+                self.ellipse(x, y, st, end, r, bgi::circle_ry(r));
             }
             (0, b'I') => {
                 let (x, y, st, end, r) = (a.i2(), a.i2(), a.i2(), a.i2(), a.i2());
-                self.pie(x, y, st, end, r as f64, r as f64 * ASPECT);
+                self.pie(x, y, st, end, r, bgi::circle_ry(r));
             }
             (0, b'i') => {
                 let (x, y, st, end, xr, yr) = (a.i2(), a.i2(), a.i2(), a.i2(), a.i2(), a.i2());
-                self.pie(x, y, st, end, xr as f64, yr as f64);
+                self.pie(x, y, st, end, xr, yr);
             }
             (0, b'Z') => {
-                let p: Vec<(f64, f64)> = (0..4).map(|_| (a.i2() as f64, a.i2() as f64)).collect();
-                let n = a.n2().max(1);
-                let pts: Vec<(i32, i32)> = (0..=n)
-                    .map(|i| {
-                        let t = i as f64 / n as f64;
-                        let u = 1.0 - t;
-                        let (b0, b1, b2, b3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-                        let x = b0 * p[0].0 + b1 * p[1].0 + b2 * p[2].0 + b3 * p[3].0;
-                        let y = b0 * p[0].1 + b1 * p[1].1 + b2 * p[2].1 + b3 * p[3].1;
-                        (x.round() as i32, y.round() as i32)
-                    })
-                    .collect();
-                self.polyline(&pts, false);
+                let p = [(a.i2(), a.i2()), (a.i2(), a.i2()), (a.i2(), a.i2()), (a.i2(), a.i2())];
+                let n = a.n2() as i32;
+                self.bezier(p, n);
             }
             (0, b'P' | b'p' | b'l') => {
                 let n = a.n2();
@@ -740,19 +861,23 @@ impl Rip {
                 let (pattern, color) = (a.n2(), a.n2());
                 self.fill = FILL_PATTERNS.get(pattern).copied().unwrap_or(FILL_PATTERNS[1]);
                 self.fill_color = color as u8 & 15;
+                self.user_fill = false;
             }
             (0, b's') => {
                 for row in self.fill.iter_mut() {
                     *row = a.n2() as u8;
                 }
                 self.fill_color = a.n2() as u8 & 15;
+                self.user_fill = true;
             }
             (0, b'#') => {}
             (1, b'M') => {
-                let (_num, x0, y0, x1, y1, clk, _clr) = (a.n2(), a.n2(), a.n2(), a.n2(), a.n2(), a.n1(), a.n1());
+                let (_num, x0, y0, x1, y1, clk, clr) = (a.n2(), a.n2(), a.n2(), a.n2(), a.n2(), a.n1(), a.n1());
                 a.skip(5);
                 let text = host_command(a.rest());
-                self.region(x0, y0, x1, y1, clk == 1, text);
+                // In the viewport's coordinates, as buttons are.
+                let v = self.view;
+                self.region((x0 + v.x0, y0 + v.y0, x1 + v.x0, y1 + v.y0), clk == 1, clr == 1, text);
             }
             (1, b'K') => self.regions.clear(),
             (1, b'T') => {
@@ -762,12 +887,15 @@ impl Rip {
             (1, b't') => {
                 let _justify = a.n1();
                 let text = a.rest().to_vec();
+                let height = self.text_height();
                 if let Some(tb) = self.text_block.as_mut() {
                     let (x0, x1, y) = (tb.x0, tb.x1, tb.y);
-                    tb.y += 8 * self.font_size as i32;
-                    let room = ((x1 - x0).max(0) as usize / (8 * self.font_size)).max(1);
+                    tb.y += height;
+                    // As much of the line as fits in the block, at least
+                    // a character.
+                    let fits = (1..=text.len()).take_while(|&n| self.text_width(&text[..n]) <= (x1 - x0).max(0)).last();
                     self.pos = (x0, y);
-                    self.text(&text[..text.len().min(room)]);
+                    self.text(&text[..fits.unwrap_or(1).min(text.len())]);
                 }
             }
             (1, b'E') => self.text_block = None,
@@ -786,27 +914,35 @@ impl Rip {
                 self.copy_rows(x0, y0, x1, y1, dest);
             }
             (1, b'B') => {
+                let (width, height, orientation, flags, bevel) = (a.n2(), a.n2(), a.n2(), a.n4(), a.n2());
+                let mut color = || a.n2() as u8 & 15;
+                let (dfore, dback, bright, dark, surface) = (color(), color(), color(), color(), color());
+                // The radio group is not used.
+                a.skip(2);
+                let flags2 = a.n2();
+                let mut color = || a.n2() as u8 & 15;
+                let (underline, corner) = (color(), color());
                 self.button = ButtonStyle {
-                    width: a.n2(),
-                    height: a.n2(),
-                    bevel: {
-                        // The orientation and flags (icons, hot keys,
-                        // radio groups) are not used.
-                        a.skip(6);
-                        a.n2()
-                    },
-                    dfore: a.n2() as u8 & 15,
-                    dback: a.n2() as u8 & 15,
-                    bright: a.n2() as u8 & 15,
-                    dark: a.n2() as u8 & 15,
-                    surface: a.n2() as u8 & 15,
+                    width,
+                    height,
+                    orientation,
+                    flags,
+                    bevel,
+                    dfore,
+                    dback,
+                    bright,
+                    dark,
+                    surface,
+                    flags2,
+                    underline,
+                    corner,
                 };
             }
             (1, b'U') => {
-                let (x0, y0, x1, y1, _hotkey, _flags) = (a.i2(), a.i2(), a.i2(), a.i2(), a.n2(), a.n1());
+                let (x0, y0, x1, y1, hotkey, _flags) = (a.i2(), a.i2(), a.i2(), a.i2(), a.n2(), a.n1());
                 a.skip(1);
                 let text = a.rest().to_vec();
-                self.draw_button(x0, y0, x1, y1, &text);
+                self.draw_button((x0, y0, x1, y1), hotkey.min(255) as u8, &text, io);
             }
             (1, b'I') => {
                 let (x, y, mode, clip) = (a.i2(), a.i2(), a.n2(), a.n1() == 1);
@@ -821,8 +957,14 @@ impl Rip {
                 if let (Some(name), Some((w, h, px))) = (file_name(a.rest()), &self.clipboard) {
                     let data = encode_icon(*w, *h, px);
                     let saved = io.rip_dir().ok_or_else(|| anyhow::anyhow!("no file cache")).and_then(|dir| {
+                        // The BBS's whole folder counts, less the file this
+                        // one replaces.
+                        let path = dir.join(&name);
+                        let replacing = std::fs::metadata(&path).map_or(0, |m| m.len());
+                        let used = io.cache.map_or(0, folder_size).saturating_sub(replacing);
+                        anyhow::ensure!(used + data.len() as u64 <= MAX_FOLDER, "the folder for this BBS is full");
                         std::fs::create_dir_all(&dir)?;
-                        Ok(std::fs::write(dir.join(&name), data)?)
+                        Ok(std::fs::write(path, data)?)
                     });
                     if let Err(e) = saved {
                         log::warn!("RIP icon {name}: {e:#}");
@@ -906,7 +1048,10 @@ impl Rip {
         }
     }
 
-    /// `RIP_RESET_WINDOWS`: everything back as it starts.
+    /// `RIP_RESET_WINDOWS`: the windows, palette, mouse areas and screen
+    /// back as they start. As in RIPterm (SyncTERM checked it against
+    /// RIPterm), the drawing color, the line and fill styles, the font
+    /// and the clipboard stay as they were.
     fn reset(&mut self, s: &mut Screen) {
         *self = Rip {
             line: self.line.take(),
@@ -914,6 +1059,19 @@ impl Rip {
             scene_depth: self.scene_depth,
             vars: std::mem::take(&mut self.vars),
             vars_loaded: self.vars_loaded,
+            color: self.color,
+            fill_color: self.fill_color,
+            fill: self.fill,
+            user_fill: self.user_fill,
+            line_style: self.line_style,
+            thick: self.thick,
+            xor: self.xor,
+            font: self.font,
+            font_size: self.font_size,
+            vertical: self.vertical,
+            stroke_fonts: std::mem::take(&mut self.stroke_fonts),
+            button: self.button,
+            clipboard: self.clipboard.take(),
             ..Rip::default()
         };
         s.set_scroll_region(0, s.rows() - 1);
@@ -948,162 +1106,104 @@ impl Rip {
         self.plot(x, y, c);
     }
 
-    /// A line in the line style, three pixels wide when thick.
-    fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
-        let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
-        let (sx, sy) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 });
-        let steep = -dy > dx;
-        let (mut x, mut y, mut err) = (x0, y0, dx + dy);
-        let mut n = 0u32;
-        loop {
-            if self.line_style & (0x8000 >> (n % 16)) != 0 {
-                self.plot(x, y, self.color);
-                if self.thick {
-                    let (ox, oy) = if steep { (1, 0) } else { (0, 1) };
-                    self.plot(x - ox, y - oy, self.color);
-                    self.plot(x + ox, y + oy, self.color);
-                }
-            }
-            n += 1;
-            if x == x1 && y == y1 {
-                break;
-            }
-            let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
-                x += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                y += sy;
-            }
+    /// The current font, if it is a stroked font the user has.
+    fn stroke_font(&self) -> Option<Arc<StrokeFont>> {
+        self.stroke_fonts.get(self.font)?.clone()?
+    }
+
+    /// Text's height in the current font and size.
+    fn text_height(&self) -> i32 {
+        match (self.font, self.stroke_font()) {
+            (0, _) => 8 * self.font_size as i32,
+            (_, Some(f)) => font::scale(f.height(), self.font_size),
+            (n, None) => font::nominal(n, self.font_size),
         }
     }
 
-    fn polyline(&mut self, pts: &[(i32, i32)], closed: bool) {
-        for w in pts.windows(2) {
-            self.line(w[0].0, w[0].1, w[1].0, w[1].1);
-        }
-        if closed && pts.len() > 2 {
-            let (a, b) = (pts[pts.len() - 1], pts[0]);
-            self.line(a.0, a.1, b.0, b.1);
-        }
-    }
-
-    fn bar(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
-        for y in y0.min(y1)..=y0.max(y1) {
-            for x in x0.min(x1)..=x0.max(x1) {
-                self.fill_at(x, y);
-            }
+    /// Text's width in the current font and size.
+    fn text_width(&self, text: &[u8]) -> i32 {
+        match (self.font, self.stroke_font()) {
+            (0, _) => text.len() as i32 * 8 * self.font_size as i32,
+            (_, Some(f)) => f.width(text, self.font_size),
+            (n, None) => text.len() as i32 * font::nominal(n, self.font_size),
         }
     }
 
-    /// Fill a polygon (even-odd, by scan lines) with the fill pattern.
-    fn fill_polygon(&mut self, pts: &[(i32, i32)]) {
-        if pts.len() < 3 {
-            return;
-        }
-        let (top, bottom) = pts.iter().fold((i32::MAX, i32::MIN), |(t, b), &(_, y)| (t.min(y), b.max(y)));
-        for y in top..=bottom {
-            let yc = y as f64 + 0.5;
-            let mut xs: Vec<f64> = Vec::new();
-            for i in 0..pts.len() {
-                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
-                let (ay, by) = (a.1 as f64, b.1 as f64);
-                if (ay <= yc) != (by <= yc) {
-                    xs.push(a.0 as f64 + (yc - ay) / (by - ay) * (b.0 - a.0) as f64);
-                }
-            }
-            xs.sort_by(f64::total_cmp);
-            for pair in xs.chunks(2) {
-                if let [l, r] = pair {
-                    for x in l.round() as i32..=r.round() as i32 {
-                        self.fill_at(x, y);
-                    }
-                }
-            }
-        }
-    }
-
-    fn pie(&mut self, x: i32, y: i32, st: i32, end: i32, xr: f64, yr: f64) {
-        let mut pts = vec![(x, y)];
-        pts.extend(arc_points(x, y, st, end, xr, yr));
-        self.fill_polygon(&pts);
-        self.polyline(&pts, true);
-    }
-
-    /// Flood the area around (x, y) up to the border color with the fill
-    /// pattern.
-    fn flood(&mut self, x: i32, y: i32, border: u8) {
-        let v = self.view;
-        let (w, h) = ((v.x1 - v.x0 + 1) as i32, (v.y1 - v.y0 + 1) as i32);
-        if self.get(x, y).is_none_or(|c| c == border) {
-            return;
-        }
-        let mut seen = vec![false; (w * h) as usize];
-        let mut stack = vec![(x, y)];
-        while let Some((px, py)) = stack.pop() {
-            if px < 0 || py < 0 || px >= w || py >= h {
-                continue;
-            }
-            let i = (py * w + px) as usize;
-            if seen[i] || self.get(px, py) == Some(border) {
-                continue;
-            }
-            // Fill this run of the line, then look above and below it.
-            let mut l = px;
-            while l > 0 && !seen[(py * w + l - 1) as usize] && self.get(l - 1, py) != Some(border) {
-                l -= 1;
-            }
-            let mut r = px;
-            while r + 1 < w && !seen[(py * w + r + 1) as usize] && self.get(r + 1, py) != Some(border) {
-                r += 1;
-            }
-            for xx in l..=r {
-                seen[(py * w + xx) as usize] = true;
-                self.fill_at(xx, py);
-                stack.push((xx, py - 1));
-                stack.push((xx, py + 1));
-            }
-        }
-    }
-
-    /// Draw text at the drawing position in the 8x8 font, scaled by the
-    /// font size, leaving the background; moves the position past it.
+    /// Draw text at the drawing position in the current font, leaving the
+    /// background, and move the position past it. Vertical text reads
+    /// upwards from the position's row plus the text's length, as RIPterm
+    /// puts it.
     fn text(&mut self, text: &[u8]) {
-        let k = self.font_size as i32;
+        match (self.font, self.stroke_font()) {
+            (0, _) => self.bitmap_text(text, 8 * self.font_size as i32),
+            (_, Some(f)) => self.stroke_text(&f, text),
+            // Without the font's file: the 8x8 font at about its size, so
+            // a title is not three times too big.
+            (n, None) => self.bitmap_text(text, font::nominal(n, self.font_size)),
+        }
+    }
+
+    /// The 8x8 font, each character `h` pixels square.
+    fn bitmap_text(&mut self, text: &[u8], h: i32) {
+        // Glyph pixel `i` covers [i * h / 8, (i + 1) * h / 8).
+        let span = |i: i32| i * h / 8..(i + 1) * h / 8;
+        let (x0, y0) = self.pos;
+        let total = text.len() as i32 * h;
+        let mut at = if self.vertical { y0 + total } else { x0 };
         for &ch in text {
-            let (x0, y0) = self.pos;
             for gy in 0..8 {
                 let bits = FONT_8X8[ch as usize * 8 + gy as usize];
                 for gx in 0..8 {
                     if bits & (0x80 >> gx) == 0 {
                         continue;
                     }
-                    for sy in 0..k {
-                        for sx in 0..k {
-                            // Vertical text runs upwards, rotated.
-                            let (px, py) = if self.vertical {
-                                (x0 + gy * k + sy, y0 - gx * k - sx)
-                            } else {
-                                (x0 + gx * k + sx, y0 + gy * k + sy)
-                            };
+                    for sy in span(gy) {
+                        for sx in span(gx) {
+                            // Vertical text is turned a quarter left, its
+                            // baseline on the left.
+                            let (px, py) = if self.vertical { (x0 + sy - h, at - sx - 1) } else { (at + sx, y0 + sy) };
                             self.plot(px, py, self.color);
                         }
                     }
                 }
             }
-            if self.vertical {
-                self.pos.1 -= 8 * k;
-            } else {
-                self.pos.0 += 8 * k;
-            }
+            at += if self.vertical { -h } else { h };
         }
+        self.pos = if self.vertical { (x0 + total, y0) } else { (at, y0) };
     }
 
-    fn region(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, invert: bool, text: Vec<u8>) {
+    /// A stroked font: each character's strokes as solid thin lines.
+    fn stroke_text(&mut self, f: &StrokeFont, text: &[u8]) {
+        let size = self.font_size;
+        let saved = (self.thick, self.line_style);
+        (self.thick, self.line_style) = (false, 0xFFFF);
+        let (x0, y0) = self.pos;
+        let total = f.width(text, size);
+        let mut at = if self.vertical { y0 + total } else { x0 };
+        for &ch in text {
+            let (ox, oy) = if self.vertical { (x0, at) } else { (at, y0) };
+            let mut pen = (ox, oy);
+            for stroke in f.strokes(ch, size) {
+                let (font::Stroke::Move(sx, sy) | font::Stroke::Line(sx, sy)) = stroke;
+                let to = if self.vertical { (ox + sy, oy - sx) } else { (ox + sx, oy + sy) };
+                if let font::Stroke::Line(..) = stroke {
+                    self.line(pen.0, pen.1, to.0, to.1);
+                }
+                pen = to;
+            }
+            at += if self.vertical { -f.advance(ch, size) } else { f.advance(ch, size) };
+        }
+        (self.thick, self.line_style) = saved;
+        self.pos = if self.vertical { (x0 + total, y0) } else { (at, y0) };
+    }
+
+    /// A mouse area at (x0, y0, x1, y1) on the screen.
+    fn region(&mut self, (x0, y0, x1, y1): (usize, usize, usize, usize), invert: bool, clear: bool, text: Vec<u8>) {
+        if self.regions.len() >= MAX_REGIONS {
+            return log::debug!("RIP: more than {MAX_REGIONS} mouse areas");
+        }
         let (x1, y1) = (x1.max(x0).min(WIDTH - 1), y1.max(y0).min(HEIGHT - 1));
-        self.regions.push(MouseRegion { x0, y0, x1, y1, invert, text });
+        self.regions.push(MouseRegion { x0, y0, x1, y1, invert, clear, hotkey: None, text });
     }
 
     fn copy_to_clipboard(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
@@ -1143,9 +1243,10 @@ impl Rip {
             }
             None => {
                 let label = format!("Icon {}", name.to_ascii_uppercase());
-                let saved = (self.color, self.line_style, self.thick, self.font_size, self.vertical, self.xor);
-                (self.color, self.line_style, self.thick, self.font_size, self.vertical, self.xor) =
-                    (12, 0xCCCC, false, 1, false, false);
+                let saved =
+                    (self.color, self.line_style, self.thick, self.font, self.font_size, self.vertical, self.xor);
+                (self.color, self.line_style, self.thick, self.font, self.font_size, self.vertical, self.xor) =
+                    (12, 0xCCCC, false, 0, 1, false, false);
                 let width = 8 * label.len().max(13) as i32;
                 let (x1, y1) = (x + width + 24, y + 37);
                 self.polyline(&[(x, y), (x1, y), (x1, y1), (x, y1)], true);
@@ -1153,7 +1254,7 @@ impl Rip {
                     self.pos = (x + (x1 - x + 1 - 8 * text.len() as i32) / 2, y + dy);
                     self.text(text);
                 }
-                (self.color, self.line_style, self.thick, self.font_size, self.vertical, self.xor) = saved;
+                (self.color, self.line_style, self.thick, self.font, self.font_size, self.vertical, self.xor) = saved;
                 if clip {
                     self.copy_to_clipboard(x, y, x1, y1);
                 }
@@ -1189,64 +1290,226 @@ impl Rip {
         self.clipboard = clipboard;
     }
 
-    /// `1U`: a button in the current style, with a mouse region when it has
-    /// a host command. Its text is `icon<>label<>command`.
-    fn draw_button(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, text: &[u8]) {
+    /// `1U`: a button in the current style (see [`ButtonStyle`]), with a
+    /// mouse area when it has a host command. Its text is
+    /// `icon<>label<>command`. Drawn as icy_engine and SyncTERM draw them.
+    fn draw_button(&mut self, (x0, y0, x1, y1): (i32, i32, i32, i32), hotkey: u8, text: &[u8], io: &Io) {
         let st = self.button;
+        let mut parts = split_on(text, b"<>");
+        let (icon_name, label, command) =
+            (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+        let icon = if st.flags & button::ICON != 0 {
+            file_name(icon_name)
+                .map(|n| if n.contains('.') { n } else { format!("{n}.ICN") })
+                .and_then(|n| io.find(&n))
+                .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= MAX_FILE))
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|d| decode_icon(&d))
+        } else {
+            None
+        };
+        let clip = if st.flags & button::CLIPBOARD != 0 {
+            // A clipboard button with nothing on the clipboard is not drawn.
+            let Some(clip) = self.clipboard.clone() else { return };
+            Some(clip)
+        } else {
+            None
+        };
+        // A size from the style; else the corner given; else the picture's.
+        let picture = icon.as_ref().or(clip.as_ref()).map(|(w, h, _)| (*w as i32, *h as i32));
         let (x1, y1) = if st.width > 0 && st.height > 0 {
             (x0 + st.width as i32 - 1, y0 + st.height as i32 - 1)
         } else {
-            (x1, y1)
+            let (w, h) = picture.unwrap_or((st.width as i32, st.height as i32));
+            (if x1 != 0 { x1 } else { x0 + w - 1 }, if y1 != 0 { y1 } else { y0 + h - 1 })
         };
-        let mut parts = split_on(text, b"<>");
-        let (_icon, label, command) =
-            (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
-        let saved = (self.fill, self.fill_color, self.color, self.line_style, self.thick, self.xor);
-        (self.fill, self.line_style, self.thick, self.xor) = (FILL_PATTERNS[1], 0xFFFF, false, false);
-        let b = st.bevel as i32;
+        let (width, height) = (x1 - x0 + 1, y1 - y0 + 1);
+        let saved = (self.fill, self.fill_color, self.color, self.line_style, self.thick, self.xor, self.vertical);
+        (self.fill, self.line_style, self.thick, self.xor, self.vertical) =
+            (FILL_PATTERNS[1], 0xFFFF, false, false, false);
+        let (br, dk, cc) = (st.bright, st.dark, st.corner);
         // The bevel: light along the top and left, dark along the others.
-        if b > 0 {
-            self.fill_color = st.bright;
-            self.fill_polygon(&[(x0 - b, y0 - b), (x1 + b, y0 - b), (x1, y0), (x0, y0), (x0, y1), (x0 - b, y1 + b)]);
-            self.fill_color = st.dark;
-            self.fill_polygon(&[(x1 + b, y0 - b), (x1 + b, y1 + b), (x0 - b, y1 + b), (x0, y1), (x1, y1), (x1, y0)]);
+        if st.flags & button::BEVEL != 0 {
+            for i in 1..=st.bevel as i32 {
+                self.edge((x0 - i, y0 - i, x1 + i, y1 + i), br, dk, cc);
+            }
         }
         self.fill_color = st.surface;
         self.bar(x0, y0, x1, y1);
-        // The label, centered, with its shadow one pixel down and right.
-        let k = self.font_size as i32;
-        let (lw, lh) = (label.len() as i32 * 8 * k, 8 * k);
-        let (lx, ly) = (x0 + (x1 - x0 + 1 - lw) / 2, y0 + (y1 - y0 + 1 - lh) / 2);
-        let vertical = std::mem::replace(&mut self.vertical, false);
-        if st.dback != st.surface {
-            self.color = st.dback;
-            self.pos = (lx + 1, ly + 1);
-            self.text(label);
+        if let Some((w, h, px)) = icon.or(clip) {
+            self.stamp(x0, y0, 0, w, h, &px);
         }
-        self.color = st.dfore;
-        self.pos = (lx, ly);
-        self.text(label);
-        self.vertical = vertical;
-        (self.fill, self.fill_color, self.color, self.line_style, self.thick, self.xor) = saved;
+        if st.flags & button::SUNKEN != 0 {
+            self.edge((x0, y0, x1, y1), dk, br, cc);
+        }
+        if st.flags & button::CHISEL != 0 {
+            let (xi, yi) = chisel_inset(height);
+            let (l, t, r, b) = (x0 + xi, y0 + yi, x1 - xi, y1 - yi);
+            for (a, b2, c) in [
+                ((l, t), (r, t), dk),
+                ((l, t), (l, b), dk),
+                ((l + 1, b - 1), (r - 1, b - 1), dk),
+                ((r - 1, t + 2), (r - 1, b - 1), dk),
+                ((l + 1, t + 1), (r, t + 1), br),
+                ((l + 1, t + 1), (l + 1, b), br),
+                ((l + 1, b), (r, b), br),
+                ((r, t + 1), (r, b), br),
+            ] {
+                self.color = c;
+                self.line(a.0, a.1, b2.0, b2.1);
+            }
+        }
+        // A recess round the whole button, its bevel included.
+        if st.flags & button::RECESS != 0 {
+            let e = if st.flags & button::BEVEL != 0 { st.bevel as i32 } else { 0 } + 2;
+            let (l, t, r, b) = (x0 - e, y0 - e, x1 + e, y1 + e);
+            self.edge((l, t, r, b), dk, br, cc);
+            self.color = 0;
+            self.polyline(&[(l + 1, t + 1), (r - 1, t + 1), (r - 1, b - 1), (l + 1, b - 1)], true);
+        }
+        if !label.is_empty() {
+            let (lw, lh) = (self.text_width(label), self.text_height());
+            let across = |w: i32| {
+                if st.flags2 & button::LEFT != 0 {
+                    x0
+                } else if st.flags2 & button::RIGHT != 0 {
+                    x0 + w - lw
+                } else {
+                    x0 + (w - lw) / 2
+                }
+            };
+            let pictured = st.flags & (button::CLIPBOARD | button::ICON) != 0;
+            let (tx, ty) = match st.orientation {
+                0 => (across(width), y0 - lh - 2),
+                1 => (x0 - lw - 2, y0 + (height - lh) / 2),
+                3 => (x0 + width + 2, y0 + (height - lh) / 2),
+                4 => (across(width), y0 + height + if pictured { 4 } else { 2 }),
+                _ => {
+                    // Centred on the capitals, not the whole cell.
+                    let (top, metric) = self.label_metrics();
+                    let mut y = y0 + (height - metric) / 2 + 1;
+                    let plain = st.flags & button::PLAIN != 0;
+                    if st.flags & button::ICON != 0
+                        || plain && st.flags & button::MOUSE == 0
+                        || plain && self.font == 0 && height <= 10
+                    {
+                        y -= 1;
+                    }
+                    (x0 + (width - lw) / 2, y - top)
+                }
+            };
+            self.button_label(label, (tx, ty), hotkey);
+        }
+        (self.fill, self.fill_color, self.color, self.line_style, self.thick, self.xor, self.vertical) = saved;
         if !command.is_empty() {
             let v = self.view;
             let at = |p: i32, o: usize| (p + o as i32).max(0) as usize;
-            self.region(at(x0, v.x0), at(y0, v.y0), at(x1, v.x0), at(y1, v.y0), true, host_command(command));
+            let area = (at(x0, v.x0), at(y0, v.y0), at(x1, v.x0), at(y1, v.y0));
+            let invert = st.flags & button::INVERT != 0;
+            self.region(area, invert, false, host_command(command));
+            if let Some(r) = self.regions.last_mut() {
+                r.hotkey = (hotkey != 0).then_some(hotkey);
+            }
         }
+    }
+
+    /// A rectangle's edges: `light` along the top and left, `dark` along
+    /// the others, the corners in `corner`.
+    fn edge(&mut self, (l, t, r, b): (i32, i32, i32, i32), light: u8, dark: u8, corner: u8) {
+        for ((ax, ay), (bx, by), c) in
+            [((l, t), (r, t), light), ((l, t), (l, b), light), ((r, b), (r, t), dark), ((r, b), (l, b), dark)]
+        {
+            self.color = c;
+            self.line(ax, ay, bx, by);
+        }
+        for (x, y) in [(l, t), (r, t), (l, b), (r, b)] {
+            self.plot(x, y, corner);
+        }
+    }
+
+    /// The label's top and height for centring: the capitals', as RIPterm
+    /// centres them.
+    fn label_metrics(&self) -> (i32, i32) {
+        match (self.font, self.stroke_font()) {
+            (0, _) => (0, 7 * self.font_size as i32),
+            (_, Some(f)) => {
+                let s = self.font_size;
+                let height = font::scale(f.height(), s);
+                let top = height - font::scale(f.capital_height(), s);
+                let base = height - font::scale(f.base_height(), s);
+                (top, base - top + 1)
+            }
+            (n, None) => (0, font::nominal(n, self.font_size)),
+        }
+    }
+
+    /// A button's label in its colors: its shadow, if the style has one,
+    /// and its hot key underlined or highlighted.
+    fn button_label(&mut self, label: &[u8], (tx, ty): (i32, i32), hotkey: u8) {
+        let st = self.button;
+        if st.flags & button::SHADOW != 0 {
+            self.color = st.dback;
+            self.pos = (tx + 1, ty + 1);
+            self.text(label);
+        }
+        self.color = st.dfore;
+        self.pos = (tx, ty);
+        self.text(label);
+        let marked = st.flags & button::UNDERLINE != 0 || st.flags2 & button::HIGHLIGHT != 0;
+        let at = label.iter().position(|c| c.eq_ignore_ascii_case(&hotkey));
+        let (Some(i), true) = (at.filter(|_| hotkey != 0 && hotkey != 255), marked) else { return };
+        let (before, key) = (self.text_width(&label[..i]), &label[i..=i]);
+        if st.flags2 & button::HIGHLIGHT != 0 {
+            self.color = st.underline;
+            self.pos = (tx + before, ty);
+            self.text(key);
+        }
+        if st.flags & button::UNDERLINE != 0 {
+            let kw = self.text_width(key);
+            let y = match self.stroke_font().filter(|_| self.font != 0) {
+                Some(f) => ty + font::scale(f.height(), self.font_size) + 2,
+                None => ty + self.text_height() + 1,
+            };
+            if st.flags & button::SHADOW != 0 {
+                self.color = st.dark;
+                self.line(tx + before + 1, y + 1, tx + before + kw - 1, y + 1);
+            }
+            self.color = st.underline;
+            self.line(tx + before, y, tx + before + kw - 2, y);
+        }
+    }
+
+    /// A key the user typed, when RIP hot keys are on: what to send in its
+    /// place, if it is a button's hot key (the button's command, its
+    /// variables filled in).
+    pub fn hotkey(&mut self, s: &mut Screen, key: u8, io: &mut Io) -> Option<Vec<u8>> {
+        if !self.hotkeys || key == 0 {
+            return None;
+        }
+        let text = self
+            .regions
+            .iter()
+            .find(|r| r.hotkey.is_some_and(|h| h == 255 || h.eq_ignore_ascii_case(&key)))?
+            .text
+            .clone();
+        // Taken: nothing is sent yet if the user must answer a question.
+        Some(self.expand_or_ask(s, text, io).unwrap_or_default())
     }
 }
 
-/// Points along an elliptical arc from `st` to `end` degrees, counter-
-/// clockwise from three o'clock as in BGI.
-fn arc_points(cx: i32, cy: i32, st: i32, end: i32, xr: f64, yr: f64) -> Vec<(i32, i32)> {
-    let end = if end <= st { end + 360 } else { end };
-    let steps = ((end - st) as f64 * (xr.max(yr) / 20.0).max(1.0) / 3.0).ceil().clamp(4.0, 720.0) as usize;
-    (0..=steps)
-        .map(|i| {
-            let a = (st as f64 + (end - st) as f64 * i as f64 / steps as f64).to_radians();
-            ((cx as f64 + xr * a.cos()).round() as i32, (cy as f64 - yr * a.sin()).round() as i32)
-        })
-        .collect()
+/// How far a chiselled button's groove is inside its edge, by its height.
+fn chisel_inset(height: i32) -> (i32, i32) {
+    const BY_HEIGHT: [(i32, (i32, i32)); 8] = [
+        (12, (1, 1)),
+        (25, (3, 2)),
+        (40, (4, 3)),
+        (75, (6, 5)),
+        (150, (7, 5)),
+        (200, (8, 6)),
+        (250, (10, 7)),
+        (300, (11, 8)),
+    ];
+    BY_HEIGHT.iter().find(|(below, _)| height < *below).map_or((13, 9), |(_, inset)| *inset)
 }
 
 /// A host command's text, with `^M`-style control characters made real.
@@ -1376,7 +1639,8 @@ mod tests {
 
     #[test]
     fn buttons_and_mouse_regions() {
-        let t = term(b"!|1B000000000002000F0F0807000000000000|1U0A0A1E140000<>OK<>yes^M\r\n");
+        // Bevelled (flag 512), 2 wide.
+        let t = term(b"!|1B00000000E802000F0F0807000000000000|1U0A0A1E140000<>OK<>yes^M\r\n");
         let rip = t.rip().unwrap();
         assert_eq!(rip.click(15, 15), Some(b"yes\r".to_vec()));
         assert_eq!(rip.click(100, 100), None);
@@ -1409,9 +1673,9 @@ mod tests {
         // Too near the edge: not drawn.
         t.feed(b"!|1IHN0000000BAR\r\n");
         assert_eq!(px(&t, 636, 0), 0);
-        // A missing icon is a dashed red box.
+        // A missing icon is a dashed red box (a dash starts two pixels in).
         t.feed(b"!|*|1I0A0A00000NONE\r\n");
-        assert_eq!((px(&t, 10, 10), px(&t, 12, 10), px(&t, 10, 47)), (12, 0, 12));
+        assert_eq!((px(&t, 10, 10), px(&t, 12, 10), px(&t, 10, 12)), (0, 12, 12));
         // File queries.
         let _ = t.take_replies();
         t.feed(b"!|1F000000BAR.ICN|1F010000nope.icn|1F020000bar.icn\r\n");
@@ -1479,6 +1743,169 @@ mod tests {
         // A deferred query goes with a click outside the buttons.
         t.feed(b"!|1\x1b1000clicked $XY$\r\n");
         assert_eq!(t.rip_press(300, 200), Some(b"clicked 0300:0200".to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn circles_are_bgis_so_fills_stay_inside() {
+        // From dragon01.rip: an eye (a circle of radius 6), a black pixel the
+        // artist put just below it, then the eye filled red. BGI's circle is
+        // 4 high on the EGA, so the pixel is outside it and the fill stays in.
+        let t = term(b"!|c0F|CEY1606|c00|XEX1B|S010C|FEY160F\r\n");
+        assert_eq!(px(&t, 538, 42), 12);
+        assert_eq!((px(&t, 0, 0), px(&t, 538, 60)), (0, 0), "the fill escaped");
+        // Its pixels: 6 across and 4 down, as BGI's integer circle has them.
+        assert_eq!((px(&t, 544, 42), px(&t, 545, 42), px(&t, 538, 46), px(&t, 538, 47)), (15, 0, 15, 0));
+    }
+
+    #[test]
+    fn stroked_fonts_come_from_the_fonts_folder() {
+        let dir = std::env::temp_dir().join(format!("badterm-rip-fonts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Font 2 is Borland's LITT.CHR, found in any case.
+        std::fs::write(dir.join("litt.chr"), font::tests::sample_font()).unwrap();
+        let mut t = Terminal::new(COLS, ROWS, 0);
+        t.encoding = Encoding::Rip;
+        t.fonts_dir = Some(dir.clone());
+        t.start_emulation();
+        // 'A' is a caret 10 wide and 20 high (25 with the descender), 'B'
+        // a bar; at size 4 they are their own size, from (10, 10).
+        t.feed(b"!|Y020004|@0A0AAB\r\n");
+        assert_eq!((px(&t, 10, 35), px(&t, 15, 15), px(&t, 20, 35), px(&t, 15, 30)), (15, 15, 15, 0));
+        assert_eq!((px(&t, 22, 25), px(&t, 34, 25)), (15, 15));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Without the file, the 8x8 font at about the font's size (Small is
+        // 9 high at size 4), not four times the 8x8 font's.
+        let t = term(b"!|Y020004|@0A0AA\r\n");
+        let lit = |y0: usize, y1: usize| (y0..y1).any(|y| (0..60).any(|x| px(&t, x, y) != 0));
+        assert!(lit(10, 19) && !lit(19, 60));
+    }
+
+    #[test]
+    fn a_rip_line_after_a_clear_screen_is_drawn() {
+        // A prompt, then the screen cleared (or the cursor sent home), then
+        // the menu: what a BBS sends on every screen.
+        for before in [&b"hello\x1b[2J"[..], b"hello\x0c", b"hello\x1b[5;1H", b"hello\x1b[2J\x1b[H", b"hello\r\n"] {
+            let t = term(&[before, b"!|c0F|B00001010\r\n"].concat());
+            let shown = String::from_utf8_lossy(before).replace('\x1b', "ESC");
+            assert_eq!(px(&t, 20, 20), 15, "after {shown}");
+            assert!((0..ROWS).all(|y| !Screen::row_text(t.screen.row(y)).contains("!|")), "after {shown}");
+        }
+        // In the middle of a line it is text.
+        let t = term(b"Prompt: !|c0F|B00001010\r\n");
+        assert_eq!(Screen::row_text(t.screen.row(0)).trim_end(), "Prompt: !|c0F|B00001010");
+        assert_eq!(px(&t, 20, 20), 0);
+    }
+
+    #[test]
+    fn commands_run_as_their_bars_arrive() {
+        // A scene that ends with |#|#|# and no line end is drawn.
+        let mut t = term(b"!|c0F|B00001010|#|#|#");
+        assert_eq!(px(&t, 20, 20), 15);
+        // Each command as its bar comes, the last at the line's end; an
+        // escaped bar is text.
+        t.feed(b"!|c0E|L00000A00|@0K0KA\\|B");
+        assert_eq!(px(&t, 5, 0), 14);
+        t.feed(b"\r\n");
+        assert!((20..27).all(|y| (20..60).any(|x| px(&t, x, y) == 14)));
+        // "A|B": the bar is the third character.
+        assert!((20..27).any(|y| (36..44).any(|x| px(&t, x, y) == 14)));
+    }
+
+    #[test]
+    fn a_text_window_off_the_screen_is_clipped() {
+        // x0 past the last column (legal for the 7-dot fonts) used to panic.
+        for w in [&b"!|w2S000000\r\n"[..], b"!|w00ZZ0000\r\n", b"!|wZZZZZZZZ\r\n", b"!|w2S2S0000\r\nhi"] {
+            let t = term(w);
+            let (x, y) = t.screen.cursor();
+            assert!(x < COLS && y < ROWS, "{:?}", String::from_utf8_lossy(w));
+        }
+    }
+
+    #[test]
+    fn the_text_window_hides_and_keeps_its_left_edge() {
+        // All corners 0: no text is shown, escapes included, until a window.
+        let t = term(b"!|w0000000000\r\nhidden\x1b[5;5Hx\r\n!|w00002G1600\r\nshown");
+        assert!((0..ROWS).all(|y| !Screen::row_text(t.screen.row(y)).contains('x')));
+        assert_eq!(Screen::row_text(t.screen.row(0)), "shown");
+        // A window from column 10: a carriage return goes back to it.
+        let t = term(b"!|w0A050K0A00\r\nabc\r\ndef\r\n!|w0A050K0A00\r\nx");
+        assert_eq!(Screen::row_text(t.screen.row(5)), "          abc");
+        assert_eq!(Screen::row_text(t.screen.row(6)), "          def");
+        // The same window again left the cursor where it was.
+        assert_eq!(Screen::row_text(t.screen.row(7)), "          x");
+    }
+
+    #[test]
+    fn button_styles_and_hot_keys() {
+        // Sunken, its hot key underlined in red, inverted when clicked, the
+        // label below: "Yes", hot key Y, sending "yes".
+        let mut t = term(b"!|1B0000040QV6000F000F080700000C00|1U0A0A1E142H00<>Yes<>yes^M\r\n");
+        // Dark along the top, light along the bottom, black corners.
+        assert_eq!((px(&t, 20, 10), px(&t, 20, 40), px(&t, 10, 10), px(&t, 20, 20)), (8, 15, 0, 7));
+        // The label two pixels below, centred; Y underlined under it.
+        assert!((18..42).any(|x| px(&t, x, 43) == 15));
+        assert_eq!((px(&t, 20, 52), px(&t, 30, 52)), (12, 0));
+        assert!(t.rip().unwrap().regions()[0].invert);
+        // Typing y sends the button's command, any other key itself.
+        assert_eq!(t.rip_hotkey(b"y"), Some(b"yes\r".to_vec()));
+        assert_eq!(t.rip_hotkey(b"q"), None);
+        // Not when the BBS turns hot keys off.
+        t.feed(b"!|1\x1b0000$HKEYOFF$\r\n");
+        assert_eq!(t.rip_hotkey(b"y"), None);
+        // A plain style draws no bevel, however wide it says.
+        let t = term(b"!|1B00000000000A000F0F0807000000000000|1U0A0A1E140000<>OK<>yes^M\r\n");
+        assert_eq!((px(&t, 9, 12), px(&t, 11, 19)), (0, 7));
+    }
+
+    #[test]
+    fn rip_lines_start_with_ctrl_a_and_rip_turns_off() {
+        // ESC [ 0 ! asks, and takes no character with it.
+        let mut t = term(b"\x1b[0!Hello");
+        assert_eq!(t.take_replies(), VERSION_REPLY);
+        assert_eq!(Screen::row_text(t.screen.row(0)), "Hello");
+        // Ctrl-A starts a RIP line anywhere, but not after a backslash.
+        let t = term(b"abc\x01|c0F|B00001010\r\n");
+        assert_eq!((px(&t, 20, 20), Screen::row_text(t.screen.row(0)).as_str()), (15, "abc"));
+        let t = term(b"a\\\x02|c0F|B00001010\r\n");
+        assert_eq!(px(&t, 20, 20), 0);
+        // Off, a RIP line is text; on again, it draws.
+        let t = term(b"\x1b[1!!|c0F|B00001010\r\n");
+        assert_eq!((px(&t, 20, 20), Screen::row_text(t.screen.row(0)).as_str()), (0, "!|c0F|B00001010"));
+        let t = term(b"\x1b[1!\x1b[2!!|c0F|B00001010\r\n");
+        assert_eq!(px(&t, 20, 20), 15);
+    }
+
+    #[test]
+    fn mouse_areas_are_in_the_viewport() {
+        // A viewport from (100, 100); an area at its (0, 0)-(36, 36).
+        let mut t = term(b"!|v2S2S4G4G|1M00000010101000000abc^M\r\n");
+        assert_eq!((t.rip().unwrap().click(5, 5), t.rip().unwrap().click(105, 105)), (None, Some(b"abc\r".to_vec())));
+        // Back to the whole screen: one that asks for a clear text window
+        // clears it when clicked.
+        t.feed(b"!|v0000HR9P|1M00000010101100000go\r\nsome text");
+        assert_eq!(t.rip_press(5, 5), Some(b"go".to_vec()));
+        assert_eq!(Screen::row_text(t.screen.row(1)), "");
+        // No more than 128 at once.
+        let many: Vec<u8> = (0..200).flat_map(|_| b"!|1M00000010100000000x\r\n".iter().copied()).collect();
+        assert_eq!(term(&many).rip().unwrap().regions().len(), MAX_REGIONS);
+    }
+
+    #[test]
+    fn a_full_folder_takes_no_more_icons() {
+        let dir = std::env::temp_dir().join(format!("badterm-rip-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("music")).unwrap();
+        let mut t = Terminal::new(COLS, ROWS, 0);
+        t.encoding = Encoding::Rip;
+        t.start_emulation();
+        t.syncterm.cache_dir = Some(dir.clone());
+        t.feed(b"!|S0109|B00000902|1C00000902|1W0ONE.ICN\r\n");
+        assert!(dir.join("RIP/ONE.ICN").exists());
+        // The BBS's folder full (a sparse file, in a folder of its own).
+        std::fs::File::create(dir.join("music/big")).unwrap().set_len(MAX_FOLDER).unwrap();
+        t.feed(b"!|1W0TWO.ICN\r\n");
+        assert!(!dir.join("RIP/TWO.ICN").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

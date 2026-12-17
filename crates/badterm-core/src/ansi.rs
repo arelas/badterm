@@ -129,6 +129,8 @@ use crate::screen::FIRST_LOADABLE_FONT;
 /// CTerm's built-in fonts that BadTerm has: the PC's, the code pages, the
 /// C64's, the Atari's and the Amiga's.
 const LAST_BUILT_IN_FONT: u32 = 42;
+/// How often a JPEG XL picture decoding is looked at.
+const PICTURE_LOOK: std::time::Duration = std::time::Duration::from_millis(2);
 /// A DCS string (a sixel picture) can be large; longer ones are cut off.
 const MAX_DCS: usize = 32 << 20;
 
@@ -191,6 +193,12 @@ pub struct Terminal {
     /// `CSI ? 80 h` (DECSDM): sixel pictures go at the top left of the
     /// screen and don't scroll it.
     pub sixel_display_mode: bool,
+    /// The sixel color registers, kept from picture to picture as CTerm
+    /// keeps them: doors define a color once and use it in later frames.
+    sixel_registers: crate::sixel::Registers,
+    /// `CSI ? 1070 h`: each picture starts from the default colors and
+    /// keeps its own (xterm's choice); off, as at the start, they are shared.
+    sixel_private_registers: bool,
     state: State,
     /// The kind of string being read: OSC, DCS or another.
     string_kind: State,
@@ -225,7 +233,8 @@ pub struct Terminal {
     rip: Option<Box<crate::rip::Rip>>,
     /// Where downloads go: RIP looks there for icons and scenes too.
     pub download_dir: Option<std::path::PathBuf>,
-    /// The user's fonts: SkyPix finds Amiga disk fonts there.
+    /// The user's fonts: SkyPix finds Amiga disk fonts there, and RIP
+    /// BGI's stroked fonts.
     pub fonts_dir: Option<std::path::PathBuf>,
     /// A RIP file transfer just started, and what came after it (the
     /// protocol's first bytes), for the session.
@@ -270,6 +279,8 @@ impl Terminal {
             audio_delay: Default::default(),
             music_bare: false,
             sixel_display_mode: false,
+            sixel_registers: Default::default(),
+            sixel_private_registers: false,
             state: State::Ground,
             string_kind: State::IgnoreString,
             dcs: Vec::new(),
@@ -581,6 +592,11 @@ impl Terminal {
             sky.poll(now);
             self.skypix_done();
         }
+        // A JPEG XL picture decoding holds what came after it: drawn when
+        // ready, looked at again shortly until then.
+        if !self.syncterm.finish_decoding(&mut self.screen) {
+            self.syncterm.hold = Some(now + PICTURE_LOOK);
+        }
         if self.syncterm.hold.is_some_and(|t| now >= t) {
             self.syncterm.hold = None;
             self.music_hold = false;
@@ -727,6 +743,7 @@ impl Terminal {
         let io = crate::rip::Io {
             cache: self.syncterm.cache_dir.as_deref(),
             downloads: self.download_dir.as_deref(),
+            fonts: self.fonts_dir.as_deref(),
             replies: &mut self.replies,
         };
         Some((rip, &mut self.screen, io))
@@ -757,6 +774,17 @@ impl Terminal {
         out
     }
 
+    /// A key typed, as the bytes for the BBS: with RIP, a button's hot key
+    /// sends the button's command in its place (see
+    /// [`crate::rip::Rip::hotkey`]).
+    pub fn rip_hotkey(&mut self, typed: &[u8]) -> Option<Vec<u8>> {
+        let [key] = typed else { return None };
+        let (rip, screen, mut io) = self.rip_io()?;
+        let out = rip.hotkey(screen, *key, &mut io);
+        self.rip_events();
+        out
+    }
+
     /// The answer to a [`TermEvent::RipQuestion`] (None: cancelled); what
     /// it lets be sent is in the replies.
     pub fn rip_answer(&mut self, answer: Option<String>) {
@@ -773,9 +801,14 @@ impl Terminal {
         let mut io = crate::rip::Io {
             cache: self.syncterm.cache_dir.as_deref(),
             downloads: self.download_dir.as_deref(),
+            fonts: self.fonts_dir.as_deref(),
             replies: &mut self.replies,
         };
-        match rip.byte(&mut self.screen, b, self.line_start, &mut io) {
+        // A line starts after CR or LF, and also wherever the cursor is
+        // where a CR would put it: a BBS clears the screen or moves the
+        // cursor to column 1 and then sends its menu (SyncTERM does the same).
+        let at_line_start = self.line_start || self.screen.cursor().0 == rip.text_left();
+        match rip.byte(&mut self.screen, b, at_line_start, &mut io) {
             Feed::Pass => false,
             Feed::Done => {
                 let ask = rip.bell;
@@ -801,7 +834,13 @@ impl Terminal {
             }
             Feed::Text(bytes) => {
                 self.line_start = false;
-                for b in bytes {
+                // The `!` is printed as it is, or it would start a RIP line
+                // again where it stands.
+                let (first, rest) = bytes.split_first().map_or((None, &[][..]), |(f, r)| (Some(*f), r));
+                if let Some(f) = first {
+                    self.ground(f);
+                }
+                for &b in rest {
                     self.byte(b);
                 }
                 true
@@ -848,6 +887,11 @@ impl Terminal {
             0x0C => self.screen.erase_display(2),
             0x0D => {
                 self.screen.carriage_return();
+                // In a RIP text window, to the window's left edge.
+                if let Some(left) = self.rip.as_ref().map(|r| r.text_left()).filter(|&l| l > 0) {
+                    let y = self.screen.cursor().1;
+                    self.screen.move_to(left, y);
+                }
                 self.line_start = true;
             }
             0x1B => self.state = State::Escape,
@@ -952,13 +996,15 @@ impl Terminal {
             b'8' => self.screen.restore_cursor(true),
             b'c' => {
                 self.screen.reset();
+                self.sixel_display_mode = false;
+                self.sixel_registers = Default::default();
+                self.sixel_private_registers = false;
                 self.mouse = Default::default();
                 self.keys.reset();
                 self.bracketed_paste = false;
                 self.music = Default::default();
                 self.music_asked = None;
                 self.font_result = 99;
-                self.sixel_display_mode = false;
                 self.saved_modes = None;
             }
             b'D' => self.screen.line_feed(),
@@ -1058,8 +1104,11 @@ impl Terminal {
         if dcs.get(start) == Some(&b'q') {
             let params: Vec<u32> =
                 String::from_utf8_lossy(&dcs[..start]).split(';').map(|p| p.parse().unwrap_or(0)).collect();
+            let (fg, _, _) = self.screen.pen.resolve_with(self.screen.ice_colors, &self.screen.look);
             let background = self.screen.look.rgb(self.screen.pen.bg);
-            let img = crate::sixel::decode(&params, &dcs[start + 1..], background);
+            let mut own = crate::sixel::Registers::default();
+            let registers = if self.sixel_private_registers { &mut own } else { &mut self.sixel_registers };
+            let img = crate::sixel::decode(&params, &dcs[start + 1..], (fg, background), registers);
             self.screen.place_image(&img, !self.sixel_display_mode);
         } else {
             log::debug!("unhandled DCS {:?}", String::from_utf8_lossy(&dcs[..dcs.len().min(32)]));
@@ -1139,10 +1188,19 @@ impl Terminal {
                     self.private = b;
                 }
             }
-            // `ESC [ !` asks whether this is a RIPscrip terminal.
-            b'!' if self.encoding == Encoding::Rip && self.params.is_empty() && self.private == 0 => {
+            // `ESC [ !` or `ESC [ 0 !` asks whether this is a RIPscrip
+            // terminal; `ESC [ 1 !` turns RIP off, `ESC [ 2 !` on again.
+            b'!' if self.encoding == Encoding::Rip && self.params.len() <= 1 && self.private == 0 => {
                 self.state = State::Ground;
-                self.replies.extend_from_slice(crate::rip::VERSION_REPLY);
+                match self.params.first().copied().unwrap_or(0) {
+                    0 => self.replies.extend_from_slice(crate::rip::VERSION_REPLY),
+                    n @ (1 | 2) => {
+                        if let Some(rip) = self.rip.as_mut() {
+                            rip.enabled = n == 2;
+                        }
+                    }
+                    _ => {}
+                }
             }
             0x20..=0x2F => self.intermediate = b,
             0x40..=0x7E => {
@@ -1544,6 +1602,7 @@ impl Terminal {
                 self.screen.go_to(0, 0);
             }
             80 => self.sixel_display_mode = on,
+            1070 => self.sixel_private_registers = on,
             2004 => self.bracketed_paste = on,
             25 => self.screen.cursor_visible = on,
             // CTerm: blink attribute selects bright background (iCE colors).
@@ -2261,6 +2320,115 @@ mod tests {
         assert_eq!(t.take_replies(), b"\x1b[?2;0;640;400S\x1b[?1;0;256S\x1b[<0;1;2;3;4;5;6;7c");
         t.feed(b"\x1b[=1n\x1b[=2n\x1b[=3n\x1b[=7n");
         assert_eq!(t.take_replies(), b"\x1b[=1;43;99;0;0;0;0n\x1b[=2;7;25n\x1b[=3;16;8n\x1b[=7n");
+    }
+
+    #[test]
+    fn sixel_colors_are_kept_between_pictures() {
+        // Register 5 defined red in one picture, used alone in the next, as
+        // Synchronet's doors do once a frame has set the palette.
+        let first = b"\x1bP0;1q#5;2;100;0;0#5~~~~~~~~\x1b\\";
+        let second = b"\x1b[5;1H\x1bP0;1q#5~~~~~~~~\x1b\\";
+        let mut t = term();
+        t.feed(first);
+        t.feed(second);
+        assert_eq!((t.screen.pixel_at(2, 2), t.screen.pixel_at(2, 66)), (0xFF0000, 0xFF0000));
+        // With mode 1070 each picture starts from the defaults.
+        let mut t = term();
+        t.feed(b"\x1b[?1070h");
+        t.feed(first);
+        t.feed(second);
+        assert_eq!((t.screen.pixel_at(2, 2), t.screen.pixel_at(2, 66)), (0xFF0000, 0x33CCCC));
+        // And back to sharing; a reset puts the defaults back.
+        t.feed(b"\x1b[?1070l");
+        t.feed(first);
+        t.feed(b"\x1bc");
+        t.feed(second);
+        assert_eq!(t.screen.pixel_at(2, 66), 0x33CCCC);
+    }
+
+    #[test]
+    fn a_sixel_picture_starts_in_the_texts_color() {
+        // Green text, a picture that picks no color: drawn green, as CTerm.
+        let mut t = term();
+        t.feed(b"\x1b[1;32m\x1bPq~~~~\x1b\\");
+        assert_eq!(t.screen.pixel_at(1, 1), 0x55FF55);
+    }
+
+    #[test]
+    fn sixel_pixels_take_the_raster_shape() {
+        let size = |raster: &[u8]| {
+            let mut data = raster.to_vec();
+            data.extend_from_slice(b"#1~~~~");
+            let img = crate::sixel::decode(&[0, 1], &data, (0, 0), &mut Default::default());
+            (img.width, img.height)
+        };
+        // `"pan;pad;w;h`: each sixel pad pixels wide and pan high, the size
+        // in sixels; SyncDOOM sends pan 1, pad 2 to a CTerm terminal.
+        assert_eq!(size(b"\"2;2;4;6"), (8, 12));
+        assert_eq!(size(b"\"2;1;4;6"), (4, 12));
+        assert_eq!(size(b"\"1;2;4;6"), (8, 6));
+        assert_eq!(size(b"\"1;1;4;6"), (4, 6));
+        // A repeat that runs off the right edge stops at it, whole sixels.
+        let img = crate::sixel::decode(&[0, 1], b"\"1;3!5000~", (0, 0), &mut Default::default());
+        assert_eq!((img.width, img.height), (2046, 6));
+        // On the screen, a 4x6 picture at 2;2 covers 8x12 pixels.
+        let mut t = term();
+        t.feed(b"\x1bP0;1q\"2;2;4;6#1;2;0;100;0#1~~~~\x1b\\");
+        assert_eq!((t.screen.pixel_at(7, 11), t.screen.pixel_at(8, 0), t.screen.pixel_at(0, 12)), (0x00FF00, 0, 0));
+    }
+
+    #[test]
+    fn copied_pixels_hold_the_text() {
+        // HELLO copied, the screen cleared, pasted back: the letters return,
+        // in their color, the underline too.
+        let mut t = term();
+        t.feed(b"\x1b[1;33mHEL\x1b[4mLO\x1b[0m\x1b_SyncTERM:P;Copy;X=0;Y=0;W=40;H=16\x1b\\");
+        t.feed(b"\x1b[2J\x1b_SyncTERM:P;Paste;DX=0;DY=0\x1b\\");
+        let lit = (0..16).flat_map(|y| (0..40).map(move |x| (x, y))).filter(|&(x, y)| t.screen.pixel_at(x, y) != 0);
+        assert!(lit.clone().count() > 100, "{}", lit.count());
+        assert!((0..40).all(|x| t.screen.pixel_at(x, 15) == 0 || x >= 24), "underlined only under LO");
+        assert_eq!(t.screen.pixel_at(30, 15), 0xFFFF55);
+    }
+
+    #[test]
+    fn jpeg_xl_is_decoded_aside_and_text_waits_for_it() {
+        let blob = data_encoding::BASE64.encode(include_bytes!("../tests/data/green4x2.jxl"));
+        let mut t = term();
+        t.feed(format!("\x1b_SyncTERM:C;DrawJXLBlob;DX=100;DY=0;{blob}\x1b\\after").as_bytes());
+        // Decoding, on a thread of its own: what follows waits.
+        assert_eq!(Screen::row_text(t.screen.row(0)), "");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while let Some(at) = t.next_poll() {
+            assert!(std::time::Instant::now() < until, "still decoding");
+            std::thread::sleep(at.saturating_duration_since(std::time::Instant::now()));
+            t.poll(std::time::Instant::now());
+        }
+        assert_eq!(Screen::row_text(t.screen.row(0)), "after");
+        let [_, r, g, b] = t.screen.pixel_at(100, 0).to_be_bytes();
+        assert!(r < 8 && g > 0xF0 && b < 8);
+    }
+
+    #[test]
+    fn pictures_in_the_scrollback_are_kept_within_a_limit() {
+        // A slide show: a full-screen picture, the screen cleared between
+        // them, each kept in the scrollback (a megabyte each).
+        let mut frame = String::from("\x1b[H\x1bP0;1q\"1;1;640;384#1;2;100;0;0");
+        frame += &"!640~-".repeat(64);
+        frame += "\x1b\\";
+        let mut t = Terminal::new(80, 25, 10_000);
+        t.feed(b"some text\r\n");
+        for _ in 0..100 {
+            t.feed(b"\x1b[2J");
+            t.feed(frame.as_bytes());
+        }
+        assert!(t.screen.tiles.bytes() <= crate::screen::MAX_TILE_BYTES, "{}", t.screen.tiles.bytes());
+        // The newest pictures are kept, the last screen whole; the oldest
+        // lines lost theirs, and kept their text.
+        assert!((0..24).all(|y| t.screen.row(y).iter().all(|c| t.screen.tiles.get(c.tile).is_some())));
+        let newest = t.screen.scrollback_line(t.screen.scrollback_len() - 1);
+        assert!(newest.iter().all(|c| t.screen.tiles.get(c.tile).is_some()));
+        assert_eq!(Screen::row_text(t.screen.scrollback_line(0)), "some text");
+        assert!(t.screen.scrollback_line(1).iter().all(|c| c.tile == 0));
     }
 
     #[test]

@@ -6,7 +6,12 @@
 //! top) in the current color; `!n` repeats the next one, `#n` picks a color
 //! and `#n;2;r;g;b` (or `;1;h;l;s`) defines one, `$` returns to the start
 //! of the six-pixel band and `-` starts the next band. `"pan;pad;w;h` sets
-//! the pixels' shape and the picture's size.
+//! the pixels' shape and the picture's size: each sixel is drawn `pad`
+//! pixels wide and `pan` high, as SyncTERM draws it (xterm draws every
+//! sixel one pixel square).
+//!
+//! The 256 color registers outlive a picture, as in CTerm: a BBS defines a
+//! color once and uses it in the pictures after (see [`Registers`]).
 
 use crate::palette::Rgb;
 
@@ -25,6 +30,11 @@ pub const fn solid(rgb: Rgb) -> u32 {
 
 /// Larger pictures are cut off (no screen is anywhere near this size).
 const MAX_SIZE: usize = 2048;
+
+/// The most pixels one picture may set, its passes over the same band
+/// included: a full 2048x2048 picture sixteen times over. A hostile one
+/// that repaints the same place again and again stops there.
+const MAX_WORK: usize = MAX_SIZE * MAX_SIZE * 16;
 
 /// The VT340's default palette, in percent.
 const DEFAULT: [(u32, u32, u32); 16] = [
@@ -45,6 +55,20 @@ const DEFAULT: [(u32, u32, u32); 16] = [
     (60, 60, 33),
     (80, 80, 80),
 ];
+
+/// The 256 color registers a picture's `#n` picks from and defines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Registers(pub [Rgb; 256]);
+
+impl Default for Registers {
+    /// The VT340's 16 colors, repeated.
+    fn default() -> Self {
+        Registers(std::array::from_fn(|i| {
+            let (r, g, b) = DEFAULT[i % 16];
+            percent(r, g, b)
+        }))
+    }
+}
 
 fn percent(r: u32, g: u32, b: u32) -> Rgb {
     let c = |v: u32| v.min(100) * 255 / 100;
@@ -92,9 +116,11 @@ fn numbers(data: &[u8]) -> (Vec<u32>, usize) {
 }
 
 /// Decode a sixel string: `params` are the DCS parameters before `q`,
-/// `data` what follows it. Unset pixels are `background` (opaque) unless
-/// `p2` is 1, when they stay see-through.
-pub fn decode(params: &[u32], data: &[u8], background: Rgb) -> Image {
+/// `data` what follows it, `(foreground, background)` the text's colors.
+/// A picture draws in the foreground until it picks a color, as in CTerm;
+/// unset pixels are the background (opaque) unless `p2` is 1, when they
+/// stay see-through. Colors are picked from, and defined in, `registers`.
+pub fn decode(params: &[u32], data: &[u8], (foreground, background): (Rgb, Rgb), registers: &mut Registers) -> Image {
     let p1 = params.first().copied().unwrap_or(0);
     let transparent = params.get(1).copied() == Some(1);
     // Pixel height from p1 (deprecated; raster attributes override it).
@@ -104,16 +130,17 @@ pub fn decode(params: &[u32], data: &[u8], background: Rgb) -> Image {
         7..=9 => 1,
         _ => 2,
     };
-    let mut palette: [Rgb; 256] = std::array::from_fn(|i| {
-        let (r, g, b) = DEFAULT[i % 16];
-        percent(r, g, b)
-    });
-    let mut color = palette[0];
+    // Pixel width: one, unless the raster attributes say otherwise.
+    let mut wide = 1usize;
+    let palette = &mut registers.0;
+    let mut color = foreground;
     let mut rows: Vec<Vec<u32>> = Vec::new();
+    // `x` counts sixels across; each is `wide` pixels.
     let (mut x, mut band) = (0usize, 0usize);
     let (mut width, mut height) = (0usize, 0usize);
     let mut raster = (0usize, 0usize);
     let mut drawn = false;
+    let mut work = 0usize;
 
     let mut i = 0;
     while i < data.len() {
@@ -131,8 +158,10 @@ pub fn decode(params: &[u32], data: &[u8], background: Rgb) -> Image {
                     (1, c - b'?')
                 };
                 drawn = true;
-                let count = count.min(MAX_SIZE.saturating_sub(x));
-                if bits != 0 {
+                let count = count.min((MAX_SIZE / wide).saturating_sub(x));
+                // The pixels this run covers, across.
+                let (left, right) = (x * wide, (x + count) * wide);
+                if bits != 0 && work < MAX_WORK {
                     for bit in 0..6 {
                         if bits & (1 << bit) == 0 {
                             continue;
@@ -140,21 +169,22 @@ pub fn decode(params: &[u32], data: &[u8], background: Rgb) -> Image {
                         for dy in 0..aspect {
                             let y = (band * 6 + bit) * aspect + dy;
                             if y >= MAX_SIZE {
-                                continue;
+                                break;
                             }
                             if rows.len() <= y {
                                 rows.resize_with(y + 1, Vec::new);
                             }
                             let row = &mut rows[y];
-                            if row.len() < x + count {
-                                row.resize(x + count, 0);
+                            if row.len() < right {
+                                row.resize(right, 0);
                             }
-                            row[x..x + count].fill(solid(color));
+                            row[left..right].fill(solid(color));
+                            work += right - left;
                         }
                     }
                 }
                 x += count;
-                width = width.max(x);
+                width = width.max(right);
                 height = height.max(((band + 1) * 6 * aspect).min(MAX_SIZE));
             }
             b'#' => {
@@ -174,12 +204,12 @@ pub fn decode(params: &[u32], data: &[u8], background: Rgb) -> Image {
                 let (n, used) = numbers(&data[i..]);
                 i += used;
                 if !drawn {
-                    let (pan, pad) = (n.first().copied().unwrap_or(1), n.get(1).copied().unwrap_or(1).max(1));
-                    aspect = ((pan as f64 / pad as f64).round() as usize).clamp(1, 10);
-                    raster = (
-                        n.get(2).copied().unwrap_or(0).min(MAX_SIZE as u32) as usize,
-                        n.get(3).copied().unwrap_or(0).min(MAX_SIZE as u32) as usize,
-                    );
+                    // Each sixel `pad` pixels wide and `pan` high, as CTerm
+                    // draws them; the size is in sixels.
+                    let size = |i: usize, default: u32| n.get(i).copied().unwrap_or(default).clamp(1, MAX_SIZE as u32);
+                    (aspect, wide) = (size(0, 1) as usize, size(1, 1) as usize);
+                    let extent = |i: usize, k: usize| (n.get(i).copied().unwrap_or(0) as usize).saturating_mul(k);
+                    raster = (extent(2, wide).min(MAX_SIZE), extent(3, aspect).min(MAX_SIZE));
                 }
             }
             b'$' => x = 0,
@@ -215,7 +245,7 @@ mod tests {
     #[test]
     fn bands_colors_and_repeats() {
         // A 3x12 picture: red column, then two green columns, over two bands.
-        let img = decode(&[0, 1], b"#1;2;100;0;0#2;2;0;100;0\"1;1#1~#2!2~-#1~#2!2~", 0);
+        let img = decode(&[0, 1], b"#1;2;100;0;0#2;2;0;100;0\"1;1#1~#2!2~-#1~#2!2~", (0, 0), &mut Registers::default());
         assert_eq!((img.width, img.height), (3, 12));
         assert_eq!(img.pixels[0], solid(0xFF0000));
         assert_eq!(img.pixels[1], solid(0x00FF00));
@@ -225,10 +255,10 @@ mod tests {
     #[test]
     fn passes_and_transparency() {
         // Bit 0 red, then over the same band ($) bit 1 blue; bits 2-5 unset.
-        let img = decode(&[0, 1], b"\"1;1#1;2;100;0;0@$#2;2;0;0;100A", 0);
+        let img = decode(&[0, 1], b"\"1;1#1;2;100;0;0@$#2;2;0;0;100A", (0, 0), &mut Registers::default());
         assert_eq!(img.pixels[..6], [solid(0xFF0000), solid(0x0000FF), 0, 0, 0, 0]);
         // Without p2 = 1, unset pixels are the background.
-        let img = decode(&[], b"\"1;1;2;6@", 0x123456);
+        let img = decode(&[], b"\"1;1;2;6@", (0, 0x123456), &mut Registers::default());
         assert_eq!((img.width, img.height), (2, 6));
         assert_eq!(img.pixels[1], solid(0x123456));
         assert_eq!(img.pixels[0], solid(0));
@@ -237,9 +267,9 @@ mod tests {
     #[test]
     fn pixel_shape() {
         // The default (p1 = 0) is pixels two high.
-        let img = decode(&[], b"~", 0);
+        let img = decode(&[], b"~", (0, 0), &mut Registers::default());
         assert_eq!((img.width, img.height), (1, 12));
-        let img = decode(&[9], b"~", 0);
+        let img = decode(&[9], b"~", (0, 0), &mut Registers::default());
         assert_eq!(img.height, 6);
     }
 
@@ -256,12 +286,12 @@ mod tests {
                     alphabet[seed as usize % alphabet.len()]
                 })
                 .collect();
-            let img = decode(&[0, 0], &data, 0);
+            let img = decode(&[0, 0], &data, (0, 0), &mut Registers::default());
             assert!(img.width <= MAX_SIZE && img.height <= MAX_SIZE);
             assert_eq!(img.pixels.len(), img.width * img.height);
         }
         // A huge repeat or raster size is cut off.
-        let img = decode(&[9], b"\"1;1;99999;99999!999999~", 0);
+        let img = decode(&[9], b"\"1;1;99999;99999!999999~", (0, 0), &mut Registers::default());
         assert_eq!((img.width, img.height), (MAX_SIZE, MAX_SIZE));
     }
 

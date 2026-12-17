@@ -183,6 +183,25 @@ impl Font {
     fn row(&self, ch: u8, y: usize) -> u8 {
         self.data[ch as usize * self.height + y]
     }
+
+    /// A glyph's row as the screen draws it, for the terminal's copies of
+    /// its pixels (see [`badterm_core::screen::Screen::glyphs`]): the cell's
+    /// font in the look, at the cell's height.
+    pub fn glyph_row(look: &badterm_core::screen::Look, font: u8, ch: u8, row: usize, height: usize) -> u8 {
+        let base = match height {
+            ..=8 => Font::vga_8x8(),
+            14 => Font::vga_8x14(),
+            _ => Font::vga_8x16(),
+        };
+        let f = match font {
+            0 => base,
+            id => match look.loaded_font(id) {
+                Some(f) => Font::loaded(f, base),
+                None => Font::cterm(id, base),
+            },
+        };
+        f.row(ch, (row * f.height / height.max(1)).min(f.height - 1))
+    }
 }
 
 /// The teletext font: the CP437 font `vga` (`h` rows a glyph) with the UK
@@ -1120,6 +1139,17 @@ mod tests {
         let small = Font::cterm(1, Font::vga_8x8());
         assert_eq!(small.height, 8);
         assert!((0..8).any(|y| small.row(b'A', y) != 0));
+    }
+
+    #[test]
+    fn the_terminal_copies_text_in_the_fonts_drawn() {
+        let look = badterm_core::screen::Look::default();
+        let (vga, c64) = (Font::vga_8x16(), Font::cterm(32, Font::vga_8x16()));
+        for row in 0..16 {
+            assert_eq!(Font::glyph_row(&look, 0, b'A', row, 16), vga.row(b'A', row));
+            // The C64's 8x8 font on a 16-line screen: each row twice.
+            assert_eq!(Font::glyph_row(&look, 32, 1, row, 16), c64.row(1, row / 2));
+        }
     }
 
     #[test]

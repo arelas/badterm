@@ -18,6 +18,14 @@ use crate::sixel::{Image, solid};
 
 /// Larger pictures are refused.
 const MAX_SIDE: usize = 4096;
+/// The largest zoom: a 1x1 picture so zoomed fills any screen.
+const MAX_ZOOM: i64 = 65535;
+/// A JPEG XL picture's limits: no screen is wider than 2048 pixels, and a
+/// small file can describe a picture that takes far more memory to decode.
+const MAX_JXL_SIDE: usize = 2048;
+const MAX_JXL_MEMORY: usize = 256 << 20;
+/// More extra channels (alpha, depth...) than a picture for a screen needs.
+const MAX_JXL_EXTRA_CHANNELS: usize = 4;
 /// The most the cache for one BBS may hold.
 const MAX_CACHE: u64 = 256 << 20;
 /// Where `C;Append` keeps a file until its last piece: a folder in the
@@ -41,6 +49,20 @@ impl Mask {
     }
 }
 
+/// A JPEG XL picture being decoded on a thread of its own, and what is
+/// done with it once it is.
+struct Decoding {
+    picture: std::sync::mpsc::Receiver<Option<Image>>,
+    then: Then,
+}
+
+enum Then {
+    /// Draw it, with these options (`DX=10`, `FX`...).
+    Draw(Vec<String>),
+    /// Keep it in pixel buffer 0 or 1.
+    Load(usize),
+}
+
 #[derive(Default)]
 pub struct SyncTerm {
     /// Where this BBS's files are cached; no cache without one.
@@ -60,6 +82,8 @@ pub struct SyncTerm {
     touched: std::collections::HashSet<String>,
     /// The most the cache may hold, in bytes: 0 for [`MAX_CACHE`].
     pub(crate) limit: u64,
+    /// A JPEG XL picture decoding (see [`SyncTerm::finish_decoding`]).
+    decoding: Option<Decoding>,
 }
 
 /// An APC's fields, after `SyncTERM:X;`.
@@ -331,11 +355,14 @@ fn decode_ppm(data: &[u8]) -> Option<Image> {
         _ => return None,
     };
     let (h, start) = pnm_header(data, 3)?;
-    let (width, height, max) = (h[0], h[1], h[2].clamp(1, 255));
-    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+    let (width, height, max) = (h[0], h[1], h[2]);
+    // Two-byte samples (a maximum over 255) are refused, as SyncTERM does.
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || !(1..=255).contains(&max) {
         return None;
     }
-    let scale = |v: usize| (v.min(max) * 255 / max) as u32;
+    // A PPM's samples are BT.709's: to linear light, then to sRGB.
+    let table: Vec<u32> = (0..=max).map(|v| bt709_to_srgb(v as f64 / max as f64)).collect();
+    let scale = |v: usize| table[v.min(max)];
     let n = width * height;
     let samples: Vec<usize> = if raw {
         data.get(start..start + n * 3)?.iter().map(|&b| b as usize).collect()
@@ -347,6 +374,14 @@ fn decode_ppm(data: &[u8]) -> Option<Image> {
     }
     let pixels = samples.chunks(3).map(|c| solid(scale(c[0]) << 16 | scale(c[1]) << 8 | scale(c[2]))).collect();
     Some(Image { width, height, pixels })
+}
+
+/// A BT.709 sample (0 to 1) as an 8-bit sRGB one, as CTerm says a PPM's
+/// are to be shown.
+fn bt709_to_srgb(v: f64) -> u32 {
+    let linear = if v < 0.081 { v / 4.5 } else { ((v + 0.099) / 1.099).powf(1.0 / 0.45) };
+    let srgb = if linear <= 0.003_130_8 { linear * 12.92 } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 };
+    (srgb * 255.0).round().clamp(0.0, 255.0) as u32
 }
 
 /// A PBM bitmap, raw (P4) or plain (P1): 1 (black) is set.
@@ -382,14 +417,36 @@ fn decode_pbm(data: &[u8]) -> Option<Mask> {
     Some(Mask { width, height, bits })
 }
 
-/// A JPEG XL picture, in sRGB.
+/// A JPEG XL picture, in sRGB. Its header is read first, and a picture too
+/// big for any screen is refused before any of it is decoded; the decoder
+/// may take only so much memory.
 fn decode_jxl(data: &[u8]) -> Option<Image> {
-    use jxl_oxide::{EnumColourEncoding, JxlImage, RenderingIntent};
-    let mut image = JxlImage::builder().read(std::io::Cursor::new(data)).ok()?;
+    use jxl_oxide::{AllocTracker, EnumColourEncoding, InitializeResult, JxlImage, RenderingIntent};
+    let mut uninit = JxlImage::builder().alloc_tracker(AllocTracker::with_limit(MAX_JXL_MEMORY)).build_uninit();
+    let mut rest = data;
+    let mut image = loop {
+        let used = uninit.feed_bytes(rest).ok()?;
+        rest = &rest[used..];
+        match uninit.try_init().ok()? {
+            InitializeResult::Initialized(image) => break image,
+            InitializeResult::NeedMoreData(more) if used > 0 => uninit = more,
+            InitializeResult::NeedMoreData(_) => return None,
+        }
+    };
     let (width, height) = (image.width() as usize, image.height() as usize);
-    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+    let extra = image.image_header().metadata.ec_info.len();
+    if width == 0 || height == 0 || width > MAX_JXL_SIDE || height > MAX_JXL_SIDE || extra > MAX_JXL_EXTRA_CHANNELS {
+        log::warn!("not drawing a {width}x{height} JPEG XL picture with {extra} extra channels");
         return None;
     }
+    while !rest.is_empty() && !image.is_loading_done() {
+        let used = image.feed_bytes(rest).ok()?;
+        if used == 0 {
+            break;
+        }
+        rest = &rest[used..];
+    }
+    image.finalize().ok()?;
     image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Relative));
     let render = image.render_frame(0).ok()?;
     let mut stream = render.stream_no_alpha();
@@ -421,14 +478,30 @@ impl SyncTerm {
             // BadTerm's own (0.4.14): a file sent in pieces, each its own APC.
             ("C", "Append") => self.append(&fields),
             ("C", "L") => self.list(fields.first().copied().unwrap_or("*"), replies),
-            ("C", "DrawPPM" | "DrawPPMBlob" | "DrawJXL" | "DrawJXLBlob") => {
+            ("C", "DrawJXL" | "DrawJXLBlob") => {
+                let Some((&last, opts)) = fields.split_last() else { return true };
+                let bytes = if verb.ends_with("Blob") { decode_b64(last) } else { self.read_cached(last) };
+                if let Some(bytes) = bytes {
+                    self.decode_later(bytes, Then::Draw(opts.iter().map(|o| o.to_string()).collect()), screen);
+                }
+            }
+            ("C", "LoadJXL" | "LoadJXLBlob") => {
+                let Some((&last, opts)) = fields.split_last() else { return true };
+                let b = Args { fields: opts.to_vec() }.num("B").unwrap_or(0).clamp(0, 1) as usize;
+                let bytes = if verb.ends_with("Blob") { decode_b64(last) } else { self.read_cached(last) };
+                match bytes {
+                    Some(bytes) => self.decode_later(bytes, Then::Load(b), screen),
+                    None => self.buffers[b] = None,
+                }
+            }
+            ("C", "DrawPPM" | "DrawPPMBlob") => {
                 let Some((&last, opts)) = fields.split_last() else { return true };
                 let args = Args { fields: opts.to_vec() };
                 if let Some(img) = self.load(verb, last) {
                     self.draw(&img, &args, screen);
                 }
             }
-            ("C", "LoadPPM" | "LoadPPMBlob" | "LoadJXL" | "LoadJXLBlob") => {
+            ("C", "LoadPPM" | "LoadPPMBlob") => {
                 let Some((&last, opts)) = fields.split_last() else { return true };
                 let args = Args { fields: opts.to_vec() };
                 let b = args.num("B").unwrap_or(0).clamp(0, 1) as usize;
@@ -491,6 +564,59 @@ impl SyncTerm {
                 replies.extend_from_slice(format!("\x1b[=7;101;{pm};{ps};{ok}n").as_bytes());
             }
             _ => log::debug!("unhandled SyncTERM APC {kind};{verb}"),
+        }
+        true
+    }
+
+    /// Decode a JPEG XL picture on a thread of its own, holding the text
+    /// after it until it is done (see [`SyncTerm::finish_decoding`]): a
+    /// frame can take 50 ms or more, and the window goes on answering
+    /// meanwhile. Where there are no threads (the web), here and now.
+    #[cfg(not(target_family = "wasm"))]
+    fn decode_later(&mut self, bytes: Vec<u8>, then: Then, _screen: &mut Screen) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let decoder = move || {
+            let _ = tx.send(decode_jxl(&bytes));
+        };
+        match std::thread::Builder::new().name("jxl".into()).spawn(decoder) {
+            Ok(_) => {
+                self.decoding = Some(Decoding { picture: rx, then });
+                self.hold = Some(std::time::Instant::now());
+            }
+            Err(e) => log::warn!("not drawing a JPEG XL picture: {e}"),
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn decode_later(&mut self, bytes: Vec<u8>, then: Then, screen: &mut Screen) {
+        let picture = decode_jxl(&bytes);
+        self.done(picture, then, screen);
+    }
+
+    /// A decoded picture drawn, or kept in a buffer.
+    fn done(&mut self, picture: Option<Image>, then: Then, screen: &mut Screen) {
+        match then {
+            Then::Draw(opts) => {
+                if let Some(img) = picture {
+                    self.draw(&img, &Args { fields: opts.iter().map(String::as_str).collect() }, screen);
+                }
+            }
+            Then::Load(b) => self.buffers[b] = picture,
+        }
+    }
+
+    /// Draw (or keep) a JPEG XL picture that has been decoded. False while
+    /// one is still decoding: the text after it must go on waiting.
+    pub fn finish_decoding(&mut self, screen: &mut Screen) -> bool {
+        let Some(d) = &self.decoding else { return true };
+        let picture = match d.picture.try_recv() {
+            Ok(picture) => picture,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            // The decoder gave up without a word.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        if let Some(d) = self.decoding.take() {
+            self.done(picture, d.then, screen);
         }
         true
     }
@@ -706,23 +832,45 @@ impl SyncTerm {
         let num = |n: &str, d: i64| args.num(n).unwrap_or(d);
         let sx = num("SX", 0).clamp(0, img.width as i64) as usize;
         let sy = num("SY", 0).clamp(0, img.height as i64) as usize;
-        let sw = num("SW", (img.width - sx) as i64).clamp(0, (img.width - sx) as i64) as usize;
-        let sh = num("SH", (img.height - sy) as i64).clamp(0, (img.height - sy) as i64) as usize;
-        let (zx, zy) = (num("ZX", 1).clamp(1, 64) as usize, num("ZY", 1).clamp(1, 64) as usize);
+        // A size of 0 (or none) is the rest of the picture, as in SyncTERM.
+        let rest = |n: &str, have: usize| match num(n, 0) {
+            0 => have,
+            v => v.clamp(0, have as i64) as usize,
+        };
+        let (sw, sh) = (rest("SW", img.width - sx), rest("SH", img.height - sy));
+        // A zoom of 0 draws nothing; any other is taken (the screen clips).
+        let (zx, zy) = (num("ZX", 1), num("ZY", 1));
+        if zx <= 0 || zy <= 0 {
+            return;
+        }
+        let (zx, zy) = (zx.min(MAX_ZOOM) as usize, zy.min(MAX_ZOOM) as usize);
         let (fx, fy) = (args.flag("FX"), args.flag("FY"));
-        let (dx, dy) = (num("DX", 0) as isize, num("DY", 0) as isize);
+        let place = |n: &str| num(n, 0).clamp(i32::MIN.into(), i32::MAX.into()) as isize;
+        let (dx, dy) = (place("DX"), place("DY"));
         let (mx, my) = (num("MX", 0).max(0) as usize, num("MY", 0).max(0) as usize);
+        // A mask asked for and not to be had draws nothing, as in SyncTERM.
         let mask = if args.flag("MBUF") {
             self.mask.clone()
         } else if let Some(file) = args.text("MFILE") {
-            self.read_cached(file).and_then(|b| decode_pbm(&b))
+            match self.read_cached(file).and_then(|b| decode_pbm(&b)) {
+                Some(m) if m.width >= sw && m.height >= sh => Some(m),
+                _ => return log::debug!("not drawing a picture: its mask {file:?} is missing or small"),
+            }
         } else if let Some(bits) = args.text("MASK") {
-            let (w, h) = (num("MW", 0).max(0) as usize, num("MH", 0).max(0) as usize);
-            decode_b64(bits).filter(|_| w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE).map(|b| Mask {
-                width: w,
-                height: h,
-                bits: (0..w * h).map(|i| b.get(i / 8).is_some_and(|byte| byte & (0x80 >> (i % 8)) != 0)).collect(),
-            })
+            // Its size is the part drawn's, unless given.
+            let size = |n: &str, d: usize| match num(n, 0) {
+                v @ 1.. => (v as usize).min(MAX_SIDE),
+                _ => d,
+            };
+            let (w, h) = (size("MW", sw), size("MH", sh));
+            match decode_b64(bits) {
+                Some(b) if b.len() * 8 >= (w * h).max(sw * sh) => Some(Mask {
+                    width: w,
+                    height: h,
+                    bits: (0..w * h).map(|i| b[i / 8] & (0x80 >> (i % 8)) != 0).collect(),
+                }),
+                _ => return log::debug!("not drawing a picture: its mask is short"),
+            }
         } else {
             None
         };
@@ -1041,6 +1189,57 @@ mod tests {
         std::fs::write(dir.join("RIP/big.icn"), [0; 900]).unwrap();
         assert_eq!(used(&dir, Path::new("")), 800);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn masks_zoom_and_ppm_colors_as_syncterm_has_them() {
+        let dir = std::env::temp_dir().join(format!("badterm-mask-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = SyncTerm { cache_dir: Some(dir.clone()), ..Default::default() };
+        let mut s = Screen::new(80, 25, 0);
+        let red = BASE64.encode(b"P6 1 1 255 \xff\x00\x00");
+        // A mask that is missing or short draws nothing, not the whole.
+        apc(&mut st, &mut s, &format!("SyncTERM:C;DrawPPMBlob;ZX=10;ZY=10;MFILE=nothere.pbm;{red}"));
+        apc(&mut st, &mut s, &format!("SyncTERM:C;DrawPPMBlob;ZX=10;ZY=10;MASK=;{red}"));
+        assert_eq!(s.pixel_at(1, 1), 0);
+        // A mask without its size is the size of the part drawn.
+        apc(&mut st, &mut s, &format!("SyncTERM:C;DrawPPMBlob;DX=20;MASK={};{red}", BASE64.encode(&[0x80])));
+        assert_eq!(s.pixel_at(20, 0), 0xFF0000);
+        // A 1x1 picture zoomed to fill 640x400, the cheap filled box; zoom 0
+        // draws nothing.
+        apc(&mut st, &mut s, &format!("SyncTERM:C;DrawPPMBlob;ZX=640;ZY=400;{red}"));
+        assert_eq!((s.pixel_at(639, 399), s.pixel_at(320, 200)), (0xFF0000, 0xFF0000));
+        let mut s = Screen::new(80, 25, 0);
+        apc(&mut st, &mut s, &format!("SyncTERM:C;DrawPPMBlob;ZX=0;{red}"));
+        apc(&mut st, &mut s, &format!("SyncTERM:C;DrawPPMBlob;DX=9223372036854775807;{red}"));
+        assert_eq!(s.pixel_at(0, 0), 0);
+        // A PPM's grey is BT.709's: 128 shows as about 140 in sRGB. Two-
+        // byte samples are refused.
+        let grey = decode_ppm(b"P6 1 1 255 \x80\x80\x80").unwrap();
+        assert_eq!(grey.pixels[0], solid(0x8C8C8C));
+        assert!(decode_ppm(b"P6 1 1 65535 \x80\x00\x80\x00\x80\x00").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jxl_pictures_and_their_limits() {
+        // Made with libjxl 0.11 (through ffmpeg): 4x2 green.
+        let img = decode_jxl(include_bytes!("../tests/data/green4x2.jxl")).expect("decodes");
+        assert_eq!((img.width, img.height), (4, 2));
+        // Coded lossily, so near enough.
+        let near = |p: u32, rgb: u32| {
+            p.to_be_bytes()[1..].iter().zip(&rgb.to_be_bytes()[1..]).all(|(a, b)| a.abs_diff(*b) < 8)
+        };
+        assert!(near(img.pixels[0], 0x00FF00), "{:08X}", img.pixels[0]);
+        // 2,185 bytes of plain red at 4096x4096, half a gigabyte to decode:
+        // refused at its header, at once.
+        let start = std::time::Instant::now();
+        assert!(decode_jxl(include_bytes!("../tests/data/red4096.jxl")).is_none());
+        assert!(start.elapsed() < std::time::Duration::from_millis(500), "{:?}", start.elapsed());
+        // 2048 square is the most there is a screen for.
+        let img = decode_jxl(include_bytes!("../tests/data/red2048.jxl")).expect("decodes");
+        assert_eq!((img.width, img.height), (2048, 2048));
+        assert!(near(img.pixels[2048 * 2048 - 1], 0xFF0000));
     }
 
     /// A JPEG XL file: `BADTERM_JXL=pic.jxl cargo test -p badterm-core jxl -- --ignored`
