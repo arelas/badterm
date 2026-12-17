@@ -837,7 +837,9 @@ impl SettingsUi {
             (I_GLOW, ..) => "How much bright text glows onto the dark around it".to_string(),
             (I_SCANLINES, ..) => "In phosphor mode; they show from twice the size up".to_string(),
             (I_CURVATURE, ..) => "How much phosphor mode's glass bulges".to_string(),
-            (I_ASPECT, ..) => "The text area's shape; Alt-A cycles through them".to_string(),
+            (I_ASPECT, ..) => {
+                format!("The text area's shape; {} cycles through them", crate::hotkeys::label("A"))
+            }
             (I_SCALING, ..) => match settings.scaling {
                 ScaleMode::Auto => "Whole numbers in a window, fit when full screen".to_string(),
                 ScaleMode::Integer => "Every pixel exact; a border fills the rest".to_string(),
@@ -1130,6 +1132,23 @@ mod tests {
         let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(screen.row(y))).collect();
         assert!(rows.iter().any(|r| r.contains("Right mouse button") && r.contains("Nothing")), "{rows:#?}");
         assert!(rows.iter().any(|r| r.contains(" Keys ") && r.contains(" Modem ")), "{rows:#?}");
+    }
+
+    /// The Aspect ratio row names its hotkey as the Keys tab has it, as
+    /// every other screen does: moved, and Cmd on a Mac.
+    #[test]
+    fn the_aspect_row_names_its_hotkey_where_it_is() {
+        let _moving = crate::hotkeys::tests::MOVING.lock().unwrap_or_else(|e| e.into_inner());
+        crate::hotkeys::set(&[("A".to_string(), "Y".to_string())].into());
+        let mut ui = SettingsUi::default();
+        let s = Settings::default();
+        ui.select(0, TABS[0].1.iter().position(|&i| i == I_ASPECT).unwrap());
+        let mut screen = Screen::new(COLS, ROWS, 0);
+        ui.draw(&mut screen, &s, None, None);
+        crate::hotkeys::set(&Default::default());
+        let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(screen.row(y))).collect();
+        let note = format!("The text area's shape; {HOTKEY}-Y cycles through them");
+        assert!(rows.iter().any(|r| r.contains(&note)), "{rows:#?}");
     }
 
     /// Every value sits between its two arrows, the longest of BadTerm's

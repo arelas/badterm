@@ -298,9 +298,13 @@ fn translate_on(pressed: KeyCode, shift: bool, os: Os) -> Option<Hotkey> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::input::tests::{letter, press};
+
+    /// Held by a test that moves the keys, which are the program's own
+    /// (the tests run side by side).
+    pub static MOVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn descriptions_fit_the_editor() {
@@ -313,6 +317,7 @@ mod tests {
 
     #[test]
     fn moving_keys_swaps_and_translates() {
+        let _moving = MOVING.lock().unwrap_or_else(|e| e.into_inner());
         let mut moved = BTreeMap::new();
         let does = |code| translate(code, false);
         // Directory to Y: a free key.
