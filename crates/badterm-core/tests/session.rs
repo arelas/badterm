@@ -341,6 +341,8 @@ fn flood(total: usize, end: &'static [u8]) -> (u16, thread::JoinHandle<()>) {
     let port = listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
         let (mut sock, _) = listener.accept().unwrap();
+        // Held back by a caller that has gone, on any system, not for ever.
+        sock.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
         let chunk = vec![b'x'; 64 * 1024];
         let mut sent = 0;
         while sent < total {
@@ -406,7 +408,11 @@ fn hanging_up_ends_a_reading_that_waits() {
     };
     assert!(closed, "the reading never ended");
     server.join().unwrap();
-    assert!(hung_up.elapsed() < Duration::from_secs(5), "the BBS heard after {:?}", hung_up.elapsed());
+    // (Linux resets a call closed with what came unread; other systems
+    // may let the BBS find out later.)
+    if cfg!(target_os = "linux") {
+        assert!(hung_up.elapsed() < Duration::from_secs(5), "the BBS heard after {:?}", hung_up.elapsed());
+    }
 }
 
 /// A modem's speed emulated: the line is held back to that speed, so what
