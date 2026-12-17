@@ -850,14 +850,21 @@ impl Directory {
     /// and scripts, where the entry has nothing.
     pub fn merge(&mut self, new: Vec<Entry>, own: bool) -> Merged {
         let mut done = Merged::default();
-        let had = self.entries.len();
+        // The names, systems and accounts that were here: a new entry by
+        // one of those names, or at one of those under another name, may
+        // be a board the list has moved, or named anew.
+        let name = |e: &Entry| e.name.trim().to_lowercase();
+        let names: HashSet<String> = self.entries.iter().map(name).collect();
+        let systems: HashSet<String> = self.entries.iter().map(Entry::system_id).collect();
+        let accounts: HashSet<(String, String)> =
+            self.entries.iter().map(|e| (e.system_id(), e.username.to_lowercase())).collect();
         for e in new {
             let Some(at) = self.entries.iter().position(|x| x.is_also(&e)) else {
-                // A board here by that name, or this one under another: the
-                // list may have moved it, or named it anew.
-                let account = |x: &Entry| e.username.is_empty() || x.username.eq_ignore_ascii_case(&e.username);
-                let near = |x: &Entry| same_name(&x.name, &e.name) || x.same_system(&e) && account(x);
-                if self.entries[..had].iter().any(near) {
+                let here = match e.username.is_empty() {
+                    true => systems.contains(&e.system_id()),
+                    false => accounts.contains(&(e.system_id(), e.username.to_lowercase())),
+                };
+                if here || names.contains(&name(&e)) {
                     done.beside.push(e.name.clone());
                 }
                 done.added.push(self.add(e));
