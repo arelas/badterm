@@ -795,17 +795,19 @@ impl SettingsUi {
             if is_folder(item) {
                 let (path, chosen) = self.folder(item, settings);
                 let shown = path.to_string_lossy().into_owned();
-                let room = w - 26;
+                // The end of a path names the folder: a long one loses its
+                // start, and "(default)" goes after it, not over it.
+                let mark = if chosen { "" } else { " (default)" };
+                let room = w - 26 - mark.len();
                 let shown = if shown.chars().count() > room {
                     format!("\u{00AB}{}", shown.chars().skip(shown.chars().count() + 1 - room).collect::<String>())
                 } else {
                     shown
                 };
-                text(s, x + 23, yy, room, &shown, a.fg(), a.bg());
-                if !chosen {
-                    let d = t.note;
-                    label(s, x + w - 11, yy, "(default)", d.fg(), if focused { a.bg() } else { d.bg() });
-                }
+                let len = shown.chars().count();
+                text(s, x + 23, yy, w - 26, &shown, a.fg(), a.bg());
+                let d = t.note;
+                label(s, x + 23 + len, yy, mark, d.fg(), if focused { a.bg() } else { d.bg() });
                 continue;
             }
             if ACTIONS.contains(&item) {
@@ -1132,6 +1134,27 @@ mod tests {
         let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(screen.row(y))).collect();
         assert!(rows.iter().any(|r| r.contains("Right mouse button") && r.contains("Nothing")), "{rows:#?}");
         assert!(rows.iter().any(|r| r.contains(" Keys ") && r.contains(" Modem ")), "{rows:#?}");
+    }
+
+    /// A default folder's path keeps its end, the folder's own name, and
+    /// "(default)" goes beside it, not over it.
+    #[test]
+    fn a_default_folder_is_shown_whole_beside_its_mark() {
+        let mut ui = SettingsUi::default();
+        let s = Settings::default();
+        let long = PathBuf::from("/home/username/.local/share/badterm/captures");
+        let longer = PathBuf::from("/home/somebody-with-a-long-name/.local/share/badterm/a-folder-far-down/captures");
+        ui.open(Vec::new(), Vec::new(), vec![long, longer, PathBuf::from("/dl"), PathBuf::from("/dl"), "/dl".into()]);
+        ui.select(2, 0);
+        let mut screen = Screen::new(COLS, ROWS, 0);
+        ui.draw(&mut screen, &s, None, None);
+        let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(screen.row(y))).collect();
+        let row = |name: &str| rows.iter().find(|r| r.contains(name)).cloned().unwrap_or_default();
+        for (name, end) in [("Downloads", "/badterm/captures (default)"), ("Captures", "-down/captures (default)")] {
+            let r = row(name);
+            assert!(r.contains("\u{00AB}") && r.contains(end), "{rows:#?}");
+        }
+        assert!(row("Saved screens").contains("/dl (default)"), "{rows:#?}");
     }
 
     /// The Aspect ratio row names its hotkey as the Keys tab has it, as
