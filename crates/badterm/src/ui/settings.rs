@@ -211,6 +211,8 @@ pub struct SettingsUi {
     folder_defaults: Vec<PathBuf>,
     /// Where sound goes, or why it doesn't.
     pub sound: String,
+    /// The files in the themes folder that are not themes, and why.
+    pub theme_faults: Vec<String>,
 }
 
 impl SettingsUi {
@@ -721,10 +723,13 @@ impl SettingsUi {
             Mode::Message(msg) => {
                 self.draw_menu(s, settings, own_crt, update);
                 metal::dim(s, &theme::ui_look(), true);
-                let lines = wrap(msg, 60);
+                // Between the title bar and the keys' line, cut short with a
+                // mark if it is longer than that.
+                let lines = fit_lines(wrap(msg, 60), ROWS - 6);
                 let w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) + 6;
-                let (x, y) = ((COLS - w) / 2, 10);
-                frame(s, x, y, w, lines.len() + 4, "Themes", t.window.fg(), t.window.bg());
+                let h = lines.len() + 4;
+                let (x, y) = ((COLS - w) / 2, 10.min(ROWS - 1 - h));
+                frame(s, x, y, w, h, "Themes", t.window.fg(), t.window.bg());
                 for (i, l) in lines.iter().enumerate() {
                     label(s, x + 3, y + 2 + i, l, t.window.fg(), t.window.bg());
                 }
@@ -849,6 +854,14 @@ impl SettingsUi {
                 metal::Art::Plain => "No fire and no logo: more rows for the directory".to_string(),
             },
             (I_BEZEL, ..) => "Your own: a PNG with a see-through screen, in bezels/".to_string(),
+            // A theme file damaged by hand is said, not left out unsaid.
+            (I_SCHEME | I_IMPORT | I_EXPORT, ..) if !self.theme_faults.is_empty() => {
+                let more = match self.theme_faults.len() {
+                    1 => String::new(),
+                    n => format!(" (and {} more)", n - 1),
+                };
+                truncate(&format!("Not a theme: {}{more}", self.theme_faults[0]), w - 4)
+            }
             (I_SCHEME | I_IMPORT | I_EXPORT, ..) => {
                 "Themes are kept in the themes folder (badterm --paths)".to_string()
             }
@@ -1075,6 +1088,19 @@ mod tests {
         ui.mode = Mode::Prompt(I_EXPORT, TextField::new("midnight ", 60));
         assert_eq!(ui.handle_key_test(Key::Enter, &mut s), Action::None);
         assert!(matches!(&ui.mode, Mode::Message(m) if m.contains("built-in")));
+        ui.handle_key_test(Key::Escape, &mut s);
+        // A theme file that could not be read is said under the list.
+        ui.theme_faults = vec!["crt.toml: line 3: unknown color \"puce\"".into()];
+        ui.select(3, 0);
+        ui.draw(&mut screen, &s, None, None);
+        let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(screen.row(y))).collect();
+        assert!(rows.iter().any(|r| r.contains("Not a theme: crt.toml: line 3: unknown color \"puce\"")), "{rows:#?}");
+        // A message too long for the page is cut short inside its box.
+        ui.show_message((0..400).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" "));
+        ui.draw(&mut screen, &s, None, None);
+        let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(screen.row(y))).collect();
+        assert!(!rows[ROWS - 2].contains("word") && rows.iter().any(|r| r.contains("word0 ")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("word") && r.contains("\u{00BB}")), "{rows:#?}");
         ui.handle_key_test(Key::Escape, &mut s);
         ui.show_message("Imported".into());
         ui.draw(&mut screen, &s, None, None);
