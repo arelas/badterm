@@ -47,6 +47,20 @@ impl Mask {
     }
 }
 
+/// A JPEG XL picture being decoded on a thread of its own, and what is
+/// done with it once it is.
+struct Decoding {
+    picture: std::sync::mpsc::Receiver<Option<Image>>,
+    then: Then,
+}
+
+enum Then {
+    /// Draw it, with these options (`DX=10`, `FX`...).
+    Draw(Vec<String>),
+    /// Keep it in pixel buffer 0 or 1.
+    Load(usize),
+}
+
 #[derive(Default)]
 pub struct SyncTerm {
     /// Where this BBS's files are cached; no cache without one.
@@ -61,6 +75,8 @@ pub struct SyncTerm {
     pub audio_ops: Vec<crate::audio::AudioOp>,
     /// `A;Wait`: read nothing more from the BBS until then.
     pub hold: Option<std::time::Instant>,
+    /// A JPEG XL picture decoding (see [`SyncTerm::finish_decoding`]).
+    decoding: Option<Decoding>,
 }
 
 /// An APC's fields, after `SyncTERM:X;`.
@@ -294,14 +310,30 @@ impl SyncTerm {
             // BadTerm's own (0.4.14): a file sent in pieces, each its own APC.
             ("C", "Append") => self.append(&fields),
             ("C", "L") => self.list(fields.first().copied().unwrap_or("*"), replies),
-            ("C", "DrawPPM" | "DrawPPMBlob" | "DrawJXL" | "DrawJXLBlob") => {
+            ("C", "DrawJXL" | "DrawJXLBlob") => {
+                let Some((&last, opts)) = fields.split_last() else { return true };
+                let bytes = if verb.ends_with("Blob") { decode_b64(last) } else { self.read_cached(last) };
+                if let Some(bytes) = bytes {
+                    self.decode_later(bytes, Then::Draw(opts.iter().map(|o| o.to_string()).collect()), screen);
+                }
+            }
+            ("C", "LoadJXL" | "LoadJXLBlob") => {
+                let Some((&last, opts)) = fields.split_last() else { return true };
+                let b = Args { fields: opts.to_vec() }.num("B").unwrap_or(0).clamp(0, 1) as usize;
+                let bytes = if verb.ends_with("Blob") { decode_b64(last) } else { self.read_cached(last) };
+                match bytes {
+                    Some(bytes) => self.decode_later(bytes, Then::Load(b), screen),
+                    None => self.buffers[b] = None,
+                }
+            }
+            ("C", "DrawPPM" | "DrawPPMBlob") => {
                 let Some((&last, opts)) = fields.split_last() else { return true };
                 let args = Args { fields: opts.to_vec() };
                 if let Some(img) = self.load(verb, last) {
                     self.draw(&img, &args, screen);
                 }
             }
-            ("C", "LoadPPM" | "LoadPPMBlob" | "LoadJXL" | "LoadJXLBlob") => {
+            ("C", "LoadPPM" | "LoadPPMBlob") => {
                 let Some((&last, opts)) = fields.split_last() else { return true };
                 let args = Args { fields: opts.to_vec() };
                 let b = args.num("B").unwrap_or(0).clamp(0, 1) as usize;
@@ -362,6 +394,59 @@ impl SyncTerm {
                 replies.extend_from_slice(format!("\x1b[=7;101;{pm};{ps};{ok}n").as_bytes());
             }
             _ => log::debug!("unhandled SyncTERM APC {kind};{verb}"),
+        }
+        true
+    }
+
+    /// Decode a JPEG XL picture on a thread of its own, holding the text
+    /// after it until it is done (see [`SyncTerm::finish_decoding`]): a
+    /// frame can take 50 ms or more, and the window goes on answering
+    /// meanwhile. Where there are no threads (the web), here and now.
+    #[cfg(not(target_family = "wasm"))]
+    fn decode_later(&mut self, bytes: Vec<u8>, then: Then, _screen: &mut Screen) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let decoder = move || {
+            let _ = tx.send(decode_jxl(&bytes));
+        };
+        match std::thread::Builder::new().name("jxl".into()).spawn(decoder) {
+            Ok(_) => {
+                self.decoding = Some(Decoding { picture: rx, then });
+                self.hold = Some(std::time::Instant::now());
+            }
+            Err(e) => log::warn!("not drawing a JPEG XL picture: {e}"),
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn decode_later(&mut self, bytes: Vec<u8>, then: Then, screen: &mut Screen) {
+        let picture = decode_jxl(&bytes);
+        self.done(picture, then, screen);
+    }
+
+    /// A decoded picture drawn, or kept in a buffer.
+    fn done(&mut self, picture: Option<Image>, then: Then, screen: &mut Screen) {
+        match then {
+            Then::Draw(opts) => {
+                if let Some(img) = picture {
+                    self.draw(&img, &Args { fields: opts.iter().map(String::as_str).collect() }, screen);
+                }
+            }
+            Then::Load(b) => self.buffers[b] = picture,
+        }
+    }
+
+    /// Draw (or keep) a JPEG XL picture that has been decoded. False while
+    /// one is still decoding: the text after it must go on waiting.
+    pub fn finish_decoding(&mut self, screen: &mut Screen) -> bool {
+        let Some(d) = &self.decoding else { return true };
+        let picture = match d.picture.try_recv() {
+            Ok(picture) => picture,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            // The decoder gave up without a word.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        if let Some(d) = self.decoding.take() {
+            self.done(picture, d.then, screen);
         }
         true
     }

@@ -123,6 +123,8 @@ pub const CTERM_DA: &[u8] = b"\x1b[=67;84;101;114;109;1;332c";
 /// DCS form, so a BBS can tell BadTerm from other CTerm terminals.
 pub const XTVERSION: &str = concat!("\x1bP>|BadTerm ", env!("CARGO_PKG_VERSION"), "\x1b\\");
 use crate::screen::FIRST_LOADABLE_FONT;
+/// How often a JPEG XL picture decoding is looked at.
+const PICTURE_LOOK: std::time::Duration = std::time::Duration::from_millis(2);
 /// A DCS string (a sixel picture) can be large; longer ones are cut off.
 const MAX_DCS: usize = 32 << 20;
 
@@ -538,6 +540,11 @@ impl Terminal {
         if let Some(sky) = self.skypix.as_deref_mut().filter(|s| s.hold.is_some()) {
             sky.poll(now);
             self.skypix_done();
+        }
+        // A JPEG XL picture decoding holds what came after it: drawn when
+        // ready, looked at again shortly until then.
+        if !self.syncterm.finish_decoding(&mut self.screen) {
+            self.syncterm.hold = Some(now + PICTURE_LOOK);
         }
         if self.syncterm.hold.is_some_and(|t| now >= t) {
             self.syncterm.hold = None;
@@ -1643,6 +1650,24 @@ mod tests {
         let mut t = term();
         t.feed(b"\x1bP0;1q\"2;2;4;6#1;2;0;100;0#1~~~~\x1b\\");
         assert_eq!((t.screen.pixel_at(7, 11), t.screen.pixel_at(8, 0), t.screen.pixel_at(0, 12)), (0x00FF00, 0, 0));
+    }
+
+    #[test]
+    fn jpeg_xl_is_decoded_aside_and_text_waits_for_it() {
+        let blob = data_encoding::BASE64.encode(include_bytes!("../tests/data/green4x2.jxl"));
+        let mut t = term();
+        t.feed(format!("\x1b_SyncTERM:C;DrawJXLBlob;DX=100;DY=0;{blob}\x1b\\after").as_bytes());
+        // Decoding, on a thread of its own: what follows waits.
+        assert_eq!(Screen::row_text(t.screen.row(0)), "");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while let Some(at) = t.next_poll() {
+            assert!(std::time::Instant::now() < until, "still decoding");
+            std::thread::sleep(at.saturating_duration_since(std::time::Instant::now()));
+            t.poll(std::time::Instant::now());
+        }
+        assert_eq!(Screen::row_text(t.screen.row(0)), "after");
+        let [_, r, g, b] = t.screen.pixel_at(100, 0).to_be_bytes();
+        assert!(r < 8 && g > 0xF0 && b < 8);
     }
 
     #[test]
