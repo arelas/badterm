@@ -428,8 +428,13 @@ impl App {
                 }
                 return true;
             }
-            // Asks first; Alt-X again (or Y) is yes.
+            // Asks first; Alt-X again (or Y) is yes. (A change the directory's
+            // file would not take is tried again: the question says if it
+            // still cannot be saved.)
             KeyCode::KeyX => {
+                if !self.confirm_exit {
+                    self.directory_unsaved();
+                }
                 self.quit |= self.confirm_exit;
                 self.confirm_exit = true;
                 return true;

@@ -63,6 +63,8 @@ const SCROLLBACK_LINES: usize = 10_000;
 /// Cursor blink half-period, as on a PC (SyncTERM's 133 ms); text blinks
 /// at half this rate.
 const TICK: Duration = Duration::from_millis(133);
+/// How often a change the directory's file could not take is tried again.
+const DIRECTORY_RETRY: Duration = Duration::from_secs(5);
 const NOTICE_TIME: Duration = Duration::from_secs(4);
 /// How long a notice stays before one waiting after it takes its place:
 /// long enough to read.
@@ -337,6 +339,8 @@ pub struct App {
     ime: Option<bool>,
     tick: u64,
     next_tick: Instant,
+    /// When a change the directory's file could not take is tried again.
+    directory_retry: Instant,
     notice: Option<(String, Instant)>,
     /// When the notice on the status bar came up, and those waiting their
     /// turn (see [`App::notify`]).
@@ -455,6 +459,7 @@ impl App {
             ime: None,
             tick: 0,
             next_tick: Instant::now() + TICK,
+            directory_retry: Instant::now(),
             notice: None,
             notice_since: Instant::now(),
             notices: Default::default(),
@@ -634,6 +639,7 @@ impl App {
         let selected = self.dialer.selected_id(&self.directory);
         if let Err(e) = self.directory_file.save(&mut self.directory) {
             self.dialer.show_message(format!("Could not save the dialing directory: {e:#}"));
+            self.directory_retry = Instant::now() + DIRECTORY_RETRY;
         }
         if let Some(msg) = self.directory_file.problem() {
             self.dialer.show_message(msg);
@@ -641,6 +647,32 @@ impl App {
         self.dialer.keep_selected(&self.directory, selected);
         // An entry's own music may have changed, for a call that is on.
         self.apply_sound();
+    }
+
+    /// Try again to save what the directory's file could not take (a full
+    /// disk, a folder that could not be written); said once it has.
+    fn save_directory_again(&mut self) {
+        self.directory_retry = Instant::now() + DIRECTORY_RETRY;
+        let selected = self.dialer.selected_id(&self.directory);
+        match self.directory_file.save(&mut self.directory) {
+            Ok(()) => self.notify("The dialing directory is saved now."),
+            // (Said when it first failed; every few seconds is not news.)
+            Err(e) => log::debug!("saving the dialing directory again: {e:#}"),
+        }
+        if let Some(msg) = self.directory_file.problem() {
+            self.dialer.show_message(msg);
+        }
+        self.dialer.keep_selected(&self.directory, selected);
+        self.request_redraw();
+    }
+
+    /// Whether a change to the directory is here and not in its file, after
+    /// one more try: exiting would lose it.
+    fn directory_unsaved(&mut self) -> bool {
+        if self.directory_file.unsaved() {
+            self.save_directory_again();
+        }
+        self.directory_file.unsaved()
     }
 
     /// Whether a password remembered now goes into a keychain (or, without
@@ -712,9 +744,11 @@ impl App {
         crate::logfile::report(&self.paths.logs, &format!("{window}, sound: {sound}"))
     }
 
-    /// The window's close button: in a call it asks first, as Alt-X does.
+    /// The window's close button: in a call it asks first, as Alt-X does,
+    /// and so it does with a change the directory's file would not take.
     fn close_window(&mut self) {
-        match self.in_call() && !self.confirm_exit {
+        let unsaved = !self.confirm_exit && self.directory_unsaved();
+        match (self.in_call() || unsaved) && !self.confirm_exit {
             true => self.confirm_exit = true,
             false => self.quit = true,
         }
@@ -753,6 +787,18 @@ impl App {
     }
 }
 
+impl App {
+    /// A change the directory's file could not take is tried once more as
+    /// BadTerm exits (the user was asked first, if it still could not be).
+    fn directory_at_exit(&mut self) {
+        if self.directory_file.unsaved()
+            && let Err(e) = self.directory_file.save(&mut self.directory)
+        {
+            log::warn!("the dialing directory's changes are not saved: {e:#}");
+        }
+    }
+}
+
 impl ApplicationHandler<UserEvent> for App {
     /// Save the window's size for next time, and start the new version if
     /// the user asked for that.
@@ -765,6 +811,7 @@ impl ApplicationHandler<UserEvent> for App {
         if let Err(e) = self.settings_file.save(&self.settings) {
             log::warn!("saving the window's size: {e:#}");
         }
+        self.directory_at_exit();
         if let Some(next) = self.after_exit.take() {
             next.go();
         }
@@ -923,6 +970,10 @@ impl ApplicationHandler<UserEvent> for App {
             // What other BadTerms save shows while the directory is open.
             if self.dialer_open {
                 self.refresh_directory();
+            }
+            // A change the file could not take goes in once it can.
+            if self.directory_file.unsaved() && now >= self.directory_retry {
+                self.save_directory_again();
             }
             // Every call, on screen or not.
             for t in 0..self.tabs.len() {

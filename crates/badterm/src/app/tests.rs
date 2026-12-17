@@ -774,6 +774,54 @@ fn the_close_button_asks_in_a_call() {
     assert!(s.app.quit);
 }
 
+/// A change the directory's file would not take (a full disk, a folder
+/// closed to writing) is not lost without a word: exiting asks, and says
+/// what it loses; once the folder takes it again it is saved, before the
+/// question or at exit. (Unix: a folder closed to writing; not as root.)
+#[cfg(unix)]
+#[test]
+fn a_change_not_saved_is_not_lost_unasked() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut s = Seat::new("unsaved");
+    s.app.close_tab(0);
+    let home = s.home.clone();
+    let open = |mode| std::fs::set_permissions(&home, std::fs::Permissions::from_mode(mode)).unwrap();
+    open(0o500);
+    if std::fs::write(home.join("probe"), "").is_ok() {
+        return open(0o700);
+    }
+    let in_file =
+        |name: &str| Directory::load(&home.join("dialer.toml")).unwrap().entries.iter().any(|e| e.name == name);
+    let held = |name: &str| Entry { name: name.into(), ..Entry::from_address("held.example").unwrap() };
+    s.app.directory.add(held("Held"));
+    s.app.save_directory();
+    assert!(s.app.directory_file.unsaved() && !in_file("Held"));
+    // The close button asks, and the question says what exiting loses.
+    s.app.close_window();
+    assert_eq!((s.app.front(), s.app.quit), (Front::Exit, false));
+    assert_eq!(s.app.exit_question(), "The dialing directory's changes could not be saved: exiting loses them.");
+    s.key(NONE, ch('n'));
+    // The folder takes it again: Alt-X saves it first, and then asks only
+    // the usual.
+    open(0o700);
+    s.key(HOT, ch('x'));
+    assert_eq!((s.app.front(), s.app.exit_question().as_str()), (Front::Exit, ""));
+    assert!(!s.app.directory_file.unsaved() && in_file("Held"));
+    assert_eq!(
+        s.app.notices.back().or(s.app.notice.as_ref().map(|(n, _)| n)).unwrap(),
+        "The dialing directory is saved now."
+    );
+    s.key(NONE, ch('n'));
+    // And as BadTerm exits.
+    open(0o500);
+    s.app.directory.add(held("Later"));
+    s.app.save_directory();
+    open(0o700);
+    assert!(s.app.directory_file.unsaved() && !in_file("Later"));
+    s.app.directory_at_exit();
+    assert!(!s.app.directory_file.unsaved() && in_file("Later"));
+}
+
 /// However many bells a BBS sends, the screen flashes at most twice a second.
 #[test]
 fn twenty_bells_a_second_flash_twice() {
