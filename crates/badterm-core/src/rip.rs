@@ -867,17 +867,21 @@ impl Rip {
         let mut a = Args(args);
         match (level, op) {
             (0, b'w') => {
-                let (x0, y0, x1, y1, wrap) = (a.n2(), a.n2(), a.n2(), a.n2(), a.n1());
+                let (x0, y0, x1, y1) = (a.n2(), a.n2(), a.n2(), a.n2());
+                // Its wrap, if it came (one cut short keeps the wrap there is).
+                let wrap = (!a.rest().is_empty()).then(|| a.n1());
                 // All four 0: no text window, and text is not shown at all.
                 self.text_hidden = (x0, y0, x1, y1) == (0, 0, 0, 0);
                 // A wrap that is neither 0 nor 1 leaves the window as it
                 // was, as in SyncTERM.
-                if self.text_hidden || wrap > 1 {
+                if self.text_hidden || wrap.is_some_and(|w| w > 1) {
                     return;
                 }
                 // Wrap 0: a line longer than the window is cut off, not
                 // wrapped (SyncTERM turns autowrap off).
-                s.autowrap = wrap == 1;
+                if let Some(w) = wrap {
+                    s.autowrap = w == 1;
+                }
                 // The corners come from the BBS: the first is clipped to the
                 // screen before the second is held to it, as SyncTERM does.
                 let (x0, y0) = (x0.min(COLS - 1), y0.min(ROWS - 1));
@@ -1502,8 +1506,7 @@ impl Rip {
         };
         let clip = if st.flags & button::CLIPBOARD != 0 {
             // A clipboard button with nothing on the clipboard is not drawn.
-            let Some(clip) = self.clipboard.clone() else { return None };
-            Some(clip)
+            Some(self.clipboard.clone()?)
         } else {
             None
         };
@@ -2234,6 +2237,10 @@ mod tests {
         t.feed(b"\r\n!|*\r\n");
         t.feed(&b"x".repeat(90));
         assert_eq!(row(&t, 1), "x".repeat(10));
+        // A window cut short of its wrap keeps the wrap there is.
+        t.feed(b"\r\n!|w000A2G16\r\n");
+        t.feed(&b"y".repeat(90));
+        assert_eq!((row(&t, 10), row(&t, 11)), ("y".repeat(80), "y".repeat(10)));
     }
 
     /// Radio buttons and check boxes (RIPscrip 1.54's button groups), as
