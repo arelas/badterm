@@ -917,10 +917,12 @@ impl Terminal {
             0x08 => self.screen.backspace(),
             0x09 => self.screen.tab(),
             0x0A => {
+                // Down first, then back: a new line in a file written on
+                // Unix is a bare LF, which takes a held wrap's place in art.
+                self.screen.line_feed();
                 if self.lf_newline {
                     self.screen.carriage_return();
                 }
-                self.screen.line_feed();
                 self.line_start = true;
             }
             0x0C => self.screen.erase_display(2),

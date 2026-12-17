@@ -203,7 +203,7 @@ fn vga_to_ansi(i: u8) -> u8 {
 mod tests {
     use super::*;
     use crate::ansi::Terminal;
-    use crate::screen::Screen;
+    use crate::screen::{Screen, Wrap};
 
     fn rows(t: &Terminal) -> Vec<&[Cell]> {
         (0..t.screen.rows()).map(|y| t.screen.row(y)).collect()
@@ -247,7 +247,7 @@ mod tests {
         let data = ansi(&rows(&t), AnsiOptions::default());
         let want = b"\x1b[0m0123456789 \r\n\x1b[0;1;31mABCDEFGHIJ\x1b[0mx\r\n\r\nabcdefghij";
         assert_eq!(String::from_utf8_lossy(&data), String::from_utf8_lossy(want));
-        for wrap in [crate::screen::Wrap::Immediate, crate::screen::Wrap::Vt, crate::screen::Wrap::Document] {
+        for wrap in [Wrap::Immediate, Wrap::Vt, Wrap::Document, Wrap::Art] {
             let mut back = Terminal::new(10, 7, 0);
             back.screen.wrap = wrap;
             back.feed(&data);
