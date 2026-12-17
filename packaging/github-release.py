@@ -61,7 +61,8 @@ def fail(what, status, reply):
 
 
 def from_forgejo(tag, folder):
-    """Download the Forgejo release's files into `folder`; its commit."""
+    """Download the Forgejo release's files into `folder`; its commit, and
+    whether it is a test release there."""
     status, rel = call("GET", f"{FORGEJO}/releases/tags/{urllib.parse.quote(tag)}")
     if status != 200:
         fail(f"no Forgejo release {tag}", status, rel)
@@ -73,7 +74,7 @@ def from_forgejo(tag, folder):
     status, t = call("GET", f"{FORGEJO}/tags/{urllib.parse.quote(tag)}")
     if status != 200:
         fail(f"no Forgejo tag {tag}", status, t)
-    return t["commit"]["sha"]
+    return t["commit"]["sha"], bool(rel.get("prerelease"))
 
 
 def wait_for(sha, token, repo, minutes=10):
@@ -87,7 +88,7 @@ def wait_for(sha, token, repo, minutes=10):
     sys.exit(f"github-release: {sha} isn't on GitHub after {minutes} minutes: is the push mirror working?")
 
 
-def copy(tag, sha, folder, token, repo):
+def copy(tag, sha, folder, token, repo, test=None):
     status, rel = call("GET", f"{API}/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}", token)
     if status == 404:
         wait_for(sha, token, repo)
@@ -110,7 +111,7 @@ def copy(tag, sha, folder, token, repo):
             body += ("\n\nNo macOS package in this release - the macOS build machine is offline. "
                      "On a Mac, stay on the last release that has one until the next.")
         new = {"tag_name": tag, "target_commitish": sha, "name": f"BadTerm {version}", "body": body,
-               "prerelease": "-" in version, "draft": False}
+               "prerelease": ("-" in version) if test is None else test, "draft": False}
         status, rel = call("POST", f"{API}/repos/{repo}/releases", token, json.dumps(new).encode())
         if status != 201:
             fail(f"creating the release {tag}", status, rel)
@@ -145,8 +146,8 @@ def main():
         return
     if args[:1] == ["--from-forgejo"] and len(args) == 2:
         with tempfile.TemporaryDirectory() as folder:
-            sha = from_forgejo(args[1], folder)
-            copy(args[1], sha, folder, token, repo)
+            sha, test = from_forgejo(args[1], folder)
+            copy(args[1], sha, folder, token, repo, test)
     elif len(args) == 3:
         copy(args[0], args[1], args[2], token, repo)
     else:

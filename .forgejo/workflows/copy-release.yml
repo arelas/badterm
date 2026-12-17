@@ -5,7 +5,9 @@ name: Copy a release to GitHub
 # files, by packaging/github-release.py --from-forgejo. Every new release is
 # copied by the release job's last step; this is for one made before that
 # (or one whose copy failed). Run it from the Actions tab ("Run workflow"),
-# with the tag. Needs the GH_RELEASE_TOKEN secret, as the release job does.
+# with the tag, or push a tag named copy/<the release's tag> (copy/v1.2.0),
+# which needs no token, only a push; delete that tag after. Needs the
+# GH_RELEASE_TOKEN secret, as the release job does.
 
 on:
   workflow_dispatch:
@@ -13,6 +15,8 @@ on:
       tag:
         description: "The release's tag, such as v0.4.8"
         required: true
+  push:
+    tags: ['copy/v*']
 
 jobs:
   copy:
@@ -23,4 +27,4 @@ jobs:
         env:
           GH_RELEASE_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
           TAG: ${{ inputs.tag }}
-        run: python3 -I packaging/github-release.py --from-forgejo "$TAG"
+        run: python3 -I packaging/github-release.py --from-forgejo "${TAG:-${GITHUB_REF_NAME#copy/}}"
