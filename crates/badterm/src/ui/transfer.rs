@@ -15,14 +15,15 @@ const W: usize = 64;
 
 /// Draw the progress window for an active transfer with `protocol`.
 pub fn draw_progress(s: &mut Screen, protocol: &str, p: &Progress) {
-    let (x, y, h) = ((s.cols() - W) / 2, 7, 11);
+    let (x, _, w, h) = place(s, W, 11);
+    let y = 7.min(s.rows() - h);
     let title = match p.direction {
         Direction::Download => format!("{protocol} Download"),
         Direction::Upload => format!("{protocol} Upload"),
     };
     let t = theme::current();
-    frame(s, x, y, W, h, &title, t.window.fg(), t.window.bg());
-    let inner = W - 6;
+    frame(s, x, y, w, h, &title, t.window.fg(), t.window.bg());
+    let inner = w - 6;
     let name = if p.file_name.is_empty() { "waiting for the other side..." } else { p.file_name.as_str() };
     text(s, x + 3, y + 2, inner, &truncate(name, inner), t.field_value.fg(), t.field_value.bg());
 
@@ -31,7 +32,7 @@ pub fn draw_progress(s: &mut Screen, protocol: &str, p: &Progress) {
         Some(_) => 1.0,
         None => 0.0,
     };
-    let bar_w = inner - 6;
+    let bar_w = inner.saturating_sub(6);
     metal::progress(s, x + 3, y + 4, bar_w, fraction, t.window.bg());
     if p.file_size.is_some() {
         label(s, x + 3 + bar_w + 1, y + 4, &format!("{:>3}%", (fraction * 100.0) as u32), t.keys.fg(), t.keys.bg());
@@ -60,7 +61,7 @@ pub fn draw_progress(s: &mut Screen, protocol: &str, p: &Progress) {
     }
     text(s, x + 3, y + 6, inner, &files, t.window_text.fg(), t.window_text.bg());
     let hint = "Esc Cancel";
-    key_line(s, x + (W - hint.len()) / 2, y + 8, hint.len(), hint, t.keys, t.window_text);
+    key_line(s, x + (w - hint.len()) / 2, y + 8, hint.len(), hint, t.keys, t.window_text);
 }
 
 /// The file transfer protocols, as offered.
@@ -145,22 +146,22 @@ impl UploadPrompt {
 
     /// Draw the window; returns the text cursor, if a path is being typed.
     pub fn draw(&mut self, s: &mut Screen) -> Option<(usize, usize)> {
-        let (w, h) = (74, 21);
-        let (x, y) = ((s.cols() - w) / 2, (s.rows().saturating_sub(h)) / 2);
+        let (x, y, w, h) = place(s, 74, 21);
+        let end = x + w - 1;
         let title = if self.requested { "The BBS is ready to receive" } else { "Upload" };
         let t = theme::current();
         frame(s, x, y, w, h, title, t.window.fg(), t.window.bg());
         let name_attr = if self.requested { t.field_name } else { t.keys };
-        label(s, x + 2, y + 1, "Protocol:", name_attr.fg(), name_attr.bg());
+        label_to(s, x + 2, y + 1, end, "Protocol:", name_attr.fg(), name_attr.bg());
         let v = format!("\u{25C4} {:<10} \u{25BA}", self.protocol().name());
-        label(s, x + 12, y + 1, &v, t.field_value.fg(), t.field_value.bg());
+        label_to(s, x + 12, y + 1, end, &v, t.field_value.fg(), t.field_value.bg());
         let note = match self.protocol() {
             Proto::Zmodem if self.requested => "(the BBS started ZMODEM)",
             Proto::Zmodem => "(drop files on the window, too)",
             p if !p.batch() => "(one file; start the BBS's receive first)",
             _ => "(start the BBS's receive first)",
         };
-        label(s, x + 28, y + 1, note, t.note.fg(), t.note.bg());
+        label_to(s, x + 28, y + 1, end, note, t.note.fg(), t.note.bg());
         let cursor = self.picker.draw(s, x + 2, y + 3, w - 4, h - 6);
         let marked = self.picker.marked();
         let keys = if marked > 0 {
@@ -230,11 +231,12 @@ impl DownloadPrompt {
     }
 
     pub fn draw(&self, s: &mut Screen) -> Option<(usize, usize)> {
-        let (w, h) = (60, 14);
-        let (x, y) = ((s.cols() - w) / 2, (s.rows().saturating_sub(h)) / 2);
+        let (x, y, w, h) = place(s, 60, 14);
+        let end = x + w - 1;
         let t = theme::current();
         frame(s, x, y, w, h, "Download", t.window.fg(), t.window.bg());
-        label(s, x + 2, y + 1, "Start the BBS's send first, then choose:", t.window_text.fg(), t.window_text.bg());
+        let first = "Start the BBS's send first, then choose:";
+        label_to(s, x + 2, y + 1, end, first, t.window_text.fg(), t.window_text.bg());
         for (i, p) in DOWNLOAD_PROTOCOLS.iter().enumerate() {
             let a = if i == self.protocol { t.selected } else { t.field_value };
             let what = match p {
@@ -249,7 +251,7 @@ impl DownloadPrompt {
         }
         let mut cursor = None;
         if self.proto().batch() {
-            label(s, x + 2, y + 10, "Files keep the names the BBS sends.", t.note.fg(), t.note.bg());
+            label_to(s, x + 2, y + 10, end, "Files keep the names the BBS sends.", t.note.fg(), t.note.bg());
         } else {
             label(s, x + 2, y + 10, "Save as:", t.field_name.fg(), t.field_name.bg());
             cursor = Some(self.name.draw(s, x + 11, y + 10, w - 13, false, t.input.fg(), t.input.bg()));

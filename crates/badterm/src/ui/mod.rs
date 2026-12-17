@@ -36,13 +36,32 @@ pub fn label(s: &mut Screen, x: usize, y: usize, text: &str, fg: Color, bg: Colo
     s.draw_text(x, y, &cp437::encode(text), fg, bg);
 }
 
+/// Where a window `w` x `h` goes on `s`: in the middle, and no wider or
+/// taller than it (a C64's or teletext screen is 40 columns). Its corner
+/// and size.
+pub fn place(s: &Screen, w: usize, h: usize) -> (usize, usize, usize, usize) {
+    let (w, h) = (w.min(s.cols()), h.min(s.rows()));
+    ((s.cols() - w) / 2, (s.rows() - h) / 2, w, h)
+}
+
+/// [`label`], cut short at column `end`, where its window's edge is.
+pub fn label_to(s: &mut Screen, x: usize, y: usize, end: usize, words: &str, fg: Color, bg: Color) {
+    if x < end {
+        label(s, x, y, &truncate(words, end - x), fg, bg);
+    }
+}
+
+/// How wide the lines in a box on `s` can be, at most `most`.
+fn room(s: &Screen, most: usize) -> usize {
+    most.min(s.cols().saturating_sub(10)).max(8)
+}
+
 /// A centered box with a title and a message, wrapped to fit.
 pub fn message_box(s: &mut Screen, title: &str, msg: &str) {
-    let lines = wrap(msg, 60);
+    let lines = wrap(msg, room(s, 60));
     let w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0).max(title.len() + 4) + 6;
+    let (x, y, w, _) = place(s, w, lines.len() + 4);
     let h = lines.len() + 4;
-    let x = s.cols().saturating_sub(w) / 2;
-    let y = s.rows().saturating_sub(h) / 2;
     let t = theme::current();
     frame(s, x, y, w, h, title, t.window.fg(), t.window.bg());
     for (i, l) in lines.iter().enumerate() {
@@ -53,32 +72,31 @@ pub fn message_box(s: &mut Screen, title: &str, msg: &str) {
 /// A question in a box: the message (if any), then the choices on a row of
 /// their own, each key highlighted, e.g. `Y Exit    N Stay`.
 pub fn confirm_box(s: &mut Screen, title: &str, msg: &str, choices: &[(&str, &str)]) {
-    let lines = if msg.is_empty() { Vec::new() } else { wrap(msg, 56) };
+    let lines = if msg.is_empty() { Vec::new() } else { wrap(msg, room(s, 56)) };
     let gap = "    ";
     let row_len: usize = choices.iter().map(|(k, what)| k.chars().count() + 1 + what.chars().count()).sum::<usize>()
         + gap.len() * choices.len().saturating_sub(1);
     let text_w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0).max(row_len).max(title.len() + 4);
-    let w = text_w + 8;
     // The border, a blank row, the message and another blank row (if
     // there is a message), the choices, a blank row and the border.
     let h = if lines.is_empty() { 5 } else { lines.len() + 6 };
-    let x = s.cols().saturating_sub(w) / 2;
-    let y = s.rows().saturating_sub(h) / 2;
+    let (x, y, w, _) = place(s, text_w + 8, h);
     let t = theme::current();
     let (fg, bg) = (t.window.fg(), t.window.bg());
     frame(s, x, y, w, h, title, fg, bg);
     for (i, l) in lines.iter().enumerate() {
-        label(s, x + (w - l.chars().count()) / 2, y + 2 + i, l, t.window_text.fg(), bg);
+        let at = x + w.saturating_sub(l.chars().count()) / 2;
+        label_to(s, at, y + 2 + i, x + w - 1, l, t.window_text.fg(), bg);
     }
     let row_y = if lines.is_empty() { y + 2 } else { y + 3 + lines.len() };
-    let mut cx = x + (w - row_len) / 2;
+    let mut cx = x + w.saturating_sub(row_len) / 2;
     for (i, (key, what)) in choices.iter().enumerate() {
         if i > 0 {
             cx += gap.len();
         }
-        label(s, cx, row_y, key, t.keys.fg(), bg);
+        label_to(s, cx, row_y, x + w - 1, key, t.keys.fg(), bg);
         cx += key.chars().count() + 1;
-        label(s, cx, row_y, what, t.field_value.fg(), bg);
+        label_to(s, cx, row_y, x + w - 1, what, t.field_value.fg(), bg);
         cx += what.chars().count();
     }
 }
@@ -309,6 +327,78 @@ mod tests {
         assert_eq!(words, [1, at("\u{2191}"), 1 + line.chars().count() - "Esc Close".len()], "{keys}");
         // One that is cut off is cut as text, not in the middle of a color.
         key_line(&mut s, 0, 0, 14, line, t.help_key, t.help);
+    }
+
+    /// Every window BadTerm puts over a BBS is on the screen and whole, on
+    /// the 40 columns of a C64, an Atari or a teletext board too.
+    #[test]
+    fn windows_fit_forty_columns() {
+        use badterm_core::transfer::{Direction, Progress};
+        let progress = Progress {
+            direction: Direction::Download,
+            file_name: "A-VERY-LONG-FILE-NAME-OF-THE-KIND-BBSES-HAVE.ZIP".into(),
+            file_bytes: 1 << 20,
+            file_size: Some(3 << 20),
+            files_done: 1,
+            files_queued: 0,
+            file_started: std::time::Instant::now(),
+            resumed_at: None,
+        };
+        let dir = std::env::temp_dir();
+        type Draw<'a> = Box<dyn Fn(&mut Screen) + 'a>;
+        let windows: Vec<(&str, Draw)> = vec![
+            ("progress", Box::new(|s| transfer::draw_progress(s, "XMODEM", &progress))),
+            (
+                "upload",
+                Box::new(|s| {
+                    let _ = transfer::UploadPrompt::new(false, dir.clone(), 0).draw(s);
+                }),
+            ),
+            (
+                "download",
+                Box::new(|s| {
+                    let _ = transfer::DownloadPrompt::new(4).draw(s);
+                }),
+            ),
+            (
+                "login",
+                Box::new(|s| {
+                    let _ = login::tests::sample(true).draw(s);
+                }),
+            ),
+            (
+                "picker",
+                Box::new(|s| {
+                    let _ = files::FilePicker::new(dir.clone(), false, &[]).window(s, "Pick", "a note", "go");
+                }),
+            ),
+            ("message", Box::new(|s| message_box(s, "BadTerm", &"A message that is far too long. ".repeat(6)))),
+            (
+                "question",
+                Box::new(|s| {
+                    confirm_box(
+                        s,
+                        "Still connected",
+                        "Hang up?",
+                        &[("T", "New tab"), ("Y", "Hang up and dial"), ("N", "Stay")],
+                    )
+                }),
+            ),
+        ];
+        for (cols, rows) in [(40, 25), (40, 24), (80, 25)] {
+            for (name, draw) in &windows {
+                let mut s = Screen::new(cols, rows, 0);
+                draw(&mut s);
+                let text: Vec<String> = (0..rows).map(|y| Screen::row_text(s.row(y))).collect();
+                let inked = text.iter().map(|r| r.chars().filter(|c| c.is_alphanumeric()).count()).sum::<usize>();
+                assert!(inked > 10, "{name} at {cols}x{rows} is not on the screen: {text:#?}");
+                if cols == 40 {
+                    // Its right edge is metal, not words that ran over it.
+                    let edge = (0..rows).filter(|&y| s.row(y)[cols - 1].ch.is_ascii_alphanumeric()).count();
+                    assert_eq!(edge, 0, "{name} runs off its window: {text:#?}");
+                }
+            }
+        }
     }
 
     #[test]

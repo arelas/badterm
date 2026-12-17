@@ -463,8 +463,7 @@ impl FilePicker {
     /// with `note` (what to choose) under the title and the keys at the
     /// bottom. Returns the cursor while something is being typed.
     pub fn window(&mut self, s: &mut Screen, title: &str, note: &str, enter: &str) -> Option<(usize, usize)> {
-        let (w, h) = (74, 21);
-        let (x, y) = ((s.cols().saturating_sub(w)) / 2, (s.rows().saturating_sub(h)) / 2);
+        let (x, y, w, h) = place(s, 74, 21);
         let t = theme::current();
         frame(s, x, y, w, h, title, t.window.fg(), t.window.bg());
         label(s, x + 2, y + 1, &truncate(note, w - 4), t.window_text.fg(), t.window_text.bg());

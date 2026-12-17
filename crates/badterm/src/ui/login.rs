@@ -74,34 +74,29 @@ impl LoginPrompt {
 
     /// Draw the dialog; returns the text cursor position.
     pub fn draw(&self, s: &mut Screen) -> (usize, usize) {
+        let w = W.min(s.cols());
         let info: Vec<String> =
-            self.instructions.lines().filter(|l| !l.trim().is_empty()).flat_map(|l| wrap(l, W - 6)).take(4).collect();
-        let h = 7 + info.len() + usize::from(self.can_remember);
-        let (x, y) = ((s.cols() - W) / 2, (s.rows().saturating_sub(h)) / 2);
+            self.instructions.lines().filter(|l| !l.trim().is_empty()).flat_map(|l| wrap(l, w - 6)).take(4).collect();
+        let (x, y, w, h) = place(s, w, 7 + info.len() + usize::from(self.can_remember));
+        let end = x + w - 1;
         let t = theme::current();
-        frame(s, x, y, W, h, &truncate(&self.title, W - 8), t.window.fg(), t.window.bg());
+        frame(s, x, y, w, h, &truncate(&self.title, w.saturating_sub(8).max(4)), t.window.fg(), t.window.bg());
         let mut row = y + 2;
         for line in &info {
-            label(s, x + 3, row, line, t.field_value.fg(), t.field_value.bg());
+            label_to(s, x + 3, row, end, line, t.field_value.fg(), t.field_value.bg());
             row += 1;
         }
-        text(s, x + 3, row, W - 6, &truncate(&self.question, W - 6), t.window_text.fg(), t.window_text.bg());
-        let cursor = self.field.draw(s, x + 3, row + 1, W - 6, !self.echo, t.input.fg(), t.input.bg());
+        text(s, x + 3, row, w - 6, &truncate(&self.question, w - 6), t.window_text.fg(), t.window_text.bg());
+        let cursor = self.field.draw(s, x + 3, row + 1, w - 6, !self.echo, t.input.fg(), t.input.bg());
         row += 3;
         if self.can_remember {
             let mark = if self.remember { 'x' } else { ' ' };
-            let place = if self.keychain { "in the keychain" } else { "in the directory file" };
-            label(
-                s,
-                x + 3,
-                row,
-                &format!("[{mark}] Remember password {place}   Tab"),
-                t.window_text.fg(),
-                t.window_text.bg(),
-            );
+            let kept = if self.keychain { "in the keychain" } else { "in the directory file" };
+            let line = format!("[{mark}] Remember password {kept}   Tab");
+            label_to(s, x + 3, row, end, &line, t.window_text.fg(), t.window_text.bg());
             row += 1;
         }
-        key_line(s, x + 3, row, W - 6, "Enter log in   Esc cancel", t.keys, t.window_text);
+        key_line(s, x + 3, row, w - 6, "Enter log in   Esc cancel", t.keys, t.window_text);
         cursor
     }
 }
