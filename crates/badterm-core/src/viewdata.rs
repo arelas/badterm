@@ -128,6 +128,9 @@ impl Viewdata {
         s.base_font = FONT;
         s.autowrap = false;
         s.ice_colors = false;
+        // A Prestel set starts with its cursor off, as CTerm starts one
+        // (`cterm_init`), until the service sends 0x11; a BBC Micro's is on.
+        s.cursor_visible = self.kind == Kind::Beeb;
         self.draw(s);
     }
 

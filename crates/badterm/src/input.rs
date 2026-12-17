@@ -266,11 +266,18 @@ pub struct Asked {
     /// The cursor is hidden: a Prestel screen's arrows then send Prestel's
     /// codes for them, where with it showing they move it.
     pub cursor_hidden: bool,
+    /// DECBKM reset (`CSI ? 67 l`): Backspace sends DEL, and Delete
+    /// `ESC [ 3 ~`.
+    pub backspace_del: bool,
 }
 
 impl Asked {
     pub fn of(term: &badterm_core::Terminal) -> Asked {
-        Asked { doorway: term.keys.doorway(), cursor_hidden: !term.screen.cursor_visible }
+        Asked {
+            doorway: term.keys.doorway(),
+            cursor_hidden: !term.screen.cursor_visible,
+            backspace_del: !term.backarrow_bs,
+        }
     }
 }
 
@@ -330,7 +337,10 @@ pub fn encode(
         }
         Key::Enter => b"\r",
         Key::Escape => b"\x1b",
+        // As DECBKM says (cterm.c: "DEL and BS respect DECBKM").
+        Key::Backspace if asked.backspace_del => b"\x7f",
         Key::Backspace => b"\x08",
+        Key::Delete if asked.backspace_del => b"\x1b[3~",
         Key::Tab if mods.shift => b"\x1b[Z",
         Key::Tab => b"\t",
         Key::Up => b"\x1b[A",
@@ -739,6 +749,44 @@ pub mod tests {
         assert_eq!(alt_letter_scan_code(KeyCode::KeyC), Some(0x2E));
         assert_eq!(alt_letter_scan_code(KeyCode::KeyQ), Some(0x10));
         assert_eq!(alt_letter_scan_code(KeyCode::Digit1), None);
+    }
+
+    /// DECBKM (`CSI ? 67 l`): Backspace sends DEL and Delete `ESC [ 3 ~`,
+    /// as CTerm sends them (cterm.c, "DEL and BS respect DECBKM"), until
+    /// `CSI ? 67 h` (the start's) puts BS and DEL back.
+    #[test]
+    fn backspace_and_delete_follow_decbkm() {
+        let mut t = badterm_core::Terminal::new(80, 25, 0);
+        let keys = |t: &badterm_core::Terminal| {
+            [Key::Backspace, Key::Delete].map(|k| encode(k, Mods::default(), Encoding::Cp437, None, Asked::of(t)))
+        };
+        assert_eq!(keys(&t), [b"\x08".to_vec(), b"\x7f".to_vec()]);
+        t.feed(b"\x1b[?67l");
+        assert_eq!(keys(&t), [b"\x7f".to_vec(), b"\x1b[3~".to_vec()]);
+        t.feed(b"\x1b[?67h");
+        assert_eq!(keys(&t), [b"\x08".to_vec(), b"\x7f".to_vec()]);
+    }
+
+    /// A Prestel call starts with the cursor off, as CTerm starts one
+    /// (cterm.c, `cterm_init`), so the arrows send Prestel's own codes until
+    /// the BBS turns it on (0x11); a BBC Micro's starts with it on.
+    #[test]
+    fn a_prestel_call_starts_with_the_cursor_off() {
+        let start = |encoding| {
+            let mut t = badterm_core::Terminal::new(40, 25, 0);
+            t.encoding = encoding;
+            t.start_emulation();
+            t
+        };
+        let up = |t: &badterm_core::Terminal, e| encode(Key::Up, Mods::default(), e, None, Asked::of(t));
+        let mut t = start(Encoding::Viewdata);
+        assert!(!t.screen.cursor_visible);
+        assert_eq!(up(&t, Encoding::Viewdata), [0x8F]);
+        t.feed(b"\x11");
+        assert_eq!(up(&t, Encoding::Viewdata), [0x0B]);
+        let t = start(Encoding::Mode7);
+        assert!(t.screen.cursor_visible);
+        assert_eq!(up(&t, Encoding::Mode7), [0x8F]);
     }
 
     /// The 8-bit machines' keys, as SyncTERM's tables in cterm.c send them.

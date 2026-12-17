@@ -45,7 +45,9 @@ impl App {
 
     pub(super) fn open_settings(&mut self) {
         let defaults = (0..Folders::NAMES.len()).map(|i| self.default_folder(i)).collect();
-        self.settings_ui.open(theme::user_themes(&self.paths.themes), bezel::names(&self.paths.bezels), defaults);
+        let (themes, faults) = theme::load_themes(&self.paths.themes);
+        self.settings_ui.open(themes, bezel::names(&self.paths.bezels), defaults);
+        self.settings_ui.theme_faults = faults;
         self.settings_open = true;
         self.help_open = false;
     }
@@ -54,7 +56,7 @@ impl App {
     pub(super) fn import_theme(&mut self, path: &std::path::Path) -> Result<(String, PathBuf)> {
         let path = ui::expand_home(&path.to_string_lossy());
         let file = ThemeFile::load(&path)?;
-        if theme::SCHEMES.iter().any(|(n, _)| n.eq_ignore_ascii_case(&file.name)) {
+        if theme::is_builtin(&file.name) {
             anyhow::bail!("\"{}\" is the name of a built-in scheme", file.name);
         }
         let dest = self.paths.themes.join(theme::file_name(&file.name));

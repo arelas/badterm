@@ -254,7 +254,22 @@ pub fn read_toml(text: &str) -> (Table, bool) {
 pub fn read_toml_why(text: &str) -> (Table, Option<String>) {
     match text.parse::<Table>() {
         Ok(t) => (t, None),
-        Err(e) => (salvage(text), Some(e.to_string())),
+        // (In toml_error's words: never the line itself, which can be a
+        // password.)
+        Err(e) => (salvage(text), Some(toml_error(&e, text))),
+    }
+}
+
+/// What is wrong in a TOML file, and on which line, in a few words: never
+/// the line itself, as the toml crate's own message quotes it (a damaged
+/// line can be a password, and the log goes into reports).
+pub fn toml_error(e: &toml::de::Error, text: &str) -> String {
+    match e.span() {
+        Some(at) => {
+            let line = text.as_bytes()[..at.start.min(text.len())].iter().filter(|&&b| b == b'\n').count() + 1;
+            format!("line {line}: {}", e.message())
+        }
+        None => e.message().to_string(),
     }
 }
 
@@ -574,6 +589,48 @@ mod tests {
         assert_eq!(t["folder"], whole["folder"]);
         assert_eq!(t["entry"][0].get("n"), None);
         assert_eq!((&t["entry"][0]["more"], &t["entry"][1]), (&whole["entry"][0]["more"], &whole["entry"][1]));
+    }
+
+    std::thread_local! {
+        static LOGGED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// What `f` logs, on this thread (the tests run side by side).
+    fn logged<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+        struct Kept;
+        impl log::Log for Kept {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, r: &log::Record) {
+                LOGGED.with(|l| l.borrow_mut().push(r.args().to_string()));
+            }
+            fn flush(&self) {}
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            if log::set_logger(&Kept).is_ok() {
+                log::set_max_level(log::LevelFilter::Warn);
+            }
+        });
+        LOGGED.with(|l| l.borrow_mut().clear());
+        let r = f();
+        (r, LOGGED.with(|l| l.take()))
+    }
+
+    /// The log goes into a report for a public issue tracker: what a damaged
+    /// file says, a password say, is never in it; where it is damaged is.
+    #[test]
+    fn a_damaged_file_is_logged_without_its_lines() {
+        let cut = "version = 1\n\n[[entry]]\nname = \"A\"\npassword = \"hunt";
+        let twice = "version = 1\n\n[[entry]]\nname = \"A\"\npassword = \"\"\npassword = \"hunter2\"\n";
+        for (text, line) in [(cut, "line 5"), (twice, "line 6")] {
+            let ((t, whole), lines) = logged(|| read_toml(text));
+            assert!(!whole);
+            assert_eq!(t["entry"][0]["name"].as_str(), Some("A"));
+            assert!(lines.iter().any(|l| l.contains(line)), "{lines:?}");
+            assert!(lines.iter().all(|l| !l.contains("hunt") && !l.contains("password")), "{lines:?}");
+        }
     }
 
     #[test]

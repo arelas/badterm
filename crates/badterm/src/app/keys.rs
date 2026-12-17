@@ -377,7 +377,7 @@ impl App {
             Action::Close => {
                 self.dialer_open = false;
                 self.pending_dial = None;
-                self.new_tab_dial = false;
+                self.end_new_tab_dial();
             }
         }
     }
@@ -507,7 +507,7 @@ impl App {
             KeyCode::KeyD => {
                 self.dialer_open = !self.dialer_open;
                 self.pending_dial = None;
-                self.new_tab_dial = false;
+                self.end_new_tab_dial();
                 self.settings_open = false;
                 self.help_open = false;
                 return true;
@@ -523,7 +523,7 @@ impl App {
                     self.pending_dial = None;
                     self.settings_open = false;
                     self.help_open = false;
-                    self.notify("Choose a BBS to call in a new tab");
+                    self.notify(NEW_TAB_NOTICE);
                 }
                 return true;
             }

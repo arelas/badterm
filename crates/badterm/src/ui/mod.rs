@@ -137,15 +137,26 @@ fn room(s: &Screen, most: usize) -> usize {
 
 /// A centered box with a title and a message, wrapped to fit.
 pub fn message_box(s: &mut Screen, title: &str, msg: &str) {
-    let lines = wrap(msg, room(s, 60));
+    let lines = fit_lines(wrap(msg, room(s, 60)), s.rows().saturating_sub(4).max(1));
     let w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0).max(title.len() + 4) + 6;
-    let (x, y, w, _) = place(s, w, lines.len() + 4);
-    let h = lines.len() + 4;
+    let (x, y, w, h) = place(s, w, lines.len() + 4);
     let t = theme::current();
     frame(s, x, y, w, h, title, t.window.fg(), t.window.bg());
     for (i, l) in lines.iter().enumerate() {
         label(s, x + 3, y + 2 + i, l, t.window_text.fg(), t.window_text.bg());
     }
+}
+
+/// At most `most` of `lines`; the last one kept ends in a mark (\u{00BB})
+/// when some are left out.
+pub fn fit_lines(mut lines: Vec<String>, most: usize) -> Vec<String> {
+    if lines.len() > most {
+        lines.truncate(most.max(1));
+        if let Some(last) = lines.last_mut() {
+            last.push_str(" \u{00BB}");
+        }
+    }
+    lines
 }
 
 /// A question in a box: the message (if any), then the choices on a row of

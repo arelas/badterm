@@ -69,6 +69,8 @@ const NOTICE_TIME: Duration = Duration::from_secs(4);
 /// How long a notice stays before one waiting after it takes its place:
 /// long enough to read.
 const NOTICE_READ: Duration = Duration::from_millis(2500);
+/// What the status bar says while a BBS is chosen for a new tab.
+const NEW_TAB_NOTICE: &str = "Choose a BBS to call in a new tab";
 /// How often to ask for a newer version, in a BadTerm left running.
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Between redials of a busy or unreachable BBS.
@@ -606,8 +608,36 @@ impl App {
     /// The same, about the call with this id.
     fn notify_about(&mut self, call: Option<u64>, msg: impl Into<String>) {
         let width = self.view_cols().saturating_sub(2).max(20);
-        self.notices.extend(ui::wrap(&msg.into(), width).into_iter().map(|line| (line, false, call)));
-        self.next_notice(Instant::now());
+        let now = Instant::now();
+        for line in ui::wrap(&msg.into(), width) {
+            // The same again (a key pressed twice) is said once: the one on
+            // the bar stays longer, and one waiting keeps its place.
+            match &mut self.notice {
+                Some((on, until)) if *on == line && now < *until => *until = now + NOTICE_TIME,
+                _ if self.notices.iter().any(|(l, ..)| *l == line) => {}
+                _ => self.notices.push_back((line, false, call)),
+            }
+        }
+        self.next_notice(now);
+    }
+
+    /// Take back a notice about something that is over, waiting or on the
+    /// bar: the next one has the bar at once.
+    fn withdraw(&mut self, msg: &str) {
+        let width = self.view_cols().saturating_sub(2).max(20);
+        let lines = ui::wrap(msg, width);
+        self.notices.retain(|(l, ..)| !lines.contains(l));
+        if self.notice.as_ref().is_some_and(|(on, _)| lines.contains(on)) {
+            self.notice = None;
+            self.next_notice(Instant::now());
+        }
+    }
+
+    /// The new tab's BBS is chosen, or no longer being chosen.
+    fn end_new_tab_dial(&mut self) {
+        if std::mem::take(&mut self.new_tab_dial) {
+            self.withdraw(NEW_TAB_NOTICE);
+        }
     }
 
     /// Say what a switch (Alt-M, Alt-P...) is set to now. A switch pressed

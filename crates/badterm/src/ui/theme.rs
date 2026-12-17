@@ -657,13 +657,19 @@ pub struct ThemeFile {
 
 impl ThemeFile {
     pub fn load(path: &Path) -> Result<ThemeFile> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let mut file: ThemeFile = toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
-        file.name = file.name.trim().to_string();
-        if file.name.is_empty() {
-            bail!("{} has no name", path.display());
-        }
-        Ok(file)
+        let read = || -> Result<ThemeFile> {
+            let text = std::fs::read_to_string(path)?;
+            // Where and why in a few words, not the toml crate's picture of
+            // the line, which a long one runs off the message's box with.
+            let mut file: ThemeFile =
+                toml::from_str(&text).map_err(|e| anyhow::anyhow!(badterm_core::files::toml_error(&e, &text)))?;
+            file.name = file.name.trim().to_string();
+            if file.name.is_empty() {
+                bail!("the theme has no name");
+            }
+            Ok(file)
+        };
+        read().with_context(|| format!("reading {}", path.display()))
     }
 
     /// Save it, whole or not at all; a theme is for sharing.
@@ -680,23 +686,39 @@ impl ThemeFile {
 /// The themes in `dir` (its `.toml` files), by name. Unreadable files are
 /// skipped, with a warning in the log.
 pub fn user_themes(dir: &Path) -> Vec<(String, Theme)> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    load_themes(dir).0
+}
+
+/// The themes in `dir`, by name, and what is wrong with each file that
+/// could not be one (its name and why), for the settings to say.
+pub fn load_themes(dir: &Path) -> (Vec<(String, Theme)>, Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Default::default() };
     let mut paths: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("toml")))
         .collect();
     paths.sort();
-    let mut out: Vec<(String, Theme)> = Vec::new();
+    let (mut out, mut faults): (Vec<(String, Theme)>, Vec<String>) = Default::default();
     for p in paths {
+        let file = p.file_name().unwrap_or_default().to_string_lossy();
         match ThemeFile::load(&p) {
-            Ok(f) if SCHEMES.iter().any(|(n, _)| n.eq_ignore_ascii_case(&f.name)) => {
+            Ok(f) if is_builtin(&f.name) => {
                 log::warn!("{}: {} is a built-in scheme's name", p.display(), f.name);
+                faults.push(format!("{file}: \"{}\" is a built-in scheme's name", f.name));
             }
             Ok(f) => out.push((f.name, f.colors)),
-            Err(e) => log::warn!("{e:#}"),
+            Err(e) => {
+                log::warn!("{e:#}");
+                faults.push(format!("{file}: {}", e.root_cause()));
+            }
         }
     }
-    out
+    (out, faults)
+}
+
+/// Whether `name` is a built-in scheme's (which no theme may have).
+pub fn is_builtin(name: &str) -> bool {
+    SCHEMES.iter().any(|(n, _)| n.eq_ignore_ascii_case(name.trim()))
 }
 
 /// A file name for a theme called `name`.
@@ -795,6 +817,39 @@ mod tests {
             }
         }
         assert!(n > 0, "no themes in {}", dir.display());
+    }
+
+    /// A theme that cannot be read says where and why in a few words, not
+    /// with the toml crate's picture of the line (which a long line ran off
+    /// the box with); and one in the themes folder is told, not dropped.
+    #[test]
+    fn a_bad_theme_says_why_in_a_few_words() {
+        let dir = std::env::temp_dir().join(format!("badterm-theme-errors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = format!("  # {}", "a note about this colour ".repeat(40));
+        let palette = (0..15).map(|_| "\"#000000\"").collect::<Vec<_>>().join(",");
+        let bad = [
+            ("long.toml", format!("name = \"Long\"\n[colors]\nselected = {{ fg = \"puce\", bg = \"blue\" }}{note}\n")),
+            ("short.toml", format!("name = \"Short\"\n[colors]\npalette = [{palette}]\n")),
+            ("broken.toml", "name = \"Broken\n[colors]\n".to_string()),
+        ];
+        for (name, text) in &bad {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        for (name, line, why) in
+            [("long.toml", 3, "unknown color \"puce\""), ("short.toml", 3, "16 colors, not 15"), ("broken.toml", 1, "")]
+        {
+            let e = format!("{:#}", ThemeFile::load(&dir.join(name)).unwrap_err());
+            assert!(e.contains(&format!("{name}: line {line}: ")) && e.contains(why), "{e}");
+            assert!(!e.contains('^') && !e.contains('\n') && !e.contains("a note"), "{e}");
+        }
+        std::fs::write(dir.join("good.toml"), "name = \"Good\"\n[colors]\n").unwrap();
+        let (themes, faults) = load_themes(&dir);
+        assert_eq!(themes.len(), 1);
+        assert_eq!(faults.len(), 3);
+        assert!(faults[2].starts_with("short.toml: line 3: "), "{faults:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

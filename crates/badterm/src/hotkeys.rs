@@ -63,16 +63,59 @@ fn at_first(usual: &str, os: Os) -> String {
 /// The moved ones: usual key -> key now.
 static MOVED: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new());
 
-/// Take the settings' changes (usual key -> key), ignoring any that name
-/// no action or no key it can have.
+/// Take the settings' changes (usual key -> key), as [`resolve`] has them.
 pub fn set(moved: &BTreeMap<String, String>) {
-    let valid = moved
-        .iter()
-        .filter(|(from, to)| ALL.iter().any(|(k, _)| k == from) && can_have(to, OS))
-        .map(|(a, b)| (a.clone(), b.clone()))
-        .collect();
+    let (valid, refused) = resolve(moved, OS);
+    // (Said once, not at every change of the settings.)
+    static SAID: RwLock<Vec<String>> = RwLock::new(Vec::new());
+    if let Ok(mut said) = SAID.write()
+        && *said != refused
+    {
+        for r in &refused {
+            log::warn!("settings.toml, [hotkeys]: {r}");
+        }
+        *said = refused;
+    }
     if let Ok(mut m) = MOVED.write() {
         *m = valid;
+    }
+}
+
+/// The settings' changes as they can stand, and what was left out of them
+/// and why. One that names no action, or no key it can have, is left out.
+/// A key two actions were given (by hand: the editor never does that) stays
+/// with the first, and the other keeps its own; and an action whose key was
+/// given to another takes the one that action leaves, as the editor swaps
+/// them. So every action has a key, and no key has two.
+fn resolve(moved: &BTreeMap<String, String>, os: Os) -> (BTreeMap<String, String>, Vec<String>) {
+    let (mut now, mut refused) = (BTreeMap::new(), Vec::new());
+    let key_in = |m: &BTreeMap<String, String>, a: &str| m.get(a).cloned().unwrap_or_else(|| at_first(a, os));
+    let mut given: Vec<&str> = Vec::new();
+    for (from, to) in moved {
+        let Some(&(usual, what)) = ALL.iter().find(|(k, _)| k == from) else { continue };
+        if !can_have(to, os) {
+            continue;
+        }
+        let holder = ALL.iter().find(|(k, _)| *k != usual && key_in(&now, k) == *to);
+        if let Some(&(other, theirs)) = holder {
+            if given.contains(&other) {
+                refused.push(format!("{what} is not on {}: that is {theirs}'s", label_of(to)));
+                continue;
+            }
+            let left = key_in(&now, usual);
+            put_in(&mut now, other, &left, os);
+        }
+        put_in(&mut now, usual, to, os);
+        given.push(usual);
+    }
+    (now, refused)
+}
+
+fn put_in(moved: &mut BTreeMap<String, String>, usual: &str, to: &str, os: Os) {
+    if at_first(usual, os) == to {
+        moved.remove(usual);
+    } else {
+        moved.insert(usual.to_string(), to.to_string());
     }
 }
 
@@ -132,11 +175,7 @@ pub fn is_moved(usual: &str) -> bool {
 }
 
 fn put(moved: &mut BTreeMap<String, String>, usual: &str, to: &str) {
-    if at_first(usual, OS) == to {
-        moved.remove(usual);
-    } else {
-        moved.insert(usual.to_string(), to.to_string());
-    }
+    put_in(moved, usual, to, OS);
 }
 
 /// The key pressed, for a hotkey: the letter it has on the user's own
@@ -259,9 +298,13 @@ fn translate_on(pressed: KeyCode, shift: bool, os: Os) -> Option<Hotkey> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::input::tests::{letter, press};
+
+    /// Held by a test that moves the keys, which are the program's own
+    /// (the tests run side by side).
+    pub static MOVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn descriptions_fit_the_editor() {
@@ -274,6 +317,7 @@ mod tests {
 
     #[test]
     fn moving_keys_swaps_and_translates() {
+        let _moving = MOVING.lock().unwrap_or_else(|e| e.into_inner());
         let mut moved = BTreeMap::new();
         let does = |code| translate(code, false);
         // Directory to Y: a free key.
@@ -292,6 +336,44 @@ mod tests {
         assert!(moved.is_empty(), "{moved:?}");
         assert_eq!(does(KeyCode::KeyD), Some(Hotkey::Key(KeyCode::KeyD)));
         set(&BTreeMap::new());
+    }
+
+    /// A settings file written by hand: two actions on one key, an action on
+    /// another's, keys that are no hotkeys. Each action still has a key of
+    /// its own (the editor's swaps, never two on one), and what the editor
+    /// writes stands as it is.
+    #[test]
+    fn hand_written_hotkeys_never_share_a_key() {
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+        };
+        let keys = |m: &BTreeMap<String, String>| {
+            let mut all: Vec<String> =
+                ALL.iter().map(|(k, _)| m.get(*k).cloned().unwrap_or_else(|| at_first(k, Os::Unix))).collect();
+            all.sort();
+            all.dedup();
+            all.len()
+        };
+        // The directory and a new tab both on Y: the directory has it, the
+        // new tab keeps N, and the log says so.
+        let (now, refused) = resolve(&map(&[("D", "Y"), ("N", "Y")]), Os::Unix);
+        assert_eq!(now, map(&[("D", "Y")]));
+        assert_eq!(refused.len(), 1);
+        assert!(refused[0].starts_with("Call in a new tab is not on ") && refused[0].contains("-Y"), "{refused:?}");
+        // The directory on N alone: the new tab takes D.
+        let (now, refused) = resolve(&map(&[("D", "N")]), Os::Unix);
+        assert_eq!((now, refused.len()), (map(&[("D", "N"), ("N", "D")]), 0));
+        // Not hotkeys at all: left out, quietly, as before.
+        assert_eq!(resolve(&map(&[("Z", "Ctrl-Q"), ("O", "Shift-P"), ("?", "Y")]), Os::Unix).0, map(&[]));
+        // Every action moved at once, round the letters, as the editor
+        // writes it: as it is.
+        let usual: Vec<&str> = ALL.iter().map(|(k, _)| *k).collect();
+        let round: Vec<(&str, &str)> = (0..usual.len()).map(|i| (usual[i], usual[(i + 1) % usual.len()])).collect();
+        let (now, refused) = resolve(&map(&round), Os::Unix);
+        assert_eq!((&now, refused.len()), (&map(&round), 0));
+        for m in [map(&[("D", "Y"), ("N", "Y"), ("T", "Y"), ("Z", "D")]), map(&[("A", "B"), ("B", "B"), ("C", "A")])] {
+            assert_eq!(keys(&resolve(&m, Os::Unix).0), ALL.len(), "{m:?}");
+        }
     }
 
     /// The letter on the user's own keyboard, not the place it has on a US one.

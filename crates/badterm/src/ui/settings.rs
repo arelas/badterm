@@ -211,6 +211,8 @@ pub struct SettingsUi {
     folder_defaults: Vec<PathBuf>,
     /// Where sound goes, or why it doesn't.
     pub sound: String,
+    /// The files in the themes folder that are not themes, and why.
+    pub theme_faults: Vec<String>,
 }
 
 impl SettingsUi {
@@ -332,6 +334,16 @@ impl SettingsUi {
                         }
                         _ if value.is_empty() => Action::None,
                         I_IMPORT => Action::Import(PathBuf::from(value)),
+                        // Import would refuse it, and the scheme list never
+                        // shows it: saved, it would be lost.
+                        _ if theme::is_builtin(&value) => {
+                            self.mode = Mode::Message(format!(
+                                "\"{value}\" is the name of a built-in scheme, so a theme cannot have it. \
+                                 The colors were not saved: choose Save as a theme... again and give them a name \
+                                 of their own."
+                            ));
+                            Action::None
+                        }
                         _ => Action::Export(value),
                     }
                 }
@@ -711,10 +723,13 @@ impl SettingsUi {
             Mode::Message(msg) => {
                 self.draw_menu(s, settings, own_crt, update);
                 metal::dim(s, &theme::ui_look(), true);
-                let lines = wrap(msg, 60);
+                // Between the title bar and the keys' line, cut short with a
+                // mark if it is longer than that.
+                let lines = fit_lines(wrap(msg, 60), ROWS - 6);
                 let w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) + 6;
-                let (x, y) = ((COLS - w) / 2, 10);
-                frame(s, x, y, w, lines.len() + 4, "Themes", t.window.fg(), t.window.bg());
+                let h = lines.len() + 4;
+                let (x, y) = ((COLS - w) / 2, 10.min(ROWS - 1 - h));
+                frame(s, x, y, w, h, "Themes", t.window.fg(), t.window.bg());
                 for (i, l) in lines.iter().enumerate() {
                     label(s, x + 3, y + 2 + i, l, t.window.fg(), t.window.bg());
                 }
@@ -780,17 +795,19 @@ impl SettingsUi {
             if is_folder(item) {
                 let (path, chosen) = self.folder(item, settings);
                 let shown = path.to_string_lossy().into_owned();
-                let room = w - 26;
+                // The end of a path names the folder: a long one loses its
+                // start, and "(default)" goes after it, not over it.
+                let mark = if chosen { "" } else { " (default)" };
+                let room = w - 26 - mark.len();
                 let shown = if shown.chars().count() > room {
                     format!("\u{00AB}{}", shown.chars().skip(shown.chars().count() + 1 - room).collect::<String>())
                 } else {
                     shown
                 };
-                text(s, x + 23, yy, room, &shown, a.fg(), a.bg());
-                if !chosen {
-                    let d = t.note;
-                    label(s, x + w - 11, yy, "(default)", d.fg(), if focused { a.bg() } else { d.bg() });
-                }
+                let len = shown.chars().count();
+                text(s, x + 23, yy, w - 26, &shown, a.fg(), a.bg());
+                let d = t.note;
+                label(s, x + 23 + len, yy, mark, d.fg(), if focused { a.bg() } else { d.bg() });
                 continue;
             }
             if ACTIONS.contains(&item) {
@@ -822,7 +839,9 @@ impl SettingsUi {
             (I_GLOW, ..) => "How much bright text glows onto the dark around it".to_string(),
             (I_SCANLINES, ..) => "In phosphor mode; they show from twice the size up".to_string(),
             (I_CURVATURE, ..) => "How much phosphor mode's glass bulges".to_string(),
-            (I_ASPECT, ..) => "The text area's shape; Alt-A cycles through them".to_string(),
+            (I_ASPECT, ..) => {
+                format!("The text area's shape; {} cycles through them", crate::hotkeys::label("A"))
+            }
             (I_SCALING, ..) => match settings.scaling {
                 ScaleMode::Auto => "Whole numbers in a window, fit when full screen".to_string(),
                 ScaleMode::Integer => "Every pixel exact; a border fills the rest".to_string(),
@@ -839,6 +858,14 @@ impl SettingsUi {
                 metal::Art::Plain => "No fire and no logo: more rows for the directory".to_string(),
             },
             (I_BEZEL, ..) => "Your own: a PNG with a see-through screen, in bezels/".to_string(),
+            // A theme file damaged by hand is said, not left out unsaid.
+            (I_SCHEME | I_IMPORT | I_EXPORT, ..) if !self.theme_faults.is_empty() => {
+                let more = match self.theme_faults.len() {
+                    1 => String::new(),
+                    n => format!(" (and {} more)", n - 1),
+                };
+                truncate(&format!("Not a theme: {}{more}", self.theme_faults[0]), w - 4)
+            }
             (I_SCHEME | I_IMPORT | I_EXPORT, ..) => {
                 "Themes are kept in the themes folder (badterm --paths)".to_string()
             }
@@ -1060,6 +1087,25 @@ mod tests {
         ui.handle_key_test(Key::Char('a'), &mut s);
         assert_eq!(ui.handle_key_test(Key::Enter, &mut s), Action::Import(downloads.join("a.toml")));
         std::fs::remove_dir_all(&downloads).unwrap();
+        // A built-in scheme's name is refused, as Import refuses it: the
+        // scheme list would never show the theme.
+        ui.mode = Mode::Prompt(I_EXPORT, TextField::new("midnight ", 60));
+        assert_eq!(ui.handle_key_test(Key::Enter, &mut s), Action::None);
+        assert!(matches!(&ui.mode, Mode::Message(m) if m.contains("built-in")));
+        ui.handle_key_test(Key::Escape, &mut s);
+        // A theme file that could not be read is said under the list.
+        ui.theme_faults = vec!["crt.toml: line 3: unknown color \"puce\"".into()];
+        ui.select(3, 0);
+        ui.draw(&mut screen, &s, None, None);
+        let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(screen.row(y))).collect();
+        assert!(rows.iter().any(|r| r.contains("Not a theme: crt.toml: line 3: unknown color \"puce\"")), "{rows:#?}");
+        // A message too long for the page is cut short inside its box.
+        ui.show_message((0..400).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" "));
+        ui.draw(&mut screen, &s, None, None);
+        let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(screen.row(y))).collect();
+        assert!(!rows[ROWS - 2].contains("word") && rows.iter().any(|r| r.contains("word0 ")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("word") && r.contains("\u{00BB}")), "{rows:#?}");
+        ui.handle_key_test(Key::Escape, &mut s);
         ui.show_message("Imported".into());
         ui.draw(&mut screen, &s, None, None);
         assert_eq!(ui.handle_key_test(Key::Char('x'), &mut s), Action::None);
@@ -1088,6 +1134,44 @@ mod tests {
         let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(screen.row(y))).collect();
         assert!(rows.iter().any(|r| r.contains("Right mouse button") && r.contains("Nothing")), "{rows:#?}");
         assert!(rows.iter().any(|r| r.contains(" Keys ") && r.contains(" Modem ")), "{rows:#?}");
+    }
+
+    /// A default folder's path keeps its end, the folder's own name, and
+    /// "(default)" goes beside it, not over it.
+    #[test]
+    fn a_default_folder_is_shown_whole_beside_its_mark() {
+        let mut ui = SettingsUi::default();
+        let s = Settings::default();
+        let long = PathBuf::from("/home/username/.local/share/badterm/captures");
+        let longer = PathBuf::from("/home/somebody-with-a-long-name/.local/share/badterm/a-folder-far-down/captures");
+        ui.open(Vec::new(), Vec::new(), vec![long, longer, PathBuf::from("/dl"), PathBuf::from("/dl"), "/dl".into()]);
+        ui.select(2, 0);
+        let mut screen = Screen::new(COLS, ROWS, 0);
+        ui.draw(&mut screen, &s, None, None);
+        let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(screen.row(y))).collect();
+        let row = |name: &str| rows.iter().find(|r| r.contains(name)).cloned().unwrap_or_default();
+        for (name, end) in [("Downloads", "/badterm/captures (default)"), ("Captures", "-down/captures (default)")] {
+            let r = row(name);
+            assert!(r.contains("\u{00AB}") && r.contains(end), "{rows:#?}");
+        }
+        assert!(row("Saved screens").contains("/dl (default)"), "{rows:#?}");
+    }
+
+    /// The Aspect ratio row names its hotkey as the Keys tab has it, as
+    /// every other screen does: moved, and Cmd on a Mac.
+    #[test]
+    fn the_aspect_row_names_its_hotkey_where_it_is() {
+        let _moving = crate::hotkeys::tests::MOVING.lock().unwrap_or_else(|e| e.into_inner());
+        crate::hotkeys::set(&[("A".to_string(), "Y".to_string())].into());
+        let mut ui = SettingsUi::default();
+        let s = Settings::default();
+        ui.select(0, TABS[0].1.iter().position(|&i| i == I_ASPECT).unwrap());
+        let mut screen = Screen::new(COLS, ROWS, 0);
+        ui.draw(&mut screen, &s, None, None);
+        crate::hotkeys::set(&Default::default());
+        let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(screen.row(y))).collect();
+        let note = format!("The text area's shape; {HOTKEY}-Y cycles through them");
+        assert!(rows.iter().any(|r| r.contains(&note)), "{rows:#?}");
     }
 
     /// Every value sits between its two arrows, the longest of BadTerm's
