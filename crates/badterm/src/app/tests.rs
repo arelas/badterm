@@ -382,7 +382,8 @@ fn double_clicks_and_rectangles() {
     s.hold(ModifiersState::ALT);
     s.down((4, 0));
     s.up((6, 1));
-    assert_eq!(s.copied(), "two\ndef");
+    // (Windows's clipboard has CR LF between lines.)
+    assert_eq!(s.copied(), if cfg!(windows) { "two\r\ndef" } else { "two\ndef" });
 }
 
 #[test]

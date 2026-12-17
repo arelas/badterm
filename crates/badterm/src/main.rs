@@ -368,7 +368,12 @@ mod tests {
         let url = format!("file://{}", file.display().to_string().replace(' ', "%20"));
         let Ok(Command::Run(None, Some(path))) = parsed(&[&url]) else { panic!("{url}") };
         assert_eq!(path, file);
-        assert_eq!(file_url("file://localhost/tmp/x%41"), Some(PathBuf::from("/tmp/xA")));
+        if cfg!(windows) {
+            assert_eq!(file_url("file://localhost/C:/x%41"), Some(PathBuf::from("C:/xA")));
+            assert_eq!(file_url("file://localhost/tmp/x%41"), None, "a path without its drive");
+        } else {
+            assert_eq!(file_url("file://localhost/tmp/x%41"), Some(PathBuf::from("/tmp/xA")));
+        }
         assert!(parsed(&["file:///no/such/file.ans"]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

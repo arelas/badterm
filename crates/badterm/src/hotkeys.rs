@@ -330,7 +330,11 @@ mod tests {
         assert_eq!((on(KeyCode::KeyH, false), on(KeyCode::KeyQ, false)), (None, None));
         assert_eq!(on(KeyCode::Comma, false), Some(Hotkey::Key(KeyCode::KeyO)));
         assert_eq!(on(KeyCode::KeyV, false), Some(Hotkey::Key(KeyCode::KeyV)));
-        assert_eq!(translate_on(KeyCode::KeyC, false, Os::Unix), Some(Hotkey::Key(KeyCode::KeyC)));
+        // (What an action's key is comes from the system BadTerm was built
+        // for, so a Mac build has Capture on Shift-C whatever `os` says.)
+        if OS != Os::Mac {
+            assert_eq!(translate_on(KeyCode::KeyC, false, Os::Unix), Some(Hotkey::Key(KeyCode::KeyC)));
+        }
         assert_eq!(translate_on(KeyCode::Comma, false, Os::Unix), Some(Hotkey::Key(KeyCode::Comma)));
         assert!(!can_have("H", Os::Mac) && can_have("Shift-H", Os::Mac) && !can_have("Shift-H", Os::Unix));
         assert!(label_of("Shift-C").starts_with("Shift-") && label_of("Shift-C").ends_with("-C"));

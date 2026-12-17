@@ -571,7 +571,7 @@ mod tests {
         let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 60 * 60);
         for folder in ["4242", "4343"] {
             let f = dir.file(&format!("{folder}/badterm-setup.exe"), "x");
-            std::fs::File::open(f.parent().unwrap()).unwrap().set_modified(long_ago).unwrap();
+            folder_handle(f.parent().unwrap()).set_modified(long_ago).unwrap();
         }
         clean_up(&dir.0);
         assert!(dir.0.join("4242/badterm-setup.exe").exists() && !dir.0.join("4343").exists());
@@ -589,6 +589,20 @@ mod tests {
             "/d /s /c \"\"C:\\Users\\Jo Doe\\update\\1\\badterm-v1.0.1-windows-x64-setup.exe\" /SILENT /RELAUNCH=1 || \
              start \"\" \"C:\\Program Files\\BadTerm\\badterm.exe\"\""
         );
+    }
+
+    /// A folder opened so that its time can be set: Windows opens a folder
+    /// only when asked with "backup semantics".
+    fn folder_handle(folder: &Path) -> std::fs::File {
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            std::fs::OpenOptions::new().write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(folder)
+        };
+        #[cfg(not(windows))]
+        let file = std::fs::File::open(folder);
+        file.unwrap()
     }
 
     struct Dir(PathBuf);
