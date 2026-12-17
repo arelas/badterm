@@ -741,6 +741,28 @@ pub mod tests {
         assert_eq!(alt_letter_scan_code(KeyCode::Digit1), None);
     }
 
+    /// A Prestel call starts with the cursor off, as CTerm starts one
+    /// (cterm.c, `cterm_init`), so the arrows send Prestel's own codes until
+    /// the BBS turns it on (0x11); a BBC Micro's starts with it on.
+    #[test]
+    fn a_prestel_call_starts_with_the_cursor_off() {
+        let start = |encoding| {
+            let mut t = badterm_core::Terminal::new(40, 25, 0);
+            t.encoding = encoding;
+            t.start_emulation();
+            t
+        };
+        let up = |t: &badterm_core::Terminal, e| encode(Key::Up, Mods::default(), e, None, Asked::of(t));
+        let mut t = start(Encoding::Viewdata);
+        assert!(!t.screen.cursor_visible);
+        assert_eq!(up(&t, Encoding::Viewdata), [0x8F]);
+        t.feed(b"\x11");
+        assert_eq!(up(&t, Encoding::Viewdata), [0x0B]);
+        let t = start(Encoding::Mode7);
+        assert!(t.screen.cursor_visible);
+        assert_eq!(up(&t, Encoding::Mode7), [0x8F]);
+    }
+
     /// The 8-bit machines' keys, as SyncTERM's tables in cterm.c send them.
     #[test]
     fn keys_of_the_other_machines_as_syncterm_sends_them() {
