@@ -623,7 +623,10 @@ mod tests {
 
     /// A file of this name with this in it, imported.
     fn imported(name: &str, data: impl AsRef<[u8]>) -> Result<Imported> {
-        let dir = std::env::temp_dir().join(format!("badterm-lists-{}-{name}", std::process::id()));
+        // (Tests run side by side in one process: a folder for each call.)
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("badterm-lists-{}-{n}-{name}", std::process::id()));
         fs::create_dir_all(&dir)?;
         fs::write(dir.join(name), data)?;
         let got = import(&dir.join(name));

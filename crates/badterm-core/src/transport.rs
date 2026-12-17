@@ -1261,6 +1261,7 @@ mod tests {
     /// full, so its SYNs are dropped, as a dead IPv6 route's are) costs a
     /// quarter of a second, not the 15 s allowed.
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "a full queue drops SYNs on Linux; macOS answers them")]
     fn an_address_that_never_answers_is_passed_over() {
         use socket2::{Domain, Socket, Type};
         let dead = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
