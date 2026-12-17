@@ -146,6 +146,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut render_files = None;
     // (Either before or after the file.)
     let (mut mine, mut passwords) = (false, false);
+    // A port has been given as a word of its own.
+    let mut port_given = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -235,9 +237,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
                 }
             }
             a if a.starts_with('-') => return Err(format!("unknown option {a}")),
-            // A port after a host, as telnet and PuTTY take it.
+            // A port after a host, as telnet and PuTTY take it: one, and
+            // not after an address that has one.
             a if matches!(cmd, Command::Run(Some(_), None)) => match (&mut cmd, a.parse::<u16>()) {
-                (Command::Run(Some(entry), _), Ok(port @ 1..)) => entry.port = port,
+                (Command::Run(Some(entry), _), Ok(port @ 1..))
+                    if !port_given && entry.port == entry.protocol.default_port() =>
+                {
+                    entry.port = port;
+                    port_given = true;
+                }
                 _ => return Err(format!("one address at a time (and then a port): {a}")),
             },
             // An art file to view, or an address to call.
@@ -355,6 +363,12 @@ mod tests {
         assert_eq!((e.host.as_str(), e.port), ("bbs.example.org", 2323));
         assert!(parsed(&["bbs.example.org", "0"]).is_err());
         assert!(parsed(&["bbs.example.org", "other.example.org"]).is_err());
+        // One port, and none after an address that has one.
+        assert!(parsed(&["bbs.example.org", "2", "3"]).is_err());
+        assert!(parsed(&["telnet://bbs.example.org:2323", "23"]).is_err());
+        assert!(parsed(&["bbs.example.org:2323", "2324"]).is_err());
+        let Ok(Command::Run(Some(e), None)) = parsed(&["ssh://bbs.example.org", "2222"]) else { panic!() };
+        assert_eq!(e.port, 2222);
         assert!(matches!(parsed(&["--x11", "bbs.example.org"]), Ok(Command::RunX11(Some(_), None))));
     }
 
