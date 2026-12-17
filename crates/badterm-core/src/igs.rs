@@ -1314,10 +1314,15 @@ impl Igs {
     /// command follows.
     fn command(&mut self, r: &mut Reader) -> Res2<bool> {
         let mut key = r.next()?;
-        // A chained line may end in LF alone, or CR LF: the next command
-        // follows on the next line.
-        while matches!(key, b'\r' | b'\n') {
-            key = r.next()?;
+        // A line end where a chained command was due ends the chain, and is
+        // not shown (IG220.TXT: put a `:` after the last value to keep the CR
+        // LF off the display), as icy_term ends it at a control byte. What
+        // follows is text, or the next line's own G#. CR LF, or LF alone.
+        if matches!(key, b'\r' | b'\n') {
+            if key == b'\r' && r.data.get(r.pos) == Some(&b'\n') {
+                r.pos += 1;
+            }
+            return Ok(false);
         }
         // A new G# where a chained command was expected starts over.
         while key == b'G' && r.data.get(r.pos) == Some(&b'#') {
@@ -2107,6 +2112,24 @@ mod tests {
         // `C>` chains: the next command is due, here on the next line after
         // a bare LF; its G is not taken for anything else.
         let g = igs(b"G#C>2,2:\nG#B>0,0,10,10,0:\n");
+        assert_eq!(at(&g, 5, 5), 1);
+    }
+
+    #[test]
+    fn text_after_a_chained_line_is_shown_whole() {
+        // How IGS BBSes write a prompt: the cursor placed by a chained
+        // line, whose CR LF is not shown (IG220.TXT), then the text. The
+        // line end closes the chain, so the text's first letters are not
+        // read as commands. The same as placing the cursor with VT-52's
+        // ESC Y and writing the text.
+        for (end, text) in [("\r\n", "Password"), ("\n", "Username"), ("\r", "Hello world"), ("\r\n", "1234 ok")] {
+            let g = igs(format!("G#p>1,3:{end}{text}").as_bytes());
+            let want = igs(format!("\x1bY#!{text}").as_bytes());
+            assert_eq!((g.col, g.row), (1 + text.len(), 3), "{text:?} after {end:?}");
+            assert!(g.pixels == want.pixels, "{text:?} after {end:?} is not drawn whole");
+        }
+        // The next line's own G# starts the next command, after either end.
+        let g = igs(b"G#p>1,3:\r\nG#C>2,2:\r\nG#B>0,0,10,10,0:\r\n");
         assert_eq!(at(&g, 5, 5), 1);
     }
 
