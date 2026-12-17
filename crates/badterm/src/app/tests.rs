@@ -458,6 +458,29 @@ fn session_config(home: &std::path::Path) -> SessionConfig {
     }
 }
 
+/// What is being read in the scrollback stays put as the BBS sends more.
+#[test]
+fn the_scrollback_holds_still_while_more_comes() {
+    let mut s = Seat::new("hold");
+    let lines: String = (1..=60).map(|i| format!("line {i:03}\r\n")).collect();
+    s.says(&lines);
+    s.key(ModifiersState::SHIFT, named(NamedKey::PageUp, KeyCode::PageUp));
+    let top = |s: &Seat| {
+        let tab = &s.app.tabs[0];
+        let rows = super::terminal_rows(&tab.session, tab.scroll);
+        badterm_core::Screen::row_text(rows[0])
+    };
+    let before = top(&s);
+    assert!(s.app.scroll() > 0 && before.starts_with("line"), "{before:?}");
+    let more: String = (61..=68).map(|i| format!("line {i:03}\r\n")).collect();
+    s.says(&more);
+    assert_eq!(top(&s), before);
+    // Back to the live screen, it follows the BBS again.
+    s.app.tabs[0].scroll = 0;
+    s.says("line 069\r\n");
+    assert_eq!(s.app.scroll(), 0);
+}
+
 #[test]
 fn a_slow_wheel_adds_up() {
     let mut s = Seat::new("wheel");

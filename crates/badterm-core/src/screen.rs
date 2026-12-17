@@ -354,6 +354,9 @@ pub struct Screen {
     /// How many of the scrollback's newest lines came in since the cells
     /// were last given their fonts ([`Screen::keep_fonts`]).
     scrollback_unkept: usize,
+    /// How many lines have gone into the scrollback, ever: a view of it
+    /// stays on the same lines as more come in.
+    scrollback_pushed: u64,
     /// Which scrollback lines show any pictures, so looking for the tiles
     /// in use skips the (many) lines of text.
     scrollback_pictured: VecDeque<bool>,
@@ -411,6 +414,7 @@ impl Screen {
             base_ice: false,
             scrollback: VecDeque::new(),
             scrollback_unkept: 0,
+            scrollback_pushed: 0,
             scrollback_pictured: VecDeque::new(),
             scrollback_limit,
             tiles: Tiles::default(),
@@ -778,10 +782,17 @@ impl Screen {
         self.scrollback_unkept = 0;
     }
 
+    /// How many lines have gone into the scrollback since the screen was
+    /// made (the oldest may have left it since).
+    pub fn scrollback_pushed(&self) -> u64 {
+        self.scrollback_pushed
+    }
+
     fn push_scrollback(&mut self, line: Vec<Cell>) {
         if self.scrollback_limit == 0 {
             return;
         }
+        self.scrollback_pushed += 1;
         self.scrollback_unkept += 1;
         if self.scrollback.len() >= self.scrollback_limit {
             self.scrollback.pop_front();
