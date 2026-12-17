@@ -211,7 +211,10 @@ fonts and colors of a host terminal.
   import from NetRunner, EtherTerm, MagiTerm and Qodem (`fonebook.txt`).
   Use the dialer, the command line, or drag a file onto the window.
 - **ANSI music**: BBS tunes in the BASIC `PLAY` language (`ESC [ N` or
-  `ESC [ |` up to Ctrl-N) play as PC-speaker square waves. As in BASIC and
+  `ESC [ |` up to Ctrl-N) play as PC-speaker square waves, in the octaves
+  CTerm's table gives (`O4 C` is 1046.5 Hz; before 0.4.18 BadTerm played
+  them an octave low). Tempo, octave and length carry from one tune to the
+  next, and a BBS can say which sequences start music (`CSI = Ps M`). As in BASIC and
   SyncTERM, a tune plays in the foreground (`MF`) unless the BBS says `MB`:
   what the BBS sends after it waits until it ends. `Alt-M` turns it off,
   or also on for `ESC [ M`, which many doors use but which otherwise means
@@ -296,8 +299,13 @@ goes to the desktop's sound server (PipeWire or PulseAudio, through
 ## Usage
 
 BadTerm opens with its splash screen for two seconds (any key skips it;
-Settings, General turns it off),
-then a start-up banner with the version, as terminal programs did.
+Settings, General turns it off), then its logo with the keys to go on
+with. BadTerm's own screens are drawn in the logo's materials: windows
+framed in the letters' streaked metal, the gold fire burning off the one
+that has the keyboard, what is behind it gone dark, and over the dialing
+directory the wordmark itself, burning. "BadTerm's screens" in Settings,
+Colors makes it Alive, Still, or Plain (no logo, no fire, nineteen boards
+at once). The fire moves only while the window has the keyboard.
 
 ```
 badterm                         start, not connected (Alt-D opens the dialing directory)
@@ -345,6 +353,7 @@ whether to call it in a new tab (`T`) or hang up and dial it (`Y`); see
 | `Q` | Quick connect to an address |
 | `I` / `X` | Import / export a directory file |
 | letter or digit | Jump to the next entry starting with it |
+| `U` | Get a newer BadTerm, when the line under the list says there is one; `U` again restarts into it |
 | `Esc` | Close the dialing directory |
 
 ### Tabs
@@ -421,8 +430,10 @@ the dark around it), its scanlines (off, light, medium or strong) and the
 curve of its glass (off for a flat screen, slight, medium or strong), the aspect ratio,
 scaling (fit keeping the shape; auto, which is whole numbers in a window
 and fit in full screen; always whole numbers; or stretch to fill),
-character cells, sound and music, the bell (a beep, a flash of the screen, both
-or neither; an entry can have its own), redialing, the modem (see "Dialing
+character cells, sound and music, the volume (and where the sound goes,
+or why it goes nowhere), the bell (on Windows and macOS the system's own
+alert by default; a beep, a flash of the screen, both or neither; an entry
+can have its own), redialing, the modem (see "Dialing
 with a modem" below), and the colors of BadTerm's own screens. Pick one of the color schemes (BadTerm, the
 default, in the colors of its logo: cyan, light blue and gold on black;
 Midnight, Classic blue, Gray windows, Green phosphor, Amber, Monochrome,

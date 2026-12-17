@@ -159,6 +159,14 @@ The next things to do, in order.
 - [x] macOS builds back on (2026-12-12): the Mac runner was offline 2026-12-05 to 12-12, so 0.4.11 went out without a
       disk image; the macOS job is on again in `.forgejo/workflows/ci.yml`, and the next release has one
 
+## Done (0.4.18): it looks like its logo, draws less, updates itself
+
+- Drawing: at most once for each picture the monitor shows, and only the rows that changed (a fifth of the processor time it took).
+- Self-update: one quiet line in the dialing directory, `U` to get it; the update check is on, once, for everybody.
+- BadTerm's own screens in the logo's metal and fire, with the burning wordmark over the directory; the windows fit 40-column screens.
+- Sound as CTerm plays it: ANSI music in the right octave and remembering its settings, a mixer for each call, the bell apart, a volume.
+- The file cache as SyncTERM keeps it: names with folders, a pattern that cannot hang, room made when it is full.
+
 ## Done (0.4.12): Color 64's logon readable
 
 Found by nuke (2026-12-09): BadTerm started C64 and C128 sessions in the upper case/graphics set, but Color 64 (7.37 and up)
