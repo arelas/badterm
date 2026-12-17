@@ -200,6 +200,11 @@ impl Look {
     }
 }
 
+/// A stop every 8 columns, as a terminal starts.
+fn default_tab_stops(cols: usize) -> Vec<bool> {
+    (0..cols).map(|x| x % 8 == 0 && x > 0).collect()
+}
+
 /// The height of a screen mode's cells: a VGA's 400 lines hold 25 rows of
 /// 16 or 28 of 14, its 480 hold 30 of 16; 43, 50 and 60 rows are 8x8. As
 /// SyncTERM's modes have them, and as BadTerm draws them.
@@ -308,6 +313,8 @@ pub struct Screen {
     /// CTerm's forced last column flag (`CSI = 5 h`, RIPscrip): VT wrap
     /// whatever the BBS says later, until the call ends.
     pub wrap_forced: bool,
+    /// The tab stops, a column each: every 8 until the BBS sets its own.
+    tab_stops: Vec<bool>,
     /// Attributes applied to newly written glyphs (`ch` is unused).
     pub pen: Cell,
     saved: Option<SavedCursor>,
@@ -345,6 +352,7 @@ impl Screen {
             wrap: Wrap::Immediate,
             base_wrap: Wrap::Immediate,
             wrap_forced: false,
+            tab_stops: default_tab_stops(cols),
             pen: Cell::default(),
             saved: None,
             scroll_top: 0,
@@ -407,6 +415,7 @@ impl Screen {
         self.scroll_bottom = self.rows - 1;
         self.autowrap = true;
         self.origin = false;
+        self.tab_stops = default_tab_stops(self.cols);
         self.wrap = if self.wrap_forced { Wrap::Vt } else { self.base_wrap };
         self.cursor_visible = true;
         self.ice_colors = self.base_ice;
@@ -435,6 +444,12 @@ impl Screen {
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
         self.pending_wrap = false;
+        // New columns get a stop every 8, as a terminal starts.
+        let old = self.tab_stops.len();
+        self.tab_stops.resize(cols, false);
+        for x in old..cols {
+            self.tab_stops[x] = x % 8 == 0;
+        }
     }
 
     /// The cell used when erasing: a space in the current colors (ANSI.SYS
@@ -525,15 +540,64 @@ impl Screen {
         self.x = self.x.saturating_sub(1);
     }
 
+    /// To the next tab stop, or the last column (where Synchronet counts a
+    /// tab past the last stop to go).
     pub fn tab(&mut self) {
         self.settle();
-        self.x = ((self.x / 8 + 1) * 8).min(self.cols - 1);
+        self.x = (self.x + 1..self.cols).find(|&x| self.tab_stops[x]).unwrap_or(self.cols - 1);
     }
 
+    /// Back `n` tab stops (CBT), to the first column at most.
     pub fn back_tab(&mut self, n: usize) {
         self.settle();
-        for _ in 0..n {
-            self.x = self.x.saturating_sub(1) / 8 * 8;
+        for _ in 0..n.min(self.cols) {
+            self.x = (0..self.x).rev().find(|&x| self.tab_stops[x]).unwrap_or(0);
+        }
+    }
+
+    /// HTS (`ESC H`): a tab stop at the cursor.
+    pub fn set_tab_stop(&mut self) {
+        let x = self.x;
+        self.tab_stops[x] = true;
+    }
+
+    /// TBC (`CSI g`): the tab stop at the cursor goes, or all of them; and
+    /// TSR (`CSI Pn SP d`) takes one away by its column.
+    pub fn clear_tab_stops(&mut self, all: bool) {
+        if all {
+            self.tab_stops.fill(false);
+        } else {
+            let x = self.x;
+            self.tab_stops[x] = false;
+        }
+    }
+
+    pub fn remove_tab_stop(&mut self, x: usize) {
+        if let Some(stop) = self.tab_stops.get_mut(x) {
+            *stop = false;
+        }
+    }
+
+    /// The columns with tab stops, from 1, for DECTABSR.
+    pub fn tab_stop_columns(&self) -> Vec<usize> {
+        (0..self.cols).filter(|&x| self.tab_stops[x]).map(|x| x + 1).collect()
+    }
+
+    /// SL and SR (`CSI Pn SP @`, `CSI Pn SP A`): the scrolling region's rows
+    /// move `n` columns left (or right), blanks coming in.
+    pub fn scroll_sideways(&mut self, n: usize, left: bool) {
+        let blank = self.blank();
+        let n = n.min(self.cols);
+        for y in self.scroll_top..=self.scroll_bottom {
+            let row = &mut self.cells[y * self.cols..(y + 1) * self.cols];
+            if left {
+                row.rotate_left(n);
+                let cols = row.len();
+                row[cols - n..].fill(blank);
+            } else {
+                row.rotate_right(n);
+                row[..n].fill(blank);
+            }
         }
     }
 

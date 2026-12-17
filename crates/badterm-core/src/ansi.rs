@@ -241,6 +241,8 @@ pub struct Terminal {
     held: Vec<u8>,
     /// What Avatar's repeats may still show of the one being shown.
     avatar_budget: Option<usize>,
+    /// DEC modes kept by `CSI ? s`; None until one comes (and after a reset).
+    saved_modes: Option<Vec<(u32, bool)>>,
     /// The glyph just shown, and whether it is a wide one, for REP (`CSI n
     /// b`); a control or a sequence in between forgets it, as in CTerm.
     last_glyph: Option<(u8, bool)>,
@@ -298,6 +300,7 @@ impl Terminal {
             line_start: true,
             held: Vec::new(),
             avatar_budget: None,
+            saved_modes: None,
             last_glyph: None,
             string_cut: false,
             font_result: 99,
@@ -939,8 +942,10 @@ impl Terminal {
                 self.music_asked = None;
                 self.font_result = 99;
                 self.sixel_display_mode = false;
+                self.saved_modes = None;
             }
             b'D' => self.screen.line_feed(),
+            b'H' => self.screen.set_tab_stop(),
             b'E' => {
                 self.screen.carriage_return();
                 self.screen.line_feed();
@@ -1151,6 +1156,21 @@ impl Terminal {
                 }
                 return;
             }
+            // SL, SR: the region's rows sideways; TSR: a tab stop removed.
+            if self.intermediate == b' ' && self.private == 0 && matches!(b, b'@' | b'A' | b'd') {
+                let n = self.p(0, 1) as usize;
+                match b {
+                    b'd' => self.screen.remove_tab_stop(n - 1),
+                    _ => self.screen.scroll_sideways(n, b == b'@'),
+                }
+                return;
+            }
+            // DECTABSR (`CSI 2 $ w`): where the tab stops are.
+            if self.intermediate == b'$' && b == b'w' && self.private == 0 && self.params.first() == Some(&2) {
+                let stops: Vec<String> = self.screen.tab_stop_columns().iter().map(|x| x.to_string()).collect();
+                let reply = format!("\x1bP2$u{}\x1b\\", stops.join("/"));
+                return self.replies.extend_from_slice(reply.as_bytes());
+            }
             // CTerm's own modes, asked after (`CSI = Ps $ p`).
             if self.intermediate == b'$' && b == b'p' && self.private == b'=' {
                 let mode = self.params.first().copied().unwrap_or(0);
@@ -1167,6 +1187,12 @@ impl Terminal {
         }
         match self.private {
             0 => {}
+            // CTSMS and CTRMS (`CSI ? Ps s`, `CSI ? Ps u`): DEC modes saved and
+            // put back. `CSI ? u` alone is kitty's question, until a `CSI ? s`.
+            b'?' if b == b's' => return self.save_modes(),
+            b'?' if b == b'u' && (!self.params.is_empty() || self.saved_modes.is_some()) => {
+                return self.restore_modes();
+            }
             // The kitty keyboard protocol.
             which if b == b'u' => {
                 let reply = self.keys.kitty_request(which, &self.params);
@@ -1271,6 +1297,21 @@ impl Terminal {
             b'T' => s.scroll_down(n),
             b'X' => s.erase_chars(n),
             b'Z' => s.back_tab(n),
+            // CHT: on `n` tab stops.
+            b'I' => {
+                for _ in 0..n.min(s.cols()) {
+                    s.tab();
+                }
+            }
+            // HPB, VPB: back along the row, up the screen.
+            b'j' => s.move_by(-(n as isize), 0),
+            b'k' => s.move_by(0, -(n as isize)),
+            // TBC: the stop at the cursor (0), or all (3).
+            b'g' => match self.params.first().copied().unwrap_or(0) {
+                0 => s.clear_tab_stops(false),
+                3 | 5 => s.clear_tab_stops(true),
+                _ => {}
+            },
             // REP: the glyph just shown, n more times (no more than fill the
             // screen). Curses programs use it for lines and runs when told
             // the terminal is "ansi", BadTerm's own name.
@@ -1390,35 +1431,88 @@ impl Terminal {
         self.replies.extend_from_slice(reply.as_bytes());
     }
 
+    /// The DEC modes CTSMS saves, and whether each is set.
+    fn dec_mode_on(&self, mode: u32) -> Option<bool> {
+        let (s, l) = (&self.screen, &self.screen.look);
+        Some(match mode {
+            6 => s.origin,
+            7 => s.autowrap,
+            25 => s.cursor_visible,
+            31 => l.bright_font,
+            32 => l.bright_plain,
+            33 => s.ice_colors,
+            34 => l.blink_font,
+            35 => l.blink_steady,
+            80 => self.sixel_display_mode,
+            2004 => self.bracketed_paste,
+            9 | 1000 | 1002 | 1003 | 1006 | 1016 => self.mouse.set_modes().contains(&mode),
+            _ => return None,
+        })
+    }
+
+    /// CTSMS: the modes asked for (all of them, if none is) are kept.
+    fn save_modes(&mut self) {
+        const ALL: [u32; 16] = [6, 7, 25, 31, 32, 33, 34, 35, 80, 2004, 9, 1000, 1002, 1003, 1006, 1016];
+        let modes = if self.params.is_empty() { ALL.to_vec() } else { self.params.clone() };
+        let mut saved = self.saved_modes.take().unwrap_or_default();
+        for mode in modes {
+            if let Some(on) = self.dec_mode_on(mode) {
+                saved.retain(|m| m.0 != mode);
+                saved.push((mode, on));
+            }
+        }
+        self.saved_modes = Some(saved);
+    }
+
+    /// CTRMS: the modes asked for (all that were kept, if none is) as they
+    /// were.
+    fn restore_modes(&mut self) {
+        let saved = self.saved_modes.clone().unwrap_or_default();
+        for (mode, on) in saved {
+            if self.params.is_empty() || self.params.contains(&mode) {
+                if mode == 6 {
+                    self.screen.origin = on;
+                } else {
+                    self.set_dec_mode(mode, on);
+                }
+            }
+        }
+    }
+
     fn dec_mode(&mut self, b: u8) {
         let on = match b {
             b'h' => true,
             b'l' => false,
             _ => return,
         };
-        for &mode in &self.params {
-            if self.mouse.set(mode, on) {
-                continue;
+        for i in 0..self.params.len() {
+            let mode = self.params[i];
+            self.set_dec_mode(mode, on);
+        }
+    }
+
+    fn set_dec_mode(&mut self, mode: u32, on: bool) {
+        if self.mouse.set(mode, on) {
+            return;
+        }
+        match mode {
+            7 => self.screen.autowrap = on,
+            6 => {
+                self.screen.origin = on;
+                self.screen.go_to(0, 0);
             }
-            match mode {
-                7 => self.screen.autowrap = on,
-                6 => {
-                    self.screen.origin = on;
-                    self.screen.go_to(0, 0);
-                }
-                80 => self.sixel_display_mode = on,
-                2004 => self.bracketed_paste = on,
-                25 => self.screen.cursor_visible = on,
-                // CTerm: blink attribute selects bright background (iCE colors).
-                // CTerm: bright and blink select fonts, and need not
-                // brighten or blink.
-                31 => self.screen.look.bright_font = on,
-                32 => self.screen.look.bright_plain = on,
-                33 => self.screen.ice_colors = on,
-                34 => self.screen.look.blink_font = on,
-                35 => self.screen.look.blink_steady = on,
-                _ => log::debug!("unhandled DEC mode {mode} {on}"),
-            }
+            80 => self.sixel_display_mode = on,
+            2004 => self.bracketed_paste = on,
+            25 => self.screen.cursor_visible = on,
+            // CTerm: blink attribute selects bright background (iCE colors).
+            // CTerm: bright and blink select fonts, and need not
+            // brighten or blink.
+            31 => self.screen.look.bright_font = on,
+            32 => self.screen.look.bright_plain = on,
+            33 => self.screen.ice_colors = on,
+            34 => self.screen.look.blink_font = on,
+            35 => self.screen.look.blink_steady = on,
+            _ => log::debug!("unhandled DEC mode {mode} {on}"),
         }
     }
 
@@ -1672,6 +1766,48 @@ mod tests {
         // A reset takes sixel display mode back.
         t.feed(b"\x1b[?80h\x1bc");
         assert!(!t.sixel_display_mode);
+    }
+
+    /// CTSMS and CTRMS, which Synchronet's font test uses; kitty's question
+    /// is the same bytes, and is still answered until a mode is saved.
+    #[test]
+    fn modes_saved_and_put_back() {
+        let mut t = term();
+        t.keys.available = true;
+        t.feed(b"\x1b[?33h\x1b[?s\x1b[?33l\x1b[?u");
+        assert!(t.screen.ice_colors);
+        assert!(t.take_replies().is_empty(), "not typed at the BBS");
+        t.feed(b"\x1b[?7l\x1b[?7s\x1b[?7h\x1b[?33l\x1b[?7u");
+        assert!(!t.screen.autowrap && !t.screen.ice_colors);
+        t.feed(b"\x1bc\x1b[?u");
+        assert_eq!(t.take_replies(), b"\x1b[?0u");
+    }
+
+    /// Tab stops set, cleared and reported; and the other moves CTerm 1.332
+    /// promises: CHT, HPB, VPB, and the region sideways.
+    #[test]
+    fn tab_stops_and_more_moves() {
+        let mut t = Terminal::new(40, 5, 0);
+        t.feed(b"\tA\x1b[2I B");
+        assert_eq!(line(&t, 0), format!("{}A{}B", " ".repeat(8), " ".repeat(16)));
+        t.feed(b"\x1b[2$w");
+        assert_eq!(t.take_replies(), b"\x1bP2$u9/17/25/33\x1b\\");
+        // Clear them all, set two of our own.
+        t.feed(b"\x1b[3g\x1b[2;4H\x1bH\x1b[2;30H\x1bH\x1b[2;1H\tX\tY\tZ");
+        assert_eq!(line(&t, 1), format!("   X{}Y{}Z", " ".repeat(25), " ".repeat(9)));
+        t.feed(b"\x1b[4 d\x1b[2$w\x1b[2;30H\x1b[g\x1b[2$w");
+        assert_eq!(t.take_replies(), b"\x1bP2$u30\x1b\\\x1bP2$u\x1b\\");
+        // Back along the row and up; back tab.
+        t.feed(b"\x1b[3;10H\x1b[3j\x1b[2k\x1b[6n");
+        assert_eq!(t.take_replies(), b"\x1b[1;7R");
+        // The rows of the region move sideways.
+        t.feed(b"\x1bc\x1b[4;1Habcdef\x1b[2 @");
+        assert_eq!(line(&t, 3), "cdef");
+        t.feed(b"\x1b[3 A");
+        assert_eq!(line(&t, 3), "   cdef");
+        // A reset puts the stops back every 8.
+        t.feed(b"\x1b[3g\x1bc\t*");
+        assert_eq!(t.screen.row(0)[8].ch, b'*');
     }
 
     /// 28 rows are cells of 14 lines (the VGA's 8x14 font), 50 of 8.
