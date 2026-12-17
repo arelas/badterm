@@ -617,10 +617,11 @@ impl Terminal {
 
     /// Whether what the BBS sent is still being shown: text waiting behind
     /// a tune in the foreground, a sound or a picture being decoded, or an
-    /// IGS or SkyPix pause. [`Terminal::poll`] lets it go in time.
+    /// IGS or SkyPix pause. [`Terminal::poll`] lets it go in time. (An IGS
+    /// color cycle, which may go on for ever, is not counted.)
     pub fn showing(&self) -> bool {
         self.syncterm.hold.is_some()
-            || self.igs.as_ref().is_some_and(|g| g.hold.is_some())
+            || self.igs.as_ref().is_some_and(|g| g.pausing())
             || self.skypix.as_ref().is_some_and(|s| s.hold.is_some())
     }
 
