@@ -1481,6 +1481,13 @@ fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
                     F_GROUP => "none; G in the list shows one group".into(),
                     F_SCRIPT => "a .rhai file, run once connected".into(),
                     F_USER if form.protocol == Protocol::Ssh => "asked when calling".into(),
+                    // (RLogin and SSH log in with the others as they call.)
+                    F_SYSTEM_PASSWORD
+                        if form.protocol == Protocol::Rlogin
+                            || form.protocol == Protocol::Ssh && form.text[F_SSH_USER].value.trim().is_empty() =>
+                    {
+                        format!("a sysop's; {} sends it", crate::hotkeys::label("L"))
+                    }
                     F_SYSTEM_PASSWORD => format!("a sysop's; {} sends it third", crate::hotkeys::label("L")),
                     F_SSH_USER => "SSH's own, where the BBS then asks; empty: the user name".into(),
                     _ => String::new(),
@@ -1701,6 +1708,27 @@ mod tests {
         assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Changed));
         assert_eq!((d.entries[1].cannot_call(), d.entries[1].port), (None, 23));
         assert_eq!(d.entries.len(), 2);
+    }
+
+    /// The system password's note says when Alt-L sends it: third on
+    /// telnet, at once where the protocol has logged in with the others.
+    #[test]
+    fn the_system_passwords_note_follows_the_protocol() {
+        let (mut ui, mut d) = (DialerUi::new(PathBuf::new(), Rc::new(Memory::default())), dir());
+        let mut note = |protocol: Protocol| {
+            key(&mut ui, &mut d, Key::Char('e'));
+            let Mode::Edit(form) = &mut ui.mode else { panic!() };
+            (form.protocol, form.focus) = (protocol, 0);
+            let mut s = Screen::new(COLS, ROWS, 0);
+            ui.draw(&mut s, &d);
+            key(&mut ui, &mut d, Key::Escape);
+            (0..ROWS).map(|y| Screen::row_text(s.row(y))).find(|r| r.contains("a sysop's")).unwrap_or_default()
+        };
+        assert!(note(Protocol::Telnet).contains("sends it third"));
+        for protocol in [Protocol::Rlogin, Protocol::Ssh] {
+            let row = note(protocol);
+            assert!(row.contains("sends it") && !row.contains("third"), "{protocol}: {row}");
+        }
     }
 
     /// An entry can offer the SSH agent's keys; it doesn't unless told.
