@@ -163,10 +163,13 @@ impl App {
         }
         let Some(cell) = self.mouse_cell(false) else { return };
         // Ctrl (Cmd on a Mac) and a click open a web address, also where the
-        // BBS has the mouse.
-        let wants_link =
-            button == MouseButton::Left && if OS == Os::Mac { self.mods.super_key() } else { self.mods.control_key() };
-        let link = wants_link.then(|| self.url_under(cell)).flatten();
+        // BBS has the mouse; a click alone a link the BBS made, as in CTerm.
+        let ctrl = if OS == Os::Mac { self.mods.super_key() } else { self.mods.control_key() };
+        let link = match (button, ctrl) {
+            (MouseButton::Left, true) => self.url_under(cell),
+            (MouseButton::Left, false) if !self.bbs_has_mouse() => self.made_link_under(cell),
+            _ => None,
+        };
         if self.bbs_has_mouse() {
             match link {
                 Some(url) => self.open_link(&url),
@@ -227,10 +230,21 @@ impl App {
         }
     }
 
-    /// The web address under the mouse, if there is one.
+    /// The web address under the mouse, if there is one: a link the BBS
+    /// made, or an address in the text.
     fn url_under(&self, cell: At) -> Option<String> {
+        if let Some(url) = self.made_link_under(cell) {
+            return Some(url);
+        }
         let tab = self.tab()?;
         url_at(&terminal_rows(&tab.session, tab.scroll), cell).map(|(url, ..)| url)
+    }
+
+    /// The address of a link the BBS made (OSC 8) at a cell, if it is one.
+    fn made_link_under(&self, (x, y): At) -> Option<String> {
+        let tab = self.tab()?;
+        let id = terminal_rows(&tab.session, tab.scroll).get(y)?.get(x)?.link;
+        tab.session.term.screen.link(id).filter(|u| crate::selection::can_open(u)).map(str::to_string)
     }
 
     fn open_link(&mut self, url: &str) {
@@ -388,6 +402,17 @@ impl App {
                 self.request_redraw();
             }
             return;
+        }
+        // Where a link the BBS made goes, in the status bar while the mouse
+        // is on it.
+        let link = self.mouse_cell(false).and_then(|c| self.made_link_under(c));
+        let hover = link.map(|url| {
+            let key = if OS == Os::Mac { "Cmd-click" } else { "Ctrl-click" };
+            format!("{url} \u{2502} {} opens it", if self.bbs_has_mouse() { key } else { "A click" })
+        });
+        if hover != self.hover {
+            self.hover = hover;
+            self.request_redraw();
         }
         // Movement, for a BBS that wants it, when it's into another cell
         // (or pixel, if it asked for pixels); with a button held, over the

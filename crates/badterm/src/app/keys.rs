@@ -788,6 +788,18 @@ impl App {
             settings_ui::Action::None => {}
             settings_ui::Action::Changed => self.apply_settings(),
             settings_ui::Action::Close => self.settings_open = false,
+            settings_ui::Action::Report => {
+                let log = crate::logfile::file_in(&self.paths.logs);
+                let msg = match self.clip.set(&self.report(), false) {
+                    Ok(()) => format!(
+                        "A report is on the clipboard: paste it into a message to {}. The whole log is {}.",
+                        crate::logfile::ISSUES,
+                        log.display()
+                    ),
+                    Err(e) => format!("Could not copy the report ({e}). The log is {}.", log.display()),
+                };
+                self.settings_ui.show_message(msg);
+            }
             settings_ui::Action::Import(path) => {
                 let msg = match self.import_theme(&path) {
                     Ok((name, dest)) => format!(

@@ -4,6 +4,7 @@ Name=BadTerm
 GenericName=BBS Client
 Comment=ANSI-BBS telnet and SSH client
 Exec=badterm %u
+StartupNotify=true
 Icon=badterm
 Terminal=false
 Categories=Network;TerminalEmulator;

@@ -14,7 +14,7 @@ use crate::crt::{CrtMode, Curvature, Glow, Scanlines};
 use crate::input::{Key, Mods};
 use badterm_core::modem::FlowControl;
 
-use crate::settings::{Aspect, BellMode, Folders, Music, ScaleMode, Settings};
+use crate::settings::{Aspect, BellMode, Folders, Music, RightClick, ScaleMode, Settings};
 
 pub const COLS: usize = 80;
 pub const ROWS: usize = 25;
@@ -30,9 +30,11 @@ pub enum Action {
     Import(PathBuf),
     /// Save the current colors as a theme with this name.
     Export(String),
+    /// Put a report for a bug on the clipboard.
+    Report,
 }
 
-const ITEMS: [&str; 33] = [
+const ITEMS: [&str; 36] = [
     "Phosphor mode",
     "Scanlines",
     "Character cells",
@@ -66,6 +68,9 @@ const ITEMS: [&str; 33] = [
     "New entries' screen",
     "BadTerm's screens",
     "Volume",
+    "Blinking",
+    "Right mouse button",
+    "Copy a report",
 ];
 const I_CRT: usize = 0;
 const I_SCANLINES: usize = 1;
@@ -97,21 +102,25 @@ const I_ENTRY_FONT: usize = 29;
 const I_ENTRY_SCREEN: usize = 30;
 const I_ART: usize = 31;
 const I_VOLUME: usize = 32;
+const I_BLINKING: usize = 33;
+const I_RIGHT_CLICK: usize = 34;
+const I_REPORT: usize = 35;
 /// Items typed in, like the folders: Enter opens a prompt.
 const TEXT_ITEMS: [usize; 3] = [I_PORT, I_INIT, I_DIAL];
 /// Items that open something rather than having a value.
-const ACTIONS: [usize; 5] = [I_MACROS, I_HOTKEYS, I_COLORS, I_IMPORT, I_EXPORT];
+const ACTIONS: [usize; 6] = [I_MACROS, I_HOTKEYS, I_COLORS, I_IMPORT, I_EXPORT, I_REPORT];
 
 /// The tabs, and the items on each.
-const TABS: [(&str, &[usize]); 5] = [
+const TABS: [(&str, &[usize]); 6] = [
     ("Display", &[I_CRT, I_GLOW, I_SCANLINES, I_CURVATURE, I_NINE_DOT, I_ASPECT, I_SCALING, I_BEZEL]),
     (
         "General",
-        &[I_SPLASH, I_MUSIC, I_VOLUME, I_BELL, I_REDIAL, I_UPDATES, I_ENTRY_FONT, I_ENTRY_SCREEN, I_MACROS, I_HOTKEYS],
+        &[I_SPLASH, I_MUSIC, I_VOLUME, I_BELL, I_BLINKING, I_REDIAL, I_UPDATES, I_ENTRY_FONT, I_ENTRY_SCREEN, I_REPORT],
     ),
     ("Folders", &[I_FOLDER, I_FOLDER + 1, I_FOLDER + 2, I_FOLDER + 3, I_FOLDER + 4]),
     ("Colors", &[I_SCHEME, I_ART, I_COLORS, I_IMPORT, I_EXPORT]),
     ("Modem", &[I_PORT, I_SPEED, I_FLOW, I_INIT, I_DIAL]),
+    ("Keys", &[I_MACROS, I_HOTKEYS, I_RIGHT_CLICK]),
 ];
 
 fn is_folder(item: usize) -> bool {
@@ -173,7 +182,7 @@ enum Mode {
 pub struct SettingsUi {
     tab: usize,
     /// The item chosen on each tab (its position there).
-    item_on: [usize; 5],
+    item_on: [usize; TABS.len()],
     /// The item chosen (its number), as `item_on` gives it.
     item: usize,
     part: usize,
@@ -511,6 +520,7 @@ impl SettingsUi {
                 self.mode = Mode::Macros(MacroEditor::new(&settings.macros));
             }
             Key::Enter if self.item == I_HOTKEYS => self.mode = Mode::Hotkeys(0, false),
+            Key::Enter if self.item == I_REPORT => return Action::Report,
             Key::Enter if self.item == I_IMPORT => {
                 // Theme files usually come from the website, so: the downloads.
                 let (downloads, _) = self.folder(I_FOLDER + Folders::DOWNLOADS, settings);
@@ -604,6 +614,13 @@ impl SettingsUi {
             }
             I_REDIAL => s.redial = !s.redial,
             I_SPLASH => s.splash = !s.splash,
+            I_BLINKING => s.blinking = !s.blinking,
+            I_RIGHT_CLICK => {
+                s.right_click = match s.right_click {
+                    RightClick::Paste => RightClick::Nothing,
+                    RightClick::Nothing => RightClick::Paste,
+                }
+            }
             I_VOLUME => {
                 let v = s.volume / 10;
                 s.volume = 10 * if back { v.saturating_sub(1) } else { (v + 1).min(10) };
@@ -771,6 +788,9 @@ impl SettingsUi {
             (I_ENTRY_FONT | I_ENTRY_SCREEN, ..) => "For entries added from now on; each can change its own".to_string(),
             (I_HOTKEYS, ..) => format!("Which {HOTKEY} key does what"),
             (I_BELL, ..) => "Ctrl-G from the BBS; an entry in the directory can have its own".to_string(),
+            (I_BLINKING, ..) => "Steady: no blinking text, and a cursor that stays".to_string(),
+            (I_RIGHT_CLICK, ..) => "Over a BBS's screen; on BadTerm's own it goes back".to_string(),
+            (I_REPORT, ..) => "Version, system and the log's last lines, to send with a bug".to_string(),
             (I_PORT, ..) => "Enter to type it; \u{2190}\u{2192} step through the ports found".to_string(),
             (I_SPEED, ..) => "Between the computer and the modem, not the call's speed".to_string(),
             (I_FLOW, ..) => "RTS/CTS for almost every modem".to_string(),
@@ -824,6 +844,12 @@ impl SettingsUi {
             }
             .into(),
             I_REDIAL => if s.redial { "On" } else { "Off" }.into(),
+            I_BLINKING => if s.blinking { "On" } else { "Steady" }.into(),
+            I_RIGHT_CLICK => match s.right_click {
+                RightClick::Paste => "Pastes",
+                RightClick::Nothing => "Nothing",
+            }
+            .into(),
             I_BELL => s.bell.name().into(),
             I_PORT if s.modem.device.is_empty() => "None chosen".into(),
             I_PORT => s.modem.device.clone(),
@@ -904,6 +930,8 @@ mod tests {
         ui.open(Vec::new(), Vec::new(), vec![PathBuf::from("/default"); 5]);
         let mut s = Settings::default();
         // Shift-Tab goes back, round to the last tab.
+        ui.handle_key(Key::Tab, Mods { shift: true, ..Mods::default() }, &mut s);
+        assert_eq!((ui.tab, ui.item), (5, I_MACROS));
         ui.handle_key(Key::Tab, Mods { shift: true, ..Mods::default() }, &mut s);
         assert_eq!((ui.tab, ui.item), (4, I_PORT));
         // The modem: a speed to step through, a port to type.
@@ -1013,6 +1041,29 @@ mod tests {
         assert_eq!(ui.handle_key_test(Key::Char('x'), &mut s), Action::None);
         assert_eq!(ui.handle_key_test(Key::Escape, &mut s), Action::Close);
         theme::set_current(Theme::default());
+    }
+
+    /// Blinking beside the bell; a report to send; the right button with the
+    /// keys.
+    #[test]
+    fn blinking_the_report_and_the_right_button() {
+        let mut ui = SettingsUi::default();
+        let mut s = Settings::default();
+        ui.select(1, TABS[1].1.iter().position(|&i| i == I_BLINKING).unwrap());
+        assert_eq!(ui.handle_key_test(Key::Right, &mut s), Action::Changed);
+        assert!(!s.blinking);
+        ui.handle_key_test(Key::End, &mut s);
+        assert_eq!((ui.item, ui.handle_key_test(Key::Enter, &mut s)), (I_REPORT, Action::Report));
+        ui.handle_key(Key::Tab, Mods { shift: true, ..Mods::default() }, &mut s);
+        ui.handle_key(Key::Tab, Mods { shift: true, ..Mods::default() }, &mut s);
+        ui.handle_key_test(Key::End, &mut s);
+        assert_eq!(ui.handle_key_test(Key::Right, &mut s), Action::Changed);
+        assert_eq!(s.right_click, RightClick::Nothing);
+        let mut screen = Screen::new(COLS, ROWS, 0);
+        ui.draw(&mut screen, &s, None, None);
+        let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(screen.row(y))).collect();
+        assert!(rows.iter().any(|r| r.contains("Right mouse button") && r.contains("Nothing")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains(" Keys ") && r.contains(" Modem ")), "{rows:#?}");
     }
 
     #[test]

@@ -19,15 +19,28 @@ pub fn attach() -> bool {
 }
 
 /// Report a fatal error on stderr, and in a message box when there is no
-/// console to show it (Windows, started from Explorer).
+/// console to show it (Windows, started from Explorer; a Mac's app, started
+/// from Finder).
 pub fn report_error(msg: &str, has_console: bool) {
     eprintln!("badterm: {msg}");
     #[cfg(windows)]
     if !has_console {
         message_box(msg);
     }
+    #[cfg(target_os = "macos")]
+    if !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        alert(msg);
+    }
     #[cfg(not(windows))]
     let _ = has_console;
+}
+
+/// A Mac's alert, by AppleScript: there is no window to put one on.
+#[cfg(target_os = "macos")]
+fn alert(msg: &str) {
+    let quoted = format!("\"{}\"", msg.replace('\\', "\\\\").replace('"', "\\\""));
+    let script = format!("display alert \"BadTerm\" message {quoted} as critical");
+    let _ = std::process::Command::new("osascript").args(["-e", &script]).status();
 }
 
 #[cfg(windows)]

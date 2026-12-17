@@ -503,17 +503,15 @@ impl App {
             tab.attention = true;
         }
         let now = Instant::now();
-        if self.last_bell.is_some_and(|t| now.duration_since(t) < BELL_GAP) {
-            return;
-        }
-        self.last_bell = Some(now);
         let mode = self.bell_mode(t);
-        if mode == BellMode::System {
-            crate::sound::system_bell();
-        } else if mode.sound() {
-            self.player.bell();
+        if due(&mut self.last_bell, now, BELL_GAP) {
+            if mode == BellMode::System {
+                crate::sound::system_bell();
+            } else if mode.sound() {
+                self.player.bell();
+            }
         }
-        if mode.visual() && on_screen {
+        if mode.visual() && on_screen && due(&mut self.last_flash, now, FLASH_GAP) {
             self.flash_until = Some(now + FLASH);
             self.request_redraw();
         }
@@ -697,4 +695,14 @@ fn cache_folder(entry: &Entry) -> String {
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
         .collect();
     name.trim_start_matches('.').to_string()
+}
+
+/// Whether something that happens at most once in `gap` may happen `now`;
+/// if so, it is noted as having happened.
+pub(super) fn due(last: &mut Option<Instant>, now: Instant, gap: Duration) -> bool {
+    let ready = last.is_none_or(|t| now.duration_since(t) >= gap);
+    if ready {
+        *last = Some(now);
+    }
+    ready
 }

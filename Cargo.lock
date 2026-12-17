@@ -458,6 +458,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "badterm-core",
+ "chrono",
  "cpal",
  "directories",
  "env_logger",

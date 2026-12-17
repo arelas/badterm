@@ -44,6 +44,7 @@ fn paths(home: &std::path::Path) -> Paths {
         scripts: at("scripts"),
         update: at("update"),
         fonts: at("fonts"),
+        logs: at("logs"),
     }
 }
 
@@ -270,8 +271,7 @@ fn a_paste_goes_where_the_cursor_is() {
     s.key(ModifiersState::SHIFT, named(NamedKey::Insert, KeyCode::Insert));
     assert_eq!(s.heard(), b"");
     s.key(NONE, named(NamedKey::Enter, KeyCode::Enter));
-    let saved: Vec<_> =
-        std::fs::read_dir(s.home.join("downloads")).unwrap().flatten().map(|f| f.file_name()).collect();
+    let saved: Vec<_> = std::fs::read_dir(s.home.join("downloads")).unwrap().flatten().map(|f| f.file_name()).collect();
     assert_eq!(saved, ["my.ansmy.ansmy.ans"]);
     // Ctrl-V is the BBS's at its own screen.
     s.key(ModifiersState::CONTROL, ch('v'));
@@ -528,4 +528,66 @@ fn the_close_button_asks_in_a_call() {
     s.app.close_window();
     s.key(NONE, ch('y'));
     assert!(s.app.quit);
+}
+
+/// However many bells a BBS sends, the screen flashes at most twice a second.
+#[test]
+fn twenty_bells_a_second_flash_twice() {
+    let start = Instant::now();
+    let mut last = None;
+    let at = |i: u64| start + Duration::from_millis(50 * i);
+    assert_eq!((0..20).filter(|&i| call::due(&mut last, at(i), FLASH_GAP)).count(), 2);
+    assert!(BELL_GAP < FLASH_GAP);
+}
+
+/// The first window is as big to the eye on a Mac or a 4K screen as on any
+/// other, and fits a small laptop's.
+#[test]
+fn the_first_window_fits_the_monitor() {
+    let size = |monitor| match first_size((640, 416), monitor) {
+        winit::dpi::Size::Logical(s) => (s.width, s.height),
+        winit::dpi::Size::Physical(s) => (f64::from(s.width), f64::from(s.height)),
+    };
+    assert_eq!(size(Some(((1366, 768), 1.0))), (640.0, 416.0));
+    assert_eq!(size(Some(((1920, 1080), 1.0))), (1280.0, 832.0));
+    // 4K at 200%: four times the picture in pixels.
+    assert_eq!(size(Some(((3840, 2160), 2.0))), (1280.0, 832.0));
+    // A MacBook's Retina screen: three times.
+    assert_eq!(size(Some(((2880, 1800), 2.0))), (960.0, 624.0));
+    assert_eq!(size(Some(((800, 480), 1.0))), (640.0, 416.0));
+    assert_eq!(size(None), (1280.0, 832.0));
+}
+
+/// A link the BBS made opens with a click, and says where it goes first.
+#[test]
+fn links_the_bbs_made() {
+    let mut s = Seat::new("osc8");
+    s.says("\x1b[2J\x1b[H\x1b]8;;https://example.org/door\x1b\\Visit\x1b]8;;\x1b\\ us");
+    s.point((2, 0));
+    assert!(s.app.hover.as_deref().is_some_and(|h| h.starts_with("https://example.org/door")), "{:?}", s.app.hover);
+    s.click(MouseButton::Left, (2, 0));
+    s.click(MouseButton::Left, (7, 0));
+    assert_eq!(*s.opened.borrow(), ["https://example.org/door"]);
+    s.point((7, 0));
+    assert_eq!(s.app.hover, None);
+    // Where the BBS has the mouse, with Ctrl (Cmd on a Mac).
+    s.says("\x1b[?1000h\x1b[?1006h");
+    s.click(MouseButton::Left, (2, 0));
+    assert_eq!(s.opened.borrow().len(), 1);
+    s.hold(if cfg!(target_os = "macos") { ModifiersState::SUPER } else { ModifiersState::CONTROL });
+    s.click(MouseButton::Left, (2, 0));
+    assert_eq!(s.opened.borrow().len(), 2);
+}
+
+/// A window put flush with a screen's edge opens there again; one on a
+/// monitor that has gone does not.
+#[test]
+fn a_window_at_the_edge_keeps_its_place() {
+    let screen = ((0, 0), (1920, 1080));
+    assert!(title_bar_on((-7, 0), 640, screen));
+    assert!(title_bar_on((1300, 1040), 640, screen));
+    assert!(!title_bar_on((-1900, 40), 640, screen));
+    assert!(!title_bar_on((1850, 40), 640, screen));
+    assert!(!title_bar_on((100, 1070), 640, screen));
+    assert!(title_bar_on((-1900, 40), 640, ((-1920, 0), (1920, 1080))));
 }

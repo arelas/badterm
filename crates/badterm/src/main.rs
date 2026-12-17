@@ -19,6 +19,9 @@ mod hotkeys;
 mod input;
 mod keycodes;
 mod links;
+mod logfile;
+#[cfg(target_os = "macos")]
+mod macos_app;
 #[cfg(target_os = "macos")]
 mod macos_urls;
 mod macros;
@@ -41,10 +44,11 @@ use badterm_core::dialer::{self, Directory, Entry};
 use winit::event_loop::EventLoop;
 
 const USAGE: &str = "\
-Usage: badterm [OPTIONS] [ADDRESS | FILE]
+Usage: badterm [OPTIONS] [ADDRESS [PORT] | FILE]
 
 Connect to ADDRESS (host, host:port, telnet://host:port, raw://host:port or
-ssh://user@host:port). With no address, BadTerm starts unconnected; Alt-D
+ssh://user@host:port), or to a host and a port given as two words. With no
+address, BadTerm starts unconnected; Alt-D
 (Cmd-D on macOS) opens the dialing directory. A FILE (ANSI art) opens in
 the viewer.
 
@@ -54,8 +58,10 @@ Options:
                   EtherTerm .xml, .csv such as the Telnet BBS Guide's, .json or .toml)
   --export FILE   Write the dialing directory to FILE and exit; the format
                   follows the extension (.lst, .csv, .json or .toml)
-  --paths         Print where the directory, captures and downloads are
-                  stored and exit
+  --paths         Print where the directory, captures, downloads and the log
+                  are stored and exit
+  --x11           On Linux, open the window through X11 even on a Wayland
+                  desktop, where files cannot be dropped on it otherwise
   --render IN OUT Draw the ANSI file IN to the PNG image OUT and exit. With:
     --screen        only the final 80x25 screen (for a captured session),
                     not the whole file
@@ -76,6 +82,8 @@ Options:
 enum Command {
     /// Start, calling an address or showing a file.
     Run(Option<Box<Entry>>, Option<PathBuf>),
+    /// The same, with an X11 window.
+    RunX11(Option<Box<Entry>>, Option<PathBuf>),
     Import(PathBuf),
     Export(PathBuf),
     Paths,
@@ -83,8 +91,39 @@ enum Command {
 }
 
 fn parse_args() -> Result<Command, String> {
-    let mut args = std::env::args().skip(1);
+    parse(std::env::args().skip(1))
+}
+
+/// A `file:` address, as a desktop may hand over a file to open: the path.
+fn file_url(arg: &str) -> Option<PathBuf> {
+    let rest = arg.strip_prefix("file://")?;
+    // (file:///x and file://localhost/x are both this computer's.)
+    let path = rest.strip_prefix("localhost").unwrap_or(rest);
+    // (On Windows, file:///C:/x is C:/x.)
+    let path = if cfg!(windows) && path.as_bytes().get(2) == Some(&b':') { &path[1..] } else { path };
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+        match (bytes[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(b)) => {
+                out.push(b);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    let path = PathBuf::from(String::from_utf8(out).ok()?);
+    path.is_absolute().then_some(path)
+}
+
+fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut cmd = Command::Run(None, None);
+    let mut x11 = false;
     // The --render options may come before or after it.
     let mut render = viewer::RenderOptions::default();
     let mut render_files = None;
@@ -101,6 +140,7 @@ fn parse_args() -> Result<Command, String> {
             "--import" => cmd = Command::Import(args.next().ok_or("--import needs a file")?.into()),
             "--export" => cmd = Command::Export(args.next().ok_or("--export needs a file")?.into()),
             "--paths" => cmd = Command::Paths,
+            "--x11" => x11 = true,
             "--render" => {
                 let input = args.next().ok_or("--render needs an input and an output file")?;
                 let output = args.next().ok_or("--render needs an output file")?;
@@ -159,23 +199,33 @@ fn parse_args() -> Result<Command, String> {
                 }
             }
             a if a.starts_with('-') => return Err(format!("unknown option {a}")),
+            // A port after a host, as telnet and PuTTY take it.
+            a if matches!(cmd, Command::Run(Some(_), None)) => match (&mut cmd, a.parse::<u16>()) {
+                (Command::Run(Some(entry), _), Ok(port @ 1..)) => entry.port = port,
+                _ => return Err(format!("one address at a time (and then a port): {a}")),
+            },
             // An art file to view, or an address to call.
             a if std::path::Path::new(a).is_file() => cmd = Command::Run(None, Some(PathBuf::from(a))),
+            a if a.starts_with("file:") => match file_url(a).filter(|p| p.is_file()) {
+                Some(path) => cmd = Command::Run(None, Some(path)),
+                None => return Err(format!("no such file: {a}")),
+            },
             a => {
                 let entry = Entry::from_address(a).ok_or_else(|| format!("not a valid address: {a}"))?;
                 cmd = Command::Run(Some(Box::new(entry)), None);
             }
         }
     }
-    Ok(match render_files {
-        Some((input, output)) => Command::Render(input, output, render),
-        None => cmd,
+    Ok(match (render_files, cmd) {
+        (Some((input, output)), _) => Command::Render(input, output, render),
+        (None, Command::Run(entry, file)) if x11 => Command::RunX11(entry, file),
+        (None, cmd) => cmd,
     })
 }
 
 fn main() -> ExitCode {
     let has_console = console::attach();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let stderr = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).build();
     let cmd = match parse_args() {
         Ok(c) => c,
         Err(e) => {
@@ -184,6 +234,18 @@ fn main() -> ExitCode {
         }
     };
     let paths = app::Paths::new();
+    // The window keeps a log a user can find, and says where it is if it
+    // crashes; the command line writes to the terminal it was run in.
+    if let Command::Run(..) | Command::RunX11(..) = cmd {
+        logfile::Logger::new(&paths.logs, stderr).install();
+        logfile::on_panic(paths.logs.clone(), has_console);
+        log::info!("BadTerm {} on {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
+    } else {
+        let level = stderr.filter();
+        if log::set_boxed_logger(Box::new(stderr)).is_ok() {
+            log::set_max_level(level);
+        }
+    }
     let result = match cmd {
         Command::Paths => {
             println!("Dialing directory: {}", paths.directory.display());
@@ -196,6 +258,7 @@ fn main() -> ExitCode {
             println!("BBS file cache:    {}", paths.bbs_cache.display());
             println!("Scripts:           {}", paths.scripts.display());
             println!("Fonts:             {}", paths.fonts.display());
+            println!("Log:               {}", logfile::file_in(&paths.logs).display());
             Ok(())
         }
         Command::Import(file) => app::import_into_directory(&paths, &file).map(|(added, total)| {
@@ -207,7 +270,8 @@ fn main() -> ExitCode {
         Command::Render(input, output, opts) => {
             viewer::render_file(&input, &output, opts).map(|(w, h)| println!("Wrote {} ({w}x{h})", output.display()))
         }
-        Command::Run(startup, view) => run(paths, startup.map(|e| *e), view),
+        Command::Run(startup, view) => run(paths, startup.map(|e| *e), view, false),
+        Command::RunX11(startup, view) => run(paths, startup.map(|e| *e), view, true),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -218,8 +282,17 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(paths: app::Paths, startup: Option<Entry>, view: Option<PathBuf>) -> anyhow::Result<()> {
-    let event_loop = EventLoop::<app::UserEvent>::with_user_event().build()?;
+fn run(paths: app::Paths, startup: Option<Entry>, view: Option<PathBuf>, x11: bool) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    macos_app::keys_repeat_when_held();
+    let mut builder = EventLoop::<app::UserEvent>::with_user_event();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if x11 {
+        winit::platform::x11::EventLoopBuilderExtX11::with_x11(&mut builder);
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let _ = x11;
+    let event_loop = builder.build()?;
     #[cfg(target_os = "macos")]
     {
         let proxy = event_loop.create_proxy();
@@ -230,5 +303,40 @@ fn run(paths: app::Paths, startup: Option<Entry>, view: Option<PathBuf>) -> anyh
     }
     let mut app = app::App::new(app::Proxy::Loop(event_loop.create_proxy()), paths, startup, view);
     event_loop.run_app(&mut app)?;
-    Ok(())
+    // (A window that could not be opened ends the loop at once.)
+    app.failure().map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(args: &[&str]) -> Result<Command, String> {
+        parse(args.iter().map(|a| a.to_string()))
+    }
+
+    /// A host and a port as two words, as telnet and PuTTY take them.
+    #[test]
+    fn a_host_and_a_port() {
+        let Ok(Command::Run(Some(e), None)) = parsed(&["bbs.example.org", "2323"]) else { panic!() };
+        assert_eq!((e.host.as_str(), e.port), ("bbs.example.org", 2323));
+        assert!(parsed(&["bbs.example.org", "0"]).is_err());
+        assert!(parsed(&["bbs.example.org", "other.example.org"]).is_err());
+        assert!(matches!(parsed(&["--x11", "bbs.example.org"]), Ok(Command::RunX11(Some(_), None))));
+    }
+
+    /// A file a desktop hands over as an address.
+    #[test]
+    fn a_file_by_its_address() {
+        let dir = std::env::temp_dir().join(format!("badterm args {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a b.ans");
+        std::fs::write(&file, "x").unwrap();
+        let url = format!("file://{}", file.display().to_string().replace(' ', "%20"));
+        let Ok(Command::Run(None, Some(path))) = parsed(&[&url]) else { panic!("{url}") };
+        assert_eq!(path, file);
+        assert_eq!(file_url("file://localhost/tmp/x%41"), Some(PathBuf::from("/tmp/xA")));
+        assert!(parsed(&["file:///no/such/file.ans"]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

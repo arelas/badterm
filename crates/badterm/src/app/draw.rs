@@ -75,6 +75,7 @@ impl App {
                 notice.unwrap_or_else(|| format!("{} Dialing directory  {} Help  {} Exit", hk("D"), hk("Z"), hk("X")));
             return ui::text(s, 0, 0, cols, &format!(" Not connected \u{2502} {help}"), fg, bg);
         };
+        let notice = notice.or_else(|| self.hover.clone());
         let (line, alt) = call_status(tab, notice, self.tabs.len());
         // With more than one call, a chip for each comes first.
         let mut x = 0;
@@ -305,7 +306,9 @@ impl App {
             Self::font_for(text_rows)
         };
         self.renderer.set_layout(base, cell_w, cols, frame.rows.len());
-        self.renderer.draw(&frame, (self.tick / 2).is_multiple_of(2), self.tick.is_multiple_of(2));
+        // Steady: what blinks stays on.
+        let steady = !self.settings.blinking;
+        self.renderer.draw(&frame, steady || (self.tick / 2).is_multiple_of(2), steady || self.tick.is_multiple_of(2));
         if self.flash_until.is_some() {
             self.renderer.flash(text_rows);
         }
