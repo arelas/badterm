@@ -622,21 +622,37 @@ jobs:
           [ "$fail" -eq 0 ] || exit 1
           (cd dist/release && sha256sum * > SHA256SUMS && cat SHA256SUMS)
 
+      # The release's own section of CHANGELOG.md (packaging/notes.py), and
+      # a line when there is no disk image.
+      - name: Release notes
+        id: notes
+        env:
+          MACOS_RESULT: ${{ needs.macos.result }}
+        run: |
+          set -e
+          python3 -I packaging/notes.py "$GITHUB_REF_NAME" > dist/notes.md
+          if [ "$MACOS_RESULT" != success ]; then
+            printf '\n\nNo macOS package in this release - the macOS build machine is offline. On a Mac, stay on the last release that has one until the next.\n' >> dist/notes.md
+          fi
+          cat dist/notes.md
+          { echo 'text<<BADTERM_NOTES_END'; cat dist/notes.md; echo; echo 'BADTERM_NOTES_END'; } >> "$GITHUB_OUTPUT"
+
       # No `token:`, as in ipscanner: Forgejo Actions injects a
       # repository-scoped token that the action picks up itself.
       #
-      # prerelease: pre-1.0.
+      # prerelease: a test version only (1.1.0-rc1). Up to 0.4.18 every
+      # release was one; from 1.0 BadTerm offers a 1.x user only the others.
       - name: Create Forgejo release
         uses: actions/forgejo-release@v2.6.2
         with:
           direction: upload
           tag: ${{ github.ref_name }}
           release-dir: dist/release
-          prerelease: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           repo: ${{ github.repository }}
           sha: ${{ github.sha }}
           release-notes-assistant: ''
-          release-notes: ${{ needs.macos.result != 'success' && 'No macOS package in this release - the macOS build machine is offline. On a Mac, stay on the last release that has one until the next.' || '' }}
+          release-notes: ${{ steps.notes.outputs.text }}
 
       # A copy of the release on GitHub, github.com/arelas/badterm, which is a
       # push mirror of this repository (Forgejo's Settings, Mirror settings):

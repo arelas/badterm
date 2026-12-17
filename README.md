@@ -16,7 +16,8 @@ BadTerm draws its own text-mode screen using real CP437 bitmap fonts, so ANSI
 art renders pixel-for-pixel as it did on a VGA card. It doesn't depend on the
 fonts and colors of a host terminal.
 
-> **Status:** 0.3, in daily use. Telnet, telnet over TLS, SSH, RLogin, raw
+> **Status:** 1.0, in daily use. What changed in each release is in
+> [CHANGELOG.md](CHANGELOG.md). Telnet, telnet over TLS, SSH, RLogin, raw
 > TCP and modem connections; ZMODEM, YMODEM, XMODEM and Kermit transfers;
 > ANSI-BBS (as SyncTERM's CTerm, with its fonts, sixel, pictures, sound and
 > the mouse), Avatar, RIPscrip, PETSCII, ATASCII, Viewdata, BBC Mode 7, IGS

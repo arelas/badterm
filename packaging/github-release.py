@@ -4,7 +4,7 @@
 That repository is a push mirror of git.badcluster.dev/arelas/badterm, where
 BadTerm is developed, built and released. The mirror carries the code and
 tags; this carries each release's files: a GitHub release for the same tag,
-marked prerelease as ours are, with the same files.
+a test one (prerelease) as ours are, with the same files and notes.
 
     GH_RELEASE_TOKEN=... python3 -I packaging/github-release.py TAG SHA DIR
     GH_RELEASE_TOKEN=... python3 -I packaging/github-release.py --from-forgejo TAG
@@ -92,7 +92,15 @@ def copy(tag, sha, folder, token, repo):
     if status == 404:
         wait_for(sha, token, repo)
         version = tag.lstrip("v")
-        body = (
+        here = os.path.dirname(os.path.abspath(__file__))
+        sys.path.insert(0, here)
+        import notes
+        try:
+            with open(os.path.join(here, "..", "CHANGELOG.md"), encoding="utf-8") as f:
+                told = notes.notes(version, f.read())
+        except FileNotFoundError:
+            told = ""
+        body = (told + "\n\n---\n\n" if told else "") + (
             f"BadTerm {version}, built and released at "
             f"https://git.badcluster.dev/arelas/badterm/releases/tag/{tag} (this is a copy).\n\n"
             "Downloads and how to install: https://badterm.com/#download. "
@@ -102,7 +110,7 @@ def copy(tag, sha, folder, token, repo):
             body += ("\n\nNo macOS package in this release - the macOS build machine is offline. "
                      "On a Mac, stay on the last release that has one until the next.")
         new = {"tag_name": tag, "target_commitish": sha, "name": f"BadTerm {version}", "body": body,
-               "prerelease": True, "draft": False}
+               "prerelease": "-" in version, "draft": False}
         status, rel = call("POST", f"{API}/repos/{repo}/releases", token, json.dumps(new).encode())
         if status != 201:
             fail(f"creating the release {tag}", status, rel)

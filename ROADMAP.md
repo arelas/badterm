@@ -160,6 +160,21 @@ The next things to do, in order.
 - [x] macOS builds back on (2026-12-12): the Mac runner was offline 2026-12-05 to 12-12, so 0.4.11 went out without a
       disk image; the macOS job is on again in `.forgejo/workflows/ci.yml`, and the next release has one
 
+## Done (1.0): as the others do it
+
+An audit of every feature against SyncTERM, the other BBS terminals and the
+desktop found 223 things to set right, 30 of them musts. Every must was
+fixed and shown failing without its fix; the rest as far as each could go.
+The whole list is in [CHANGELOG.md](CHANGELOG.md). Left for later:
+
+- [ ] RIPterm's stock icons and 8x8 font, and shipping Borland's `.CHR` fonts
+- [ ] The RIP text window's right edge and its 7x8, 8x14 and 16x14 sizes
+- [ ] Sixel's cursor after a picture with only a raster size
+- [ ] Teletext's 12x20 cells; C64 and Atari ROM fonts of their own
+- [ ] A signed update for Linux; Intel Mac and Linux on ARM builds
+- [ ] Flathub's app ID, and `ssh://` and `telnet://` links opening BadTerm
+- [ ] A screen reader
+
 ## Done (0.4.18): it looks like its logo, draws less, updates itself
 
 - Drawing: at most once for each picture the monitor shows, and only the rows that changed (a fifth of the processor time it took).
