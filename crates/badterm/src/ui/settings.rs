@@ -1109,10 +1109,10 @@ mod tests {
             screen.row(y).iter().map(|c| badterm_core::cp437::to_unicode(c.ch)).collect()
         };
         let mut screen = Screen::new(COLS, ROWS, 0);
-        for tab in 0..TABS.len() {
+        for (tab, (_, items)) in TABS.iter().enumerate() {
             ui.tab = tab;
             ui.draw(&mut screen, &s, None, None);
-            for (pos, &item) in TABS[tab].1.iter().enumerate() {
+            for (pos, &item) in items.iter().enumerate() {
                 if ACTIONS.contains(&item) || is_folder(item) {
                     continue;
                 }

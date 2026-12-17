@@ -460,16 +460,17 @@ fn rows_to_copy(
     }
 }
 
-/// The status bar for a call: the line, and whether it's in the scrollback's
-/// colors. `calls` is how many are open, for which keys it suggests.
-/// The status bar's line for a call, in `room` columns: what is going on,
-/// and the keys for it, as many whole ones as fit. A notice with no room
-/// beside the call's name and time has the line to itself.
+/// The status bar for a call, in `room` columns: the line, and whether it's
+/// in the scrollback's colors. `calls` is how many are open, for which keys
+/// it suggests. It ends at a whole word: as many whole key hints as fit, and
+/// a notice with no room beside the call's name and time has the line to
+/// itself.
 pub(super) fn call_status(tab: &Tab, notice: Option<String>, calls: usize, room: usize) -> (String, bool) {
     let (line, alt) = call_line(tab, notice, calls, room);
     (ui::fit_words(&line, room), alt)
 }
 
+/// [`call_status`]'s line, before it is fitted.
 fn call_line(tab: &Tab, notice: Option<String>, calls: usize, room: usize) -> (String, bool) {
     let session = &tab.session;
     let screen = &session.term.screen;
