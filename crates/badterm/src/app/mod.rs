@@ -184,7 +184,7 @@ impl Paths {
             }
         };
         let files = directories::UserDirs::new()
-            .map(|u| u.download_dir().unwrap_or(u.home_dir()).to_path_buf())
+            .map(|u| downloads_folder(u.download_dir(), u.home_dir()))
             .unwrap_or_else(|| PathBuf::from("."));
         Paths {
             directory: config.join("dialer.toml"),
@@ -203,6 +203,13 @@ impl Paths {
             logs: state.join("logs"),
         }
     }
+}
+
+/// The user's downloads folder: the system's, or (on a Linux without an
+/// XDG user-dirs entry for it) `Downloads` in the home folder, as SyncTERM
+/// falls back to.
+fn downloads_folder(system: Option<&std::path::Path>, home: &std::path::Path) -> PathBuf {
+    system.map_or_else(|| home.join("Downloads"), std::path::Path::to_path_buf)
 }
 
 struct Gfx {
@@ -345,12 +352,16 @@ pub struct App {
     /// When a change the directory's file could not take is tried again.
     directory_retry: Instant,
     notice: Option<(String, Instant)>,
+    /// The call the notice is about (by its id), named on the bar if
+    /// another is on screen by then.
+    notice_from: Option<u64>,
     /// When the notice on the status bar came up, whether it says what a
     /// switch is set to, and those waiting their turn, each with the same
-    /// (see [`App::notify`] and [`App::notify_switch`]).
+    /// and the call it is about (see [`App::notify`] and
+    /// [`App::notify_switch`]).
     notice_since: Instant,
     notice_switch: bool,
-    notices: std::collections::VecDeque<(String, bool)>,
+    notices: std::collections::VecDeque<(String, bool, Option<u64>)>,
     startup: Option<Entry>,
     /// When the bell last rang, and until when the screen flashes for it.
     last_bell: Option<Instant>,
@@ -467,6 +478,7 @@ impl App {
             next_tick: Instant::now() + TICK,
             directory_retry: Instant::now(),
             notice: None,
+            notice_from: None,
             notice_since: Instant::now(),
             notice_switch: false,
             notices: Default::default(),
@@ -588,8 +600,13 @@ impl App {
     /// encryption, both show), and one longer than the bar shows a bar at a
     /// time (a key's fingerprint whole).
     fn notify(&mut self, msg: impl Into<String>) {
+        self.notify_about(None, msg);
+    }
+
+    /// The same, about the call with this id.
+    fn notify_about(&mut self, call: Option<u64>, msg: impl Into<String>) {
         let width = self.view_cols().saturating_sub(2).max(20);
-        self.notices.extend(ui::wrap(&msg.into(), width).into_iter().map(|line| (line, false)));
+        self.notices.extend(ui::wrap(&msg.into(), width).into_iter().map(|line| (line, false, call)));
         self.next_notice(Instant::now());
     }
 
@@ -601,17 +618,28 @@ impl App {
         let width = self.view_cols().saturating_sub(2).max(20);
         let lines = ui::wrap(&msg.into(), width);
         let now = Instant::now();
-        self.notices.retain(|(_, switch)| !switch);
+        self.notices.retain(|(_, switch, _)| !switch);
         if self.notice_switch && self.notice.as_ref().is_some_and(|(_, until)| now < *until) {
             // In the place of the one on the bar.
             self.notice = None;
             for line in lines.into_iter().rev() {
-                self.notices.push_front((line, true));
+                self.notices.push_front((line, true, None));
             }
         } else {
-            self.notices.extend(lines.into_iter().map(|line| (line, true)));
+            self.notices.extend(lines.into_iter().map(|line| (line, true, None)));
         }
         self.next_notice(now);
+    }
+
+    /// The notice on the bar, if it is up: one about a call that is not on
+    /// screen says which.
+    fn shown_notice(&self) -> Option<String> {
+        let (text, _) = self.notice.as_ref().filter(|(_, until)| Instant::now() < *until)?;
+        let other = self.notice_from.filter(|&id| self.tab().is_none_or(|tab| tab.id != id));
+        Some(match other.and_then(|id| self.tab_of(id)) {
+            Some(t) => format!("{} (tab {}): {text}", truncate(&self.tabs[t].session.entry.name, 24), t + 1),
+            None => text.clone(),
+        })
     }
 
     /// The next notice waiting takes the bar, once the one there has been
@@ -621,8 +649,9 @@ impl App {
         if shown && now < self.notice_since + NOTICE_READ {
             return;
         }
-        if let Some((next, switch)) = self.notices.pop_front() {
+        if let Some((next, switch, from)) = self.notices.pop_front() {
             self.notice = Some((next, now + NOTICE_TIME));
+            self.notice_from = from;
             self.notice_since = now;
             self.notice_switch = switch;
             self.request_redraw();
@@ -1429,6 +1458,16 @@ mod cli_tests {
             assert!(kept.starts_with(dir), "{}", kept.display());
         }
         assert_eq!(p.directory, dir.join("dialer.toml"));
+    }
+
+    /// Downloads go to Downloads/BadTerm, as the README says, even where
+    /// the desktop names no downloads folder (no `user-dirs.dirs`).
+    #[test]
+    fn downloads_are_in_downloads() {
+        let home = std::path::Path::new("/home/caller");
+        assert_eq!(downloads_folder(None, home), home.join("Downloads"));
+        let own = std::path::Path::new("/home/caller/Telechargements");
+        assert_eq!(downloads_folder(Some(own), home), own);
     }
 
     /// The day in a file's name is the user's, not Greenwich's.

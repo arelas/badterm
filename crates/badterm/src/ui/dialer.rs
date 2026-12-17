@@ -523,8 +523,12 @@ impl DialerUi {
                     self.mode = Mode::Prompt(PromptKind::QuickConnect, TextField::new("", 200));
                 }
                 Key::Char('i') | Key::Char('I') => {
-                    self.mode =
-                        Mode::Pick(PromptKind::Import, Box::new(FilePicker::new(self.files_dir.clone(), false, &[])));
+                    // SyncTERM's own list heads it, wherever SyncTERM keeps it.
+                    let places = directories::BaseDirs::new()
+                        .map(|b| syncterm_lists(b.home_dir(), b.config_dir()))
+                        .unwrap_or_default();
+                    let picker = FilePicker::new(self.files_dir.clone(), false, &[]).with_places(places);
+                    self.mode = Mode::Pick(PromptKind::Import, Box::new(picker));
                 }
                 Key::Char('x') | Key::Char('X') => {
                     // BadTerm's own format keeps everything.
@@ -775,6 +779,12 @@ impl DialerUi {
                     let id = dir.add(*e);
                     dir.sort();
                     self.select(dir, &id);
+                    // Kept; and its form, as SyncTERM opens it, for a name
+                    // and the account just made (Esc leaves it as it is).
+                    if let Some(i) = dir.position(&id) {
+                        let (form, _) = Form::new(Some(id), dir.entries[i].clone(), &*self.secrets);
+                        self.mode = Mode::Edit(Box::new(form));
+                    }
                     return Action::Changed;
                 }
             }
@@ -1572,6 +1582,21 @@ pub fn import_message(
     msg
 }
 
+/// SyncTERM's own dialing directory, where SyncTERM keeps it on this
+/// system (syncterm.c, `get_syncterm_filename`; `~/.syncterm` on Linux
+/// before its XDG move), if it is there: by what it is, and where.
+fn syncterm_lists(home: &Path, config: &Path) -> Vec<(String, PathBuf)> {
+    let at = if cfg!(target_os = "macos") {
+        vec![home.join("Library").join("Preferences").join("SyncTERM").join("SyncTERM.lst")]
+    } else if cfg!(windows) {
+        vec![config.join("SyncTERM").join("syncterm.lst")]
+    } else {
+        vec![config.join("syncterm").join("syncterm.lst"), home.join(".syncterm").join("syncterm.lst")]
+    };
+    let names = ["SyncTERM's list", "SyncTERM's older list"];
+    at.into_iter().zip(names).filter(|(p, _)| p.is_file()).map(|(p, name)| (name.to_string(), p)).collect()
+}
+
 /// The fonts an entry can have, in the order the form steps through.
 pub fn fonts() -> Vec<u8> {
     std::iter::once(0)
@@ -1613,6 +1638,35 @@ mod tests {
 
     fn key(ui: &mut DialerUi, d: &mut Directory, k: Key) -> Action {
         ui.handle_key(k, Mods::default(), d)
+    }
+
+    /// SyncTERM's list is found where SyncTERM keeps it, hidden folder or
+    /// not, so the import picker can offer it.
+    #[test]
+    fn syncterm_s_own_list_is_found() {
+        let home = std::env::temp_dir().join(format!("badterm-syncterm-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let config = home.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        assert!(syncterm_lists(&home, &config).is_empty());
+        let at = if cfg!(target_os = "macos") {
+            home.join("Library/Preferences/SyncTERM/SyncTERM.lst")
+        } else if cfg!(windows) {
+            config.join("SyncTERM").join("syncterm.lst")
+        } else {
+            config.join("syncterm").join("syncterm.lst")
+        };
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(&at, "[Vertrauen]\n").unwrap();
+        assert_eq!(syncterm_lists(&home, &config), [("SyncTERM's list".to_string(), at.clone())]);
+        // And the one an older SyncTERM kept in ~/.syncterm.
+        if cfg!(all(unix, not(target_os = "macos"))) {
+            let old = home.join(".syncterm").join("syncterm.lst");
+            std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+            std::fs::write(&old, "[Vertrauen]\n").unwrap();
+            assert_eq!(syncterm_lists(&home, &config)[1], ("SyncTERM's older list".to_string(), old));
+        }
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -2109,7 +2163,10 @@ mod tests {
         std::fs::remove_dir_all(&files).unwrap();
     }
 
-    /// A BBS called by its address is offered a place; Enter or Y keeps it.
+    /// A BBS called by its address is offered a place; Enter or Y keeps it,
+    /// and opens its form (as SyncTERM's "Save this directory entry?"
+    /// does), so the account just made goes in now: a name, the user name
+    /// and the password. Esc there keeps it as it is.
     #[test]
     fn a_board_called_by_address_is_offered_a_place() {
         for (answer, kept) in
@@ -2124,15 +2181,40 @@ mod tests {
             assert!(rows.iter().any(|r| r.contains("Add new.example:2323 to the dialing directory?")), "{rows:#?}");
             let changed = matches!(key(&mut ui, &mut d, answer), Action::Changed);
             assert_eq!((changed, d.entries.len()), (kept, if kept { 3 } else { 2 }), "{answer:?}");
-            if kept {
-                let e = d.entries.iter().find(|e| e.host == "new.example").unwrap();
-                assert!(!e.id.is_empty() && e.port == 2323);
-                // And it is the one selected.
-                assert!(
-                    matches!(key(&mut ui, &mut d, Key::Enter), Action::Connect(i) if d.entries[i].host == "new.example")
-                );
+            if !kept {
+                assert!(matches!(ui.mode, Mode::List));
+                continue;
             }
+            let e = d.entries.iter().find(|e| e.host == "new.example").unwrap();
+            assert!(!e.id.is_empty() && e.port == 2323);
+            // Its form, to name it and say who logs in.
+            let mut s = Screen::new(COLS, ROWS, 0);
+            ui.draw(&mut s, &d);
+            let rows: Vec<String> = (0..ROWS).map(|y| Screen::row_text(s.row(y))).collect();
+            assert!(rows.iter().any(|r| r.contains("Edit Entry")), "{rows:#?}");
+            for (field, value) in [(0, "New BBS"), (F_USER, "newcaller"), (F_PASSWORD, "hunter2")] {
+                let Mode::Edit(form) = &mut ui.mode else { panic!("no form") };
+                form.focus = field;
+                form.text[field] = TextField::new(value, 120);
+            }
+            assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Changed));
+            let e = d.entries.iter().find(|e| e.host == "new.example").unwrap();
+            assert_eq!(
+                (e.name.as_str(), e.username.as_str(), e.password.as_str()),
+                ("New BBS", "newcaller", "hunter2")
+            );
+            assert_eq!(d.entries.len(), 3);
+            // And it is the one selected.
+            assert!(
+                matches!(key(&mut ui, &mut d, Key::Enter), Action::Connect(i) if d.entries[i].host == "new.example")
+            );
         }
+        // Esc in the form keeps the entry as it was added.
+        let (mut ui, mut d) = (DialerUi::new(PathBuf::new(), Rc::new(Memory::default())), dir());
+        ui.offer_to_save(Entry::from_address("telnet://new.example:2323").unwrap());
+        key(&mut ui, &mut d, Key::Char('y'));
+        key(&mut ui, &mut d, Key::Escape);
+        assert!(matches!(ui.mode, Mode::List) && d.entries.iter().any(|e| e.host == "new.example"));
     }
 
     /// X asks about the passwords; without them, there are none in the file.

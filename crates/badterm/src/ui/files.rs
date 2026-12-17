@@ -10,7 +10,11 @@
 //!   save as. Tab moves between the list and the name; picking a file takes
 //!   its name; saving over a file that exists takes a second Enter.
 //!
-//! Choosing a folder and saving can also make a new folder (F7).
+//! Choosing a folder and saving can also make a new folder (F7). Names
+//! starting with a dot are hidden until Ctrl-H shows them, as in the
+//! desktop's own file choosers; and a file the user is likely to want
+//! from somewhere else (SyncTERM's own list, for an import) can head the
+//! list wherever it is.
 
 use std::path::{Path, PathBuf};
 
@@ -40,6 +44,8 @@ struct Item {
     name: String,
     dir: bool,
     size: u64,
+    /// A file from elsewhere listed first (see [`FilePicker::with_places`]).
+    place: Option<PathBuf>,
 }
 
 /// What the line being typed is for.
@@ -84,6 +90,10 @@ pub struct FilePicker {
     /// the row with the name to save as.
     shown: (usize, usize),
     name_at: usize,
+    /// Names starting with a dot are listed (Ctrl-H).
+    hidden: bool,
+    /// Files from elsewhere, by what they are, listed first in every folder.
+    places: Vec<(String, PathBuf)>,
 }
 
 impl FilePicker {
@@ -132,7 +142,17 @@ impl FilePicker {
             missing: false,
             shown: (0, 0),
             name_at: 0,
+            hidden: false,
+            places: Vec::new(),
         }
+    }
+
+    /// List these files first, in every folder, by what they are (such as
+    /// "SyncTERM's list"); the first is selected to start with.
+    pub fn with_places(mut self, places: Vec<(String, PathBuf)>) -> FilePicker {
+        self.places = places;
+        self.open(self.dir.clone());
+        self
     }
 
     pub fn dir(&self) -> &Path {
@@ -185,10 +205,10 @@ impl FilePicker {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.purpose != Purpose::Open => {
                 let mut items = Vec::new();
                 if self.purpose == Purpose::Folder {
-                    items.push(Item { name: THIS_FOLDER.into(), dir: true, size: 0 });
+                    items.push(Item::folder(THIS_FOLDER));
                 }
                 if dir.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
-                    items.push(Item { name: "..".into(), dir: true, size: 0 });
+                    items.push(Item::folder(".."));
                 }
                 (self.items, self.selected, self.top) = (items, 0, 0);
                 (self.dir, self.error, self.replace, self.missing) = (dir, None, None, true);
@@ -207,7 +227,7 @@ impl FilePicker {
             .filter_map(|e| e.ok())
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') {
+                if name.starts_with('.') && !self.hidden {
                     return None;
                 }
                 // Follow links, so a link to a folder is a folder.
@@ -220,15 +240,19 @@ impl FilePicker {
                 if !dir && !self.extensions.is_empty() && !self.extensions.iter().any(|x| lower.ends_with(x)) {
                     return None;
                 }
-                Some(Item { name, dir, size: meta.len() })
+                Some(Item { name, dir, size: meta.len(), place: None })
             })
             .collect();
         items.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
         if dir.parent().is_some() {
-            items.insert(0, Item { name: "..".into(), dir: true, size: 0 });
+            items.insert(0, Item::folder(".."));
         }
         if folders_only {
-            items.insert(0, Item { name: THIS_FOLDER.into(), dir: true, size: 0 });
+            items.insert(0, Item::folder(THIS_FOLDER));
+        }
+        for (i, (what, path)) in self.places.iter().enumerate() {
+            let size = std::fs::metadata(path).map_or(0, |m| m.len());
+            items.insert(i, Item { name: what.clone(), dir: false, size, place: Some(path.clone()) });
         }
         // Coming up out of a folder: select it.
         let came_from = self.dir.file_name().map(|n| n.to_string_lossy().into_owned());
@@ -302,6 +326,15 @@ impl FilePicker {
             Key::End => self.selected = n.saturating_sub(1),
             Key::Backspace => self.up(),
             Key::Tab if self.purpose == Purpose::Save => self.on_name = true,
+            // Names starting with a dot, as GTK's and KDE's choosers.
+            Key::Char('h' | 'H') if mods.ctrl => {
+                let at = self.items.get(self.selected).map(|i| i.name.clone());
+                self.hidden = !self.hidden;
+                self.open(self.dir.clone());
+                if let Some(i) = at.and_then(|n| self.items.iter().position(|i| i.name == n)) {
+                    self.selected = i;
+                }
+            }
             Key::Tab => self.typing = Some((Typing::Path, TextField::new(&typing_start(&self.dir), 1000))),
             Key::Char(' ') if self.multi => {
                 if let Some(item) = self.items.get(self.selected).filter(|i| !i.dir) {
@@ -317,7 +350,9 @@ impl FilePicker {
             }
             Key::Enter => {
                 let Some(item) = self.items.get(self.selected) else { return PickerAction::None };
-                if item.name == THIS_FOLDER && self.purpose == Purpose::Folder {
+                if let Some(path) = &item.place {
+                    return PickerAction::Chosen(vec![path.clone()]);
+                } else if item.name == THIS_FOLDER && self.purpose == Purpose::Folder {
                     return PickerAction::Chosen(vec![self.dir.clone()]);
                 } else if item.name == ".." {
                     self.up();
@@ -422,12 +457,7 @@ impl FilePicker {
     /// Returns the cursor while something is being typed.
     pub fn draw(&mut self, s: &mut Screen, x: usize, y: usize, w: usize, h: usize) -> Option<(usize, usize)> {
         let t = theme::current();
-        let path = self.dir.to_string_lossy();
-        let shown: String = if path.chars().count() > w {
-            format!("\u{00AB}{}", path.chars().skip(path.chars().count() + 1 - w).collect::<String>())
-        } else {
-            path.into_owned()
-        };
+        let shown = tail(&self.dir.to_string_lossy(), w);
         text(s, x, y, w, &shown, t.window_title.fg(), t.window_title.bg());
         if let Some((kind, field)) = &self.typing {
             let prompt = match (kind, self.purpose) {
@@ -458,7 +488,12 @@ impl FilePicker {
             let marked = !item.dir && self.marked.contains(&self.dir.join(&item.name));
             let mark = if marked { '\u{221A}' } else { ' ' };
             let name_w = w.saturating_sub(13);
-            let line = if item.name == THIS_FOLDER {
+            let line = if let Some(path) = &item.place {
+                // Its name, and as much of where it is as fits.
+                let mut what = format!("\u{25BA} {}: ", item.name);
+                what.push_str(&tail(&tidy_path(path), name_w.saturating_sub(what.chars().count())));
+                format!("{mark}{:<name_w$} {:>10}", truncate(&what, name_w), format_bytes(item.size))
+            } else if item.name == THIS_FOLDER {
                 format!("{mark}{:<name_w$} {:>10}", "\u{25BA} Use this folder", "")
             } else {
                 let size = if item.dir { "<folder>".to_string() } else { format_bytes(item.size) };
@@ -499,7 +534,7 @@ impl FilePicker {
             return "Enter OK   Esc back to the list".into();
         }
         match self.purpose {
-            Purpose::Open => format!("Enter {enter}  Bksp up  Tab type a path  Esc cancel"),
+            Purpose::Open => format!("Enter {enter}  Bksp up  Tab type a path  Ctrl-H hidden  Esc cancel"),
             Purpose::Folder => "Enter open/choose  Bksp up  F7 new folder  Tab type a path  Esc cancel".into(),
             Purpose::Save if self.on_name => format!("Enter {enter}  Tab the folders  F7 new folder  Esc cancel"),
             Purpose::Save => "Enter open/pick  Bksp up  Tab the name  F7 new folder  Esc cancel".into(),
@@ -522,6 +557,22 @@ impl FilePicker {
     /// How many files are marked.
     pub fn marked(&self) -> usize {
         self.marked.len()
+    }
+}
+
+/// `path` in `w` columns: its end, after a "«" if the start is cut off.
+fn tail(path: &str, w: usize) -> String {
+    let n = path.chars().count();
+    if n > w {
+        format!("\u{00AB}{}", path.chars().skip(n + 1 - w.max(1)).collect::<String>())
+    } else {
+        path.to_string()
+    }
+}
+
+impl Item {
+    fn folder(name: &str) -> Item {
+        Item { name: name.into(), dir: true, size: 0, place: None }
     }
 }
 
@@ -609,6 +660,52 @@ mod tests {
         assert_eq!(p.items.len(), 1);
         p.items.clear();
         key(&mut p, Key::Char('z'));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Hidden folders are a Ctrl-H away, as in GTK's and KDE's choosers;
+    /// and a file from elsewhere (SyncTERM's list) heads the list.
+    #[test]
+    fn hidden_names_and_places() {
+        let dir = scratch("hidden");
+        std::fs::create_dir_all(dir.join(".syncterm")).unwrap();
+        let list = dir.join(".syncterm").join("syncterm.lst");
+        std::fs::write(&list, b"[Vertrauen]\nAddress=vert.synchro.net\n").unwrap();
+        let mut p = FilePicker::new(dir.clone(), false, &[]);
+        let names = |p: &FilePicker| p.items.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&p), ["..", "sub", "A.txt", "b.zip"]);
+        p.handle_key(Key::Char('h'), Mods { ctrl: true, ..Mods::default() });
+        assert_eq!(names(&p), ["..", ".syncterm", "sub", ".hidden", "A.txt", "b.zip"]);
+        // Into it, and the list is chosen.
+        key(&mut p, Key::Down);
+        key(&mut p, Key::Enter);
+        assert_eq!(p.dir(), dir.join(".syncterm"));
+        key(&mut p, Key::Down);
+        assert_eq!(chosen(key(&mut p, Key::Enter)), vec![list.clone()]);
+        // Ctrl-H again hides them, the selected one staying selected.
+        key(&mut p, Key::Backspace);
+        key(&mut p, Key::Char('s'));
+        p.handle_key(Key::Char('h'), Mods { ctrl: true, ..Mods::default() });
+        assert_eq!((names(&p).len(), p.items[p.selected].name.as_str()), (4, "sub"));
+        // A place, first and selected, in every folder.
+        let mut p =
+            FilePicker::new(dir.clone(), false, &[]).with_places(vec![("SyncTERM's list".into(), list.clone())]);
+        assert_eq!(names(&p), ["SyncTERM's list", "..", "sub", "A.txt", "b.zip"]);
+        let mut s = Screen::new(80, 25, 0);
+        p.window(&mut s, "Import Directory", "", "import");
+        let rows: Vec<String> = (0..25).map(|y| Screen::row_text(s.row(y))).collect();
+        assert!(rows.iter().any(|r| r.contains("SyncTERM's list:") && r.contains("syncterm.lst")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("Ctrl-H hidden")), "{rows:#?}");
+        // The art and script pickers say so too.
+        let mut s = Screen::new(80, 25, 0);
+        super::super::art::draw_picker_titled(&mut s, &mut p, "Run a Script", "Enter run");
+        assert!(Screen::row_text(s.row(24)).contains("Ctrl-H hidden"));
+        key(&mut p, Key::Down);
+        key(&mut p, Key::Down);
+        key(&mut p, Key::Enter);
+        assert_eq!(names(&p), ["SyncTERM's list", "..", "inner.ans"]);
+        key(&mut p, Key::Home);
+        assert_eq!(chosen(key(&mut p, Key::Enter)), vec![list]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

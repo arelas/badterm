@@ -2,8 +2,9 @@
 //! BBS or find their way around it, as Telix's SALT and Qodem's scripts did.
 //!
 //! A script runs on its own thread. It reads what the BBS sends (as text,
-//! without the ANSI codes) and asks the front end to send, show messages
-//! or hang up through channels; the front end wakes up for its requests.
+//! without the ANSI codes), and the question left of the cursor when it
+//! started, and asks the front end to send, show messages or hang up
+//! through channels; the front end wakes up for its requests.
 //!
 //! ```text
 //! if wait("Login:", 20) {          // seconds; false if it never came
@@ -63,6 +64,10 @@ pub struct CallInfo {
     pub bbs: String,
     pub user: String,
     pub password: String,
+    /// The text left of the cursor as the script starts (a script run
+    /// during a call): a question already asked, which its first `wait`
+    /// finds as if it had just come.
+    pub prompt: String,
 }
 
 /// A script running.
@@ -86,7 +91,7 @@ impl Script {
             tx: script_tx,
             wake: Box::new(wake),
             stop: stop.clone(),
-            text: String::new(),
+            text: info.prompt.clone(),
             esc: Esc::None,
             utf8: Vec::new(),
             info,
@@ -365,7 +370,19 @@ mod tests {
         replies: &[(&str, &[u8])],
         charset: Charset,
     ) -> (Vec<FromScript>, Result<(), String>) {
-        let info = CallInfo { bbs: "Test BBS".into(), user: "sysop".into(), password: "secret".into() };
+        talk_at(source, "", greeting, replies, charset)
+    }
+
+    /// The same, started with `prompt` left of the cursor.
+    fn talk_at(
+        source: &str,
+        prompt: &str,
+        greeting: &[u8],
+        replies: &[(&str, &[u8])],
+        charset: Charset,
+    ) -> (Vec<FromScript>, Result<(), String>) {
+        let info =
+            CallInfo { bbs: "Test BBS".into(), user: "sysop".into(), password: "secret".into(), prompt: prompt.into() };
         let mut s = Script::start("test", source.to_string(), info, || {});
         s.feed(greeting, charset);
         let mut seen = Vec::new();
@@ -466,6 +483,17 @@ mod tests {
         assert_eq!(done, Ok(()));
         assert_eq!(seen.last(), Some(&FromScript::Notify("Logged in to Test BBS".into())));
         assert_eq!(seen.len(), 5, "{seen:?}");
+        // Run with Alt-J at the login question, as its first lines say.
+        let (seen, done) = talk_at(
+            &source,
+            "Login: ",
+            b"",
+            &[("sysop\r", b"Password: "), ("secret\r", b"\x1b[1mMain Menu\x1b[0m\r\nCommand: ")],
+            Charset::Pc(None),
+        );
+        assert_eq!(done, Ok(()));
+        assert_eq!(seen[0], FromScript::Send("sysop\r".into()));
+        assert_eq!(seen.last(), Some(&FromScript::Notify("Logged in to Test BBS".into())));
     }
 
     #[test]

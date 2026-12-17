@@ -81,8 +81,10 @@ fonts and colors of a host terminal.
   importing and exporting the directory, saving the scrollback, an entry's
   script, SSH key, capture file and folders, and the settings' folders and
   theme import. Browse folders, mark several files with `Space` (uploads),
-  make a folder with `F7`, or press `Tab` to type a path. In an entry's form,
-  `F2` (or `Ctrl-O`) browses for the field
+  make a folder with `F7`, show hidden ones with `Ctrl-H`, or press `Tab` to
+  type a path. Importing, SyncTERM's own list is at the top when it is where
+  SyncTERM keeps it. In an entry's form, `F2` (or `Ctrl-O`) browses for the
+  field
 - **An ANSI viewer** (`Alt-F`, `badterm file.ans`, or drop a file on the
   window when not in a call): scroll through art (`.ans`, `.bin`, `.xb`,
   `.avt` and the rest) in its own width, letter spacing, font and colors,
@@ -426,6 +428,14 @@ types characters. Hold `Alt` and type a number on the keypad for a character
 by its number, as on a PC: `Alt-176` is the light shade (with a `0` first, a
 Unicode number).
 
+**Coming from SyncTERM**, most keys are the ones you know: `Alt-X`, `Alt-H`,
+`Alt-B`, `Alt-C`, `Alt-M`, `Alt-U` and `Alt-L`. Four are Telix's and QModem's
+instead: `Alt-D` is the dialing directory, and a download is `Alt-G`; `Alt-F`
+views ANSI art, and the font is an entry's own (`E` in the directory);
+`Alt-O` is the settings, and where the BBS has the mouse, `Shift` takes it
+back to select text; `Alt-Z` is the page of keys. Settings, "Hotkeys" moves
+any of them.
+
 **On a Mac** the keys every Mac program has mean what they mean there, and
 BadTerm's commands on those letters take `Shift`:
 
@@ -541,7 +551,9 @@ Qodem's scripts did. Scripts are written in [Rhai](https://rhai.rs), kept
 in the `scripts` folder (`badterm --paths` shows where), and run either by
 naming one as an entry's **Script** (it runs once the call connects) or
 with `Alt-J` during a call (`Alt-J` again stops it). They read what the
-BBS sends as plain text, without its ANSI codes:
+BBS sends as plain text, without its ANSI codes; a script started with
+`Alt-J` at a question the BBS has already asked, such as `Login:`, sees that
+question too:
 
 ```rust
 if wait("Login:", 20) {           // seconds; false if it never came
@@ -556,8 +568,10 @@ notify("Logged in to " + bbs());  // on the status line, as print() is
 ```
 
 `screen()` gives the text on the screen, a line per row, and `hangup()`
-ends the call. [extras/scripts/login.rhai](extras/scripts/login.rhai) is a
-login script for most boards.
+ends the call.
+[login.rhai](https://git.badcluster.dev/arelas/badterm/src/branch/main/extras/scripts/login.rhai)
+(in the source's `extras/scripts`) is a login script for most boards: save it
+in the scripts folder and change it to suit.
 
 "Hotkeys" moves any of the `Alt` (`Cmd`) keys to another letter: choose
 one, press `Enter`, then the new letter. One that had that letter takes the
@@ -647,9 +661,10 @@ entry's system password, the one a sysop is asked for. An SSH entry with an
 answers the BBS's own prompts the same way.
 
 A BBS called by its address (a link, the command line or `Q`) is offered a
-place in the directory when the call ends; `Ins` in the directory adds it
-during the call. "Offer to keep BBSes" in the settings turns the question
-off.
+place in the directory when the call ends: `Y` adds it and opens its form,
+for a name and the user name and password you just made there (`Esc` keeps
+it as it is). `Ins` in the directory adds it during the call. "Offer to keep
+BBSes" in the settings turns the question off.
 
 A BBS that can't be reached, or that answers and hangs up straight away
 saying it is busy, is called again every 15 seconds, up to 10 times; `Esc`

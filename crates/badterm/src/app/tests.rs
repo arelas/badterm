@@ -878,7 +878,7 @@ fn a_change_not_saved_is_not_lost_unasked() {
     assert_eq!((s.app.front(), s.app.exit_question().as_str()), (Front::Exit, ""));
     assert!(!s.app.directory_file.unsaved() && in_file("Held"));
     assert_eq!(
-        s.app.notices.back().or(s.app.notice.as_ref().map(|(n, _)| n)).unwrap(),
+        s.app.notices.back().map(|(n, ..)| n).or(s.app.notice.as_ref().map(|(n, _)| n)).unwrap(),
         "The dialing directory is saved now."
     );
     s.key(NONE, ch('n'));
@@ -1067,4 +1067,75 @@ fn a_switch_says_at_once_where_it_is() {
     assert_eq!(bar(&mut s.app), " BBS sound and music on, including ESC[M");
     s.app.next_notice(Instant::now() + NOTICE_READ);
     assert_eq!(bar(&mut s.app), " The BBS stopped waiting for the upload");
+}
+
+/// A script run with Alt-J at a question already asked answers it: its
+/// first wait sees what is left of the cursor, as the login check does.
+#[test]
+fn a_script_run_at_the_prompt_answers_it() {
+    let mut s = Seat::new("script-at-prompt");
+    s.says("Welcome to Evening BBS\r\n\r\nLogin: ");
+    s.heard();
+    let script = s.home.join("scripts").join("login.rhai");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, "if wait(\"Login:\", 2) { send(user() + \"\\r\"); } else { send(\"missed\"); }").unwrap();
+    s.app.run_script(0, &script);
+    let until = Instant::now() + Duration::from_secs(10);
+    while s.app.tabs[0].script.is_some() && Instant::now() < until {
+        if let Ok(UserEvent::Script(id)) = s.events.recv_timeout(Duration::from_millis(100)) {
+            s.app.poll_script(id);
+        }
+    }
+    assert_eq!(String::from_utf8_lossy(&s.heard()), "caller\r");
+    // Only the question waiting: one answered already is not seen again.
+    s.says("caller\r\nPassword: ");
+    std::fs::write(&script, "if wait(\"Login:\", 1) { send(\"again\"); } else { send(\"no\"); }").unwrap();
+    s.app.run_script(0, &script);
+    let until = Instant::now() + Duration::from_secs(10);
+    while s.app.tabs[0].script.is_some() && Instant::now() < until {
+        if let Ok(UserEvent::Script(id)) = s.events.recv_timeout(Duration::from_millis(100)) {
+            s.app.poll_script(id);
+        }
+    }
+    assert_eq!(String::from_utf8_lossy(&s.heard()), "no");
+}
+
+/// A call's notice still on the bar once another call is on screen says
+/// which call it is about, as one raised off screen does.
+#[test]
+fn a_notice_names_its_call_once_another_is_shown() {
+    let mut s = Seat::with("notice-tab", |e| e.name = "Evening BBS".into());
+    let (id, entry) = (s.app.tabs[0].id, s.app.tabs[0].session.entry.clone());
+    let other = Entry { name: "Night BBS".into(), ..entry };
+    let mut night = Session::new(other, 80, 25, session_config(&s.home));
+    night.state = State::Connected;
+    s.app.tabs.push(Tab::new(night, id + 1, None));
+    let bar = |app: &mut App| {
+        app.draw_status();
+        Screen::row_text(app.status.row(0)).trim_end().to_string()
+    };
+    s.app.notify_from(0, "Capturing to Evening_BBS-2026-12-17-123056.ans");
+    assert!(
+        bar(&mut s.app).ends_with("\u{2502} Capturing to Evening_BBS-2026-12-17-123056.ans"),
+        "{}",
+        bar(&mut s.app)
+    );
+    s.app.show_tab(1);
+    assert!(
+        bar(&mut s.app).ends_with("\u{2502} Evening BBS (tab 1): Capturing to Evening_BBS-2026-12-17-123056.ans"),
+        "{}",
+        bar(&mut s.app)
+    );
+    // Back on its own call, as it was.
+    s.app.show_tab(0);
+    assert!(
+        bar(&mut s.app).ends_with("\u{2502} Capturing to Evening_BBS-2026-12-17-123056.ans"),
+        "{}",
+        bar(&mut s.app)
+    );
+    // One still waiting its turn, too.
+    s.app.notify_from(0, "Downloaded EVENING.ANS");
+    s.app.show_tab(1);
+    s.app.next_notice(Instant::now() + NOTICE_READ);
+    assert!(bar(&mut s.app).ends_with("\u{2502} Evening BBS (tab 1): Downloaded EVENING.ANS"), "{}", bar(&mut s.app));
 }

@@ -339,4 +339,56 @@ mod tests {
         assert!(!can_have("H", Os::Mac) && can_have("Shift-H", Os::Mac) && !can_have("Shift-H", Os::Unix));
         assert!(label_of("Shift-C").starts_with("Shift-") && label_of("Shift-C").ends_with("-C"));
     }
+
+    /// The README is all a person moving from SyncTERM has: it names each
+    /// of SyncTERM's keys in a call (keys_default.wren) that does something
+    /// else here, and the key here for that job where there is one.
+    #[test]
+    fn the_readme_tells_a_syncterm_user_which_keys_differ() {
+        let readme = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
+        let Ok(readme) = std::fs::read_to_string(readme) else { return };
+        let words = readme.split("**Coming from SyncTERM**").nth(1).expect("no word for SyncTERM's users");
+        let words = words.split("\n\n").next().unwrap_or_default();
+        // SyncTERM's keys, by what they do in our words (or theirs, for a
+        // job with no key here).
+        let syncterm = [
+            ("X", "Exit BadTerm"),
+            ("H", "Hang up"),
+            ("B", "Scrollback"),
+            ("C", "Capture to a file"),
+            ("M", "Sound and music"),
+            ("D", "Download"),
+            ("U", "Upload"),
+            ("L", "Send login name, password"),
+            ("F", "a font"),
+            ("O", "mouse reporting"),
+            ("Z", "the online menu"),
+        ];
+        for (key, job) in syncterm {
+            let here = ALL.iter().find(|(k, _)| *k == key).map(|(_, what)| *what);
+            let named = |k: &str| words.contains(&format!("`Alt-{k}`"));
+            if here != Some(job) {
+                assert!(named(key), "SyncTERM's Alt-{key} ({job}) is {here:?} here, and the README does not say");
+                if let Some((ours, _)) = ALL.iter().find(|(_, what)| *what == job) {
+                    assert!(
+                        named(ours),
+                        "SyncTERM's Alt-{key} ({job}) is Alt-{ours} here, and the README does not say"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The README goes into every package, where a link into the source
+    /// leads nowhere; the login script it names is not in a package, so it
+    /// is linked where it can be read.
+    #[test]
+    fn the_readme_links_the_login_script_where_it_can_be_read() {
+        let readme = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
+        let Ok(readme) = std::fs::read_to_string(readme) else { return };
+        assert!(!readme.contains("](extras/scripts/"), "a link into the source");
+        assert!(
+            readme.contains("](https://git.badcluster.dev/arelas/badterm/src/branch/main/extras/scripts/login.rhai)")
+        );
+    }
 }
