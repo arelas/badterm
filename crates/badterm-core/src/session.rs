@@ -147,8 +147,14 @@ impl Session {
         term.screen.base_ice = entry.ice.unwrap_or(false);
         term.screen.ice_colors = term.screen.base_ice;
         term.screen.look.fonts[0] = entry.font;
-        // A Unix host, told it talks to an xterm, holds the wrap at the last column.
-        term.screen.base_wrap = crate::screen::Wrap::for_terminal_type(&entry.term_type);
+        // A Unix host, told it talks to an xterm, holds the wrap at the last
+        // column; so does a board SyncTERM's list says needs it (ForceLCF).
+        term.screen.base_wrap = crate::screen::Wrap::for_terminal_type(&crate::transport::terminal_type(&entry));
+        let forced = entry.syncterm.get("ForceLCF").is_some_and(|v| matches!(v.trim(), "true" | "1" | "yes"));
+        if forced {
+            term.screen.base_wrap = crate::screen::Wrap::Vt;
+            term.screen.wrap_forced = true;
+        }
         term.screen.wrap = term.screen.base_wrap;
         // A C64 or Atari system: its colors and font.
         term.start_emulation();
@@ -1001,6 +1007,34 @@ impl Drop for Session {
 mod tests {
     use super::*;
     use crate::ansi::Encoding;
+
+    /// The wrap rule follows the terminal type the BBS is told, and SyncTERM's
+    /// ForceLCF holds the old one.
+    #[test]
+    fn the_wrap_rule_for_an_entry() {
+        use crate::screen::Wrap;
+        let make = |term_type: &str, force: Option<&str>| {
+            let mut entry = Entry { term_type: term_type.into(), ..Entry::default() };
+            if let Some(v) = force {
+                entry.syncterm.insert("ForceLCF".into(), v.into());
+            }
+            let dir = std::env::temp_dir();
+            let config = SessionConfig {
+                scrollback: 10,
+                known_hosts: dir.join("known"),
+                download_dir: dir,
+                ssh_agent: false,
+                ssh_key_dir: None,
+                modem: Default::default(),
+            };
+            let s = Session::new(entry, 80, 25, config);
+            (s.term.screen.wrap, s.term.screen.wrap_forced)
+        };
+        assert_eq!(make("ANSI", None), (Wrap::Immediate, false));
+        assert_eq!(make("xterm-256color", None), (Wrap::Vt, false));
+        assert_eq!(make("ANSI", Some("true")), (Wrap::Vt, true));
+        assert_eq!(make("ANSI", Some("false")), (Wrap::Immediate, false));
+    }
 
     #[test]
     fn text_captures_keep_only_the_words() {
