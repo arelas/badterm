@@ -655,10 +655,14 @@ impl Session {
             return Ok(());
         }
         let up = Upload::new(paths)?;
+        // Replay what the BBS sent while waiting (its ZRINIT), if anything;
+        // if nothing on the BBS asked, start its receiver.
+        let (up, waiting) = match self.upload_wait.take() {
+            Some(waiting) => (up, waiting),
+            None => (up.start_receiver(), Vec::new()),
+        };
         self.transfer = Some(Transfer::Upload(up));
         self.began_transfer();
-        // Replay what the BBS sent while waiting (its ZRINIT), if anything.
-        let waiting = self.upload_wait.take().unwrap_or_default();
         self.process(waiting);
         Ok(())
     }

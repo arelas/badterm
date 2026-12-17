@@ -31,6 +31,9 @@ pub const CANCEL: &[u8] = b"\x18\x18\x18\x18\x18\x18\x18\x18\x18\x18\x08\x08\x08
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 /// Give up after this many consecutive timeouts.
 pub(crate) const MAX_TIMEOUTS: u32 = 6;
+/// ZRQINITs a sender sends before giving up on a receiver: Synchronet's
+/// `max_errors` (9) and the first (sbbs3/zmodem.c `zmodem_send_file`).
+const MAX_ZRQINITS: u32 = 10;
 pub(crate) const MAX_FILE_SIZE: u64 = u32::MAX as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,6 +428,12 @@ pub struct Upload {
     advance: bool,
     finishing: bool,
     buf: Vec<u8>,
+    /// Nothing on the BBS asked for the files yet: each ZRQINIT goes after
+    /// "rz" and Enter, which starts the receiver of a BBS that runs one
+    /// (see [`Upload::start_receiver`]).
+    start_rz: bool,
+    /// ZRQINITs sent: one for each time the receiver was asked to start.
+    zrqinits: u32,
     c: Common,
 }
 
@@ -448,10 +457,20 @@ impl Upload {
             advance: false,
             finishing: false,
             buf: Vec::new(),
+            start_rz: false,
+            zrqinits: 0,
             c: Common::new(Direction::Upload),
         };
         up.start_next();
         Ok(up)
+    }
+
+    /// For an upload the BBS has not asked for: each ZRQINIT goes after
+    /// "rz" and Enter, as `sz` and SyncTERM send it (sbbs3/zmodem.c
+    /// `zmodem_get_zrinit`), so a BBS that starts its receiver on "rz" does.
+    pub fn start_receiver(mut self) -> Upload {
+        self.start_rz = true;
+        self
     }
 
     /// Add a file to the batch. Fails once the last file has been sent.
@@ -519,6 +538,21 @@ impl Upload {
         loop {
             match self.tx.poll() {
                 Action::WriteWire(b) => {
+                    // The sender asks the receiver to start again on each
+                    // answer that is not its ZRINIT (an echo of the ask
+                    // itself, at a prompt), and on each timeout: no more
+                    // than a few times.
+                    let zrqinit = b.starts_with(ZRQINIT);
+                    if zrqinit && self.zrqinits >= MAX_ZRQINITS {
+                        self.fail("no ZMODEM receiver answered: start the BBS's upload first".into());
+                        continue;
+                    }
+                    if zrqinit {
+                        self.zrqinits += 1;
+                        if self.start_rz {
+                            out.extend_from_slice(b"rz\r");
+                        }
+                    }
                     out.extend_from_slice(b);
                     let n = b.len();
                     self.tx.wire_written(n);

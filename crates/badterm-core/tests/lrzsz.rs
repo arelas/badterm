@@ -128,6 +128,35 @@ fn upload_batch_to_rz() {
     assert_eq!(std::fs::read(inbox.join("notes.txt")).unwrap(), b_data);
 }
 
+/// A ZMODEM upload started before anything on the BBS is receiving (Alt-U
+/// at its prompt) starts the BBS's rz, as `sz` does: "rz" and Enter go
+/// ahead of the ZRQINIT. The BBS here runs rz when it reads that.
+#[test]
+fn a_zmodem_upload_starts_the_bbss_rz() {
+    let Some(rz) = lrzsz("rz") else { return };
+    let inbox = temp_dir("lrz-startrz-inbox");
+    let local = temp_dir("lrz-startrz-local");
+    let (a, a_data) = test_file(&local, "started.txt", 5_000);
+    // Three bytes, exactly: whatever follows is rz's.
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(r#"c=$(dd bs=1 count=3 2>/dev/null); [ "$c" = "$(printf 'rz\r')" ] && exec "$0""#)
+        .arg(rz)
+        .current_dir(&inbox);
+
+    let (listener, port) = listen();
+    let server = bbs(listener, cmd, b"Command: ", b"\r\nThanks!");
+    let (mut session, rx, _) = connect(port, "lrz-startrz");
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| row(s, 0) == "Command:");
+    session.start_upload(vec![a.clone()]).unwrap();
+    pump_until(&mut session, &rx, &mut events, |_, ev| finished(ev).is_some());
+
+    assert_eq!(finished(&events), Some(&Outcome::Completed(vec![a])));
+    assert_eq!(server.join().unwrap(), Some(0), "rz did not start, or failed");
+    assert_eq!(std::fs::read(inbox.join("started.txt")).unwrap(), a_data);
+}
+
 /// Drive a session from its events alone, as the window does between its
 /// ticks: `tick` every so often (or never), and the line's
 /// [`NetEvent::Sent`] passed on only if `sent`. Until `done`, or 30 s.

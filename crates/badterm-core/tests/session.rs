@@ -316,6 +316,54 @@ fn a_ymodem_g_upload_streams_on_the_lines_events() {
     assert_eq!(std::fs::read(bbs_dir.join("big.zip")).unwrap(), contents);
 }
 
+/// A ZMODEM upload started with nothing receiving, at a prompt that echoes
+/// what is typed: "rz" and Enter go first (to start the BBS's receiver),
+/// the echo of the ZRQINIT is not taken for an answer for ever, and the
+/// upload gives up after Synchronet's ten tries.
+#[test]
+fn a_zmodem_upload_at_an_echoing_prompt_gives_up() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let local = temp_dir("zecho-local");
+    let (file, _) = test_file(&local, "small.txt", 1_000);
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.write_all(b"Command: ").unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+        let end = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < end {
+            match sock.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    got.extend_from_slice(&buf[..n]);
+                    let _ = sock.write_all(&buf[..n]);
+                }
+                Err(_) => {}
+            }
+        }
+        got
+    });
+
+    let (mut session, rx) = dial(Entry { protocol: Protocol::Raw, ..telnet_entry(port) }, config("zecho"));
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| row(s, 0) == "Command:");
+    session.start_upload(vec![file]).unwrap();
+    pump_until(&mut session, &rx, &mut events, |_, ev| {
+        ev.iter().any(|e| matches!(e, SessionEvent::TransferFinished(_)))
+    });
+    let outcome = events.iter().find_map(|e| match e {
+        SessionEvent::TransferFinished(o) => Some(o.clone()),
+        _ => None,
+    });
+    assert!(matches!(&outcome, Some(Outcome::Failed(why)) if why.contains("no ZMODEM receiver")), "{outcome:?}");
+    session.hang_up();
+    let got = server.join().unwrap();
+    assert!(got.starts_with(b"rz\r**\x18B00"), "{:?}", String::from_utf8_lossy(&got[..got.len().min(40)]));
+    let asks = got.windows(5).filter(|w| w == b"**\x18B0").count();
+    assert_eq!(asks, 10, "ZRQINITs sent");
+}
+
 mod ssh {
     use std::sync::Arc;
 
