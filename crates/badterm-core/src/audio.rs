@@ -746,6 +746,8 @@ fn decode_aiff(d: &[u8]) -> Option<(u32, usize, Vec<f32>)> {
 fn decode_voc(d: &[u8]) -> Option<(u32, usize, Vec<f32>)> {
     let mut at = u16le(d, 20)? as usize;
     let (mut rate, mut channels, mut bits) = (0u32, 1usize, 8u16);
+    // Block 8's codec, for the block 1 after it.
+    let mut extended = None;
     let mut samples = Vec::new();
     while let Some(&kind) = d.get(at) {
         if kind == 0 {
@@ -756,14 +758,31 @@ fn decode_voc(d: &[u8]) -> Option<(u32, usize, Vec<f32>)> {
         at += 4 + size;
         let pcm = match kind {
             // Sound data: a time constant and a codec (0: 8-bit unsigned).
+            // After a block 8, its own time constant and codec are ignored.
             1 => {
-                if rate == 0 {
-                    rate = 1_000_000 / (256 - *body.first()? as u32);
-                }
-                (*body.get(1)? == 0).then(|| body.get(2..)).flatten()
+                let codec = match extended.take() {
+                    Some(codec) => codec,
+                    None => {
+                        if rate == 0 {
+                            rate = 1_000_000 / (256 - *body.first()? as u32);
+                        }
+                        *body.get(1)?
+                    }
+                };
+                (codec == 0).then(|| body.get(2..)).flatten()
             }
             // More of the same.
             2 => Some(body),
+            // Extended (how stereo and high rates are written): a time
+            // constant of 65536 - 256000000 / (channels * rate), a codec, and
+            // 1 for stereo; for the block 1 that follows.
+            8 => {
+                channels = if *body.get(3)? == 1 { 2 } else { 1 };
+                let tc = u16le(body, 0)? as u32;
+                rate = 256_000_000 / (channels as u32 * (65_536 - tc));
+                extended = Some(*body.get(2)?);
+                None
+            }
             // The newer header: rate, bits, channels, codec (0 or 4).
             9 => {
                 rate = u32le(body, 0)?;
@@ -891,6 +910,37 @@ mod tests {
         aiff.extend([0x40, 0x00, 0xC0, 0x00]);
         assert_eq!(&decode(&aiff).unwrap().wait()[..], &[16384, 16384, -16384, -16384]);
         assert!(decode(b"not a sound").is_none());
+    }
+
+    #[test]
+    fn a_stereo_voc_with_the_extended_block_plays_at_its_rate() {
+        // As ffmpeg and Creative's tools write stereo: block 8 (the real
+        // time constant, 65536 - 256000000 / (2 * 44100), 8-bit, stereo),
+        // then a block 1 whose own time constant (233: 43478 Hz, mono) is
+        // to be ignored, then more data in a block 2.
+        let mut voc = b"Creative Voice File\x1a\x1a\x00\x14\x01\x1f\x11".to_vec();
+        voc.extend([8, 4, 0, 0]);
+        voc.extend(62634u16.to_le_bytes());
+        voc.extend([0, 1]);
+        // Left loud, right quiet, 100 frames in all.
+        let frames = |n: usize| (0..n).flat_map(|_| [255u8, 128]).collect::<Vec<u8>>();
+        voc.extend([1, 2 + 120, 0, 0, 233, 0]);
+        voc.extend(frames(60));
+        voc.extend([2, 80, 0, 0]);
+        voc.extend(frames(40));
+        voc.push(0);
+        let pcm = decode(&voc).unwrap().wait().clone();
+        // 44107 Hz played at 44100: still 100 stereo frames, not 200.
+        assert!((99..=100).contains(&(pcm.len() / 2)), "{} frames", pcm.len() / 2);
+        // Both channels kept apart: left loud, right silent.
+        assert!(pcm.chunks(2).take(98).all(|f| f[0] > 30000 && f[1] == 0), "{:?}", &pcm[..8]);
+        // A mono VOC with no block 8 still takes block 1's own rate.
+        let mut mono = b"Creative Voice File\x1a\x1a\x00\x0a\x01\x29\x11".to_vec();
+        mono.extend([1, 2 + 100, 0, 0, 156, 0]);
+        mono.extend([255u8; 100]);
+        let pcm = decode(&mono).unwrap().wait().clone();
+        // 1 MHz / (256 - 156) = 10 kHz: 100 samples are 441 frames.
+        assert!((440..=442).contains(&(pcm.len() / 2)), "{} frames", pcm.len() / 2);
     }
 
     #[test]
