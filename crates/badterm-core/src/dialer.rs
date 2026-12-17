@@ -384,8 +384,8 @@ impl Entry {
         let value = self.unread(key).unwrap_or_default();
         let value: String = value.chars().filter(|c| !c.is_control()).take(24).collect();
         Some(format!(
-            "{} has a {what} this BadTerm cannot use ({value}): a newer BadTerm's. Choose another in its settings \
-             (E), or call it from the newer BadTerm.",
+            "{} has a {what} this BadTerm cannot read ({value}): a newer BadTerm's, or a hand edit of the file. \
+             Choose one in its settings (E), or call it from the newer BadTerm.",
             self.name
         ))
     }

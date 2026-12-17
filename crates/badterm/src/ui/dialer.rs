@@ -178,6 +178,9 @@ struct Form {
     focus: usize,
     /// The first field shown.
     top: usize,
+    /// Settings the entry has from a newer BadTerm, which this one cannot
+    /// read (see [`Entry::cannot_call`]), that have been chosen here since.
+    chosen: Vec<&'static str>,
     error: Option<String>,
     /// Browsing for a file or folder for this field (F2).
     browse: Option<(usize, FilePicker)>,
@@ -205,7 +208,8 @@ impl Form {
             (0, t(&e.name)),
             (F_GROUP, t(&e.group)),
             (F_ADDRESS, t(&e.host)),
-            (F_PORT, TextField::new(&e.port.to_string(), 5)),
+            // A newer BadTerm's port shows as it is, to be chosen again.
+            (F_PORT, TextField::new(&e.unread("port").unwrap_or_else(|| e.port.to_string()), 5)),
             (F_TERM, t(&e.term_type)),
             (F_USER, t(&e.username)),
             (F_PASSWORD, t(&password)),
@@ -242,6 +246,7 @@ impl Form {
             hide_status: e.hide_status,
             focus: 0,
             top: 0,
+            chosen: Vec::new(),
             browse: None,
             error: problem.clone(),
             base: e,
@@ -593,6 +598,17 @@ impl DialerUi {
                             // another BadTerm may have changed or called it
                             // since the form opened.
                             e = old.with_changes(&form.base, &e);
+                        }
+                        // What was chosen here stands over what a newer
+                        // BadTerm had there.
+                        let port_was = form.base.unread("port").unwrap_or_else(|| form.base.port.to_string());
+                        if form.text[F_PORT].value != port_was {
+                            form.chosen.push("port");
+                        }
+                        for key in &form.chosen {
+                            e.extra.0.remove(*key);
+                        }
+                        if let Some(old) = at.map(|i| dir.entries[i].clone()) {
                             // A password that moved (new user or address) or
                             // was cleared leaves the keychain.
                             let moved = secrets::account(&old) != secrets::account(&e);
@@ -631,6 +647,7 @@ impl DialerUi {
                         form.text[F_PORT] = TextField::new(&all[next].default_port().to_string(), 5);
                     }
                     form.protocol = all[next];
+                    form.chosen.push("protocol");
                 }
                 Key::Char(' ') | Key::Left | Key::Right if form.focus == F_ROWS => {
                     let all = dialer::SCREEN_MODES;
@@ -664,6 +681,7 @@ impl DialerUi {
                 }
                 Key::Char(' ') | Key::Left | Key::Right if form.focus == F_AUTO_LOGIN => {
                     form.auto_login = !form.auto_login;
+                    form.chosen.push("auto_login");
                 }
                 Key::Char(' ') | Key::Left | Key::Right if form.focus == F_RLOGIN_SWAP => {
                     form.rlogin_swap = !form.rlogin_swap;
@@ -1313,7 +1331,7 @@ fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
         match i {
             F_PROTOCOL => {
                 // A newer BadTerm's, until another is chosen here.
-                let newer = form.base.unread("protocol").filter(|_| form.protocol == form.base.protocol);
+                let newer = form.base.unread("protocol").filter(|_| !form.chosen.contains(&"protocol"));
                 let v = match newer {
                     Some(p) => format!("\u{25C4} {} \u{25BA} (a newer BadTerm's)", truncate(&p, 16)),
                     None => format!("\u{25C4} {:<7} \u{25BA}", form.protocol.name()),
@@ -1365,6 +1383,11 @@ fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
                 if form.baud != 0 {
                     label(s, fx + 15, yy, "(as over a modem)", t.note.fg(), bg);
                 }
+            }
+            F_AUTO_LOGIN if form.base.unread("auto_login").is_some() && !form.chosen.contains(&"auto_login") => {
+                let newer = form.base.unread("auto_login").unwrap_or_default();
+                let v = format!("\u{25C4} {} \u{25BA} (a newer BadTerm's)", truncate(&newer, 16));
+                text(s, fx, yy, fw, &v, fg, bg);
             }
             F_AUTO_LOGIN => {
                 let v = if form.auto_login { "On " } else { "Off" };
@@ -1635,6 +1658,49 @@ mod tests {
         want.sort();
         assert_eq!(d, want);
         assert_ne!(d, before);
+    }
+
+    /// A newer BadTerm's protocol and port show in the form as they are; Enter
+    /// keeps them, and they go once something else is chosen here (Telnet
+    /// and port 23 too, which this BadTerm reads them as).
+    #[test]
+    fn a_newer_badterms_settings_in_the_form() {
+        let text = "[[entry]]\nname = \"W\"\nhost = \"w.example\"\nprotocol = \"websocket\"\n\n\
+                    [[entry]]\nname = \"X\"\nhost = \"x.example\"\nport = \"abc\"\n";
+        let (mut ui, mut d) = (DialerUi::new(PathBuf::new(), Rc::new(Memory::default())), Directory::default());
+        for e in Directory::from_table(text.parse().unwrap()).entries {
+            d.add(e);
+        }
+        let shown = |ui: &mut DialerUi, d: &Directory| {
+            let mut s = Screen::new(COLS, ROWS, 0);
+            ui.draw(&mut s, d);
+            (0..ROWS).map(|y| Screen::row_text(s.row(y)) + "\n").collect::<String>()
+        };
+        assert!(shown(&mut ui, &d).contains("websock"), "the list's Type");
+        key(&mut ui, &mut d, Key::Char('e'));
+        let form = shown(&mut ui, &d);
+        assert!(form.lines().any(|l| l.contains("websocket") && l.contains("(a newer BadTerm's)")), "{form}");
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Changed));
+        assert!(d.entries[0].cannot_call().is_some(), "kept as it was");
+        // Telnet, chosen: on to the next one and back.
+        key(&mut ui, &mut d, Key::Char('e'));
+        let Mode::Edit(form) = &mut ui.mode else { panic!() };
+        form.focus = F_PROTOCOL;
+        key(&mut ui, &mut d, Key::Right);
+        key(&mut ui, &mut d, Key::Left);
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Changed));
+        assert_eq!((d.entries[0].cannot_call(), d.entries[0].protocol), (None, Protocol::Telnet));
+        // The port that cannot be read is shown, and must be another.
+        key(&mut ui, &mut d, Key::Down);
+        key(&mut ui, &mut d, Key::Char('e'));
+        let Mode::Edit(form) = &mut ui.mode else { panic!() };
+        assert_eq!(form.text[F_PORT].value, "abc");
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::None));
+        let Mode::Edit(form) = &mut ui.mode else { panic!() };
+        form.text[F_PORT] = TextField::new("23", 5);
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Changed));
+        assert_eq!((d.entries[1].cannot_call(), d.entries[1].port), (None, 23));
+        assert_eq!(d.entries.len(), 2);
     }
 
     /// An entry can offer the SSH agent's keys; it doesn't unless told.
