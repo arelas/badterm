@@ -345,10 +345,13 @@ pub struct App {
     tick: u64,
     next_tick: Instant,
     notice: Option<(String, Instant)>,
+    /// The call the notice is about (by its id), named on the bar if
+    /// another is on screen by then.
+    notice_from: Option<u64>,
     /// When the notice on the status bar came up, and those waiting their
-    /// turn (see [`App::notify`]).
+    /// turn, with the call each is about (see [`App::notify`]).
     notice_since: Instant,
-    notices: std::collections::VecDeque<String>,
+    notices: std::collections::VecDeque<(String, Option<u64>)>,
     startup: Option<Entry>,
     /// When the bell last rang, and until when the screen flashes for it.
     last_bell: Option<Instant>,
@@ -463,6 +466,7 @@ impl App {
             tick: 0,
             next_tick: Instant::now() + TICK,
             notice: None,
+            notice_from: None,
             notice_since: Instant::now(),
             notices: Default::default(),
             startup,
@@ -583,9 +587,25 @@ impl App {
     /// encryption, both show), and one longer than the bar shows a bar at a
     /// time (a key's fingerprint whole).
     fn notify(&mut self, msg: impl Into<String>) {
+        self.notify_about(None, msg);
+    }
+
+    /// The same, about the call with this id.
+    fn notify_about(&mut self, call: Option<u64>, msg: impl Into<String>) {
         let width = self.view_cols().saturating_sub(2).max(20);
-        self.notices.extend(ui::wrap(&msg.into(), width));
+        self.notices.extend(ui::wrap(&msg.into(), width).into_iter().map(|line| (line, call)));
         self.next_notice(Instant::now());
+    }
+
+    /// The notice on the bar, if it is up: one about a call that is not on
+    /// screen says which.
+    fn shown_notice(&self) -> Option<String> {
+        let (text, _) = self.notice.as_ref().filter(|(_, until)| Instant::now() < *until)?;
+        let other = self.notice_from.filter(|&id| self.tab().is_none_or(|tab| tab.id != id));
+        Some(match other.and_then(|id| self.tab_of(id)) {
+            Some(t) => format!("{} (tab {}): {text}", truncate(&self.tabs[t].session.entry.name, 24), t + 1),
+            None => text.clone(),
+        })
     }
 
     /// The next notice waiting takes the bar, once the one there has been
@@ -595,8 +615,9 @@ impl App {
         if shown && now < self.notice_since + NOTICE_READ {
             return;
         }
-        if let Some(next) = self.notices.pop_front() {
+        if let Some((next, from)) = self.notices.pop_front() {
             self.notice = Some((next, now + NOTICE_TIME));
+            self.notice_from = from;
             self.notice_since = now;
             self.request_redraw();
         }

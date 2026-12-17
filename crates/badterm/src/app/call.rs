@@ -121,15 +121,17 @@ impl App {
         }
     }
 
-    /// What a call off screen has to say, in the status bar, with which tab
-    /// it is in.
+    /// What a call has to say, in the status bar: off screen, with which tab
+    /// it is in; on screen, with that said too if another is on screen by
+    /// the time it is read.
     pub(super) fn notify_from(&mut self, t: usize, msg: impl Into<String>) {
         let msg = msg.into();
-        match self.tabs.get(t).filter(|_| t != self.active) {
-            Some(tab) => {
+        match self.tabs.get(t) {
+            Some(tab) if t != self.active => {
                 let name = truncate(&tab.session.entry.name, 24);
                 self.notify(format!("{name} (tab {}): {msg}", t + 1));
             }
+            Some(tab) => self.notify_about(Some(tab.id), msg),
             None => self.notify(msg),
         }
     }

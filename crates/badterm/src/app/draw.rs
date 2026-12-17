@@ -42,6 +42,7 @@ impl App {
         if self.status.cols() != cols {
             self.status = Screen::new(cols, 1, 0);
         }
+        let notice = self.shown_notice();
         let s = &mut self.status;
         s.fill_rect(0, 0, cols, 1, Cell::new(b' ', fg, bg));
         if let Some(v) =
@@ -61,7 +62,6 @@ impl App {
             };
             return ui::text(s, 0, 0, cols, &ui::fit_words(line, cols), fg, bg);
         }
-        let notice = self.notice.as_ref().filter(|(_, until)| Instant::now() < *until).map(|(m, _)| m.clone());
         if self.dialer_open {
             let help = notice.unwrap_or_else(|| match self.new_tab_dial {
                 true => format!("New tab \u{2502} {}", self.dialer.status_help()),

@@ -903,3 +903,43 @@ fn a_script_run_at_the_prompt_answers_it() {
     }
     assert_eq!(String::from_utf8_lossy(&s.heard()), "no");
 }
+
+/// A call's notice still on the bar once another call is on screen says
+/// which call it is about, as one raised off screen does.
+#[test]
+fn a_notice_names_its_call_once_another_is_shown() {
+    let mut s = Seat::with("notice-tab", |e| e.name = "Evening BBS".into());
+    let (id, entry) = (s.app.tabs[0].id, s.app.tabs[0].session.entry.clone());
+    let other = Entry { name: "Night BBS".into(), ..entry };
+    let mut night = Session::new(other, 80, 25, session_config(&s.home));
+    night.state = State::Connected;
+    s.app.tabs.push(Tab::new(night, id + 1, None));
+    let bar = |app: &mut App| {
+        app.draw_status();
+        Screen::row_text(app.status.row(0)).trim_end().to_string()
+    };
+    s.app.notify_from(0, "Capturing to Evening_BBS-2026-12-17-123056.ans");
+    assert!(
+        bar(&mut s.app).ends_with("\u{2502} Capturing to Evening_BBS-2026-12-17-123056.ans"),
+        "{}",
+        bar(&mut s.app)
+    );
+    s.app.show_tab(1);
+    assert!(
+        bar(&mut s.app).ends_with("\u{2502} Evening BBS (tab 1): Capturing to Evening_BBS-2026-12-17-123056.ans"),
+        "{}",
+        bar(&mut s.app)
+    );
+    // Back on its own call, as it was.
+    s.app.show_tab(0);
+    assert!(
+        bar(&mut s.app).ends_with("\u{2502} Capturing to Evening_BBS-2026-12-17-123056.ans"),
+        "{}",
+        bar(&mut s.app)
+    );
+    // One still waiting its turn, too.
+    s.app.notify_from(0, "Downloaded EVENING.ANS");
+    s.app.show_tab(1);
+    s.app.next_notice(Instant::now() + NOTICE_READ);
+    assert!(bar(&mut s.app).ends_with("\u{2502} Evening BBS (tab 1): Downloaded EVENING.ANS"), "{}", bar(&mut s.app));
+}
