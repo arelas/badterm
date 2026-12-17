@@ -719,7 +719,7 @@ impl Terminal {
         // A line starts after CR or LF, and also wherever the cursor is
         // where a CR would put it: a BBS clears the screen or moves the
         // cursor to column 1 and then sends its menu (SyncTERM does the same).
-        let at_line_start = self.line_start || self.screen.cursor().0 == 0;
+        let at_line_start = self.line_start || self.screen.cursor().0 == rip.text_left();
         match rip.byte(&mut self.screen, b, at_line_start, &mut io) {
             Feed::Pass => false,
             Feed::Done => {
@@ -788,6 +788,11 @@ impl Terminal {
             0x0C => self.screen.erase_display(2),
             0x0D => {
                 self.screen.carriage_return();
+                // In a RIP text window, to the window's left edge.
+                if let Some(left) = self.rip.as_ref().map(|r| r.text_left()).filter(|&l| l > 0) {
+                    let y = self.screen.cursor().1;
+                    self.screen.move_to(left, y);
+                }
                 self.line_start = true;
             }
             0x1B => self.state = State::Escape,

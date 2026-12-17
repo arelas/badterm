@@ -315,6 +315,8 @@ pub struct Rip {
     pub block: Option<BlockTransfer>,
     /// The text window, in text cells (x0, y0, x1, y1).
     text_window: (usize, usize, usize, usize),
+    /// `w` with all four corners 0: text is not shown, escapes included.
+    text_hidden: bool,
     /// The RIP line being read, from its `!`.
     line: Option<Vec<u8>>,
     /// A RIP line just ended with CR: its LF goes too.
@@ -411,6 +413,7 @@ impl Default for Rip {
             last: 0,
             block: None,
             text_window: (0, 0, COLS - 1, ROWS - 1),
+            text_hidden: false,
             line: None,
             eat_lf: false,
             scene: None,
@@ -610,7 +613,8 @@ impl Rip {
                 self.line = Some(vec![b]);
                 return Feed::Done;
             }
-            return Feed::Pass;
+            // With no text window, what is not RIP is not shown.
+            return if self.enabled && self.text_hidden { Feed::Done } else { Feed::Pass };
         };
         // `!` must be followed by `|`; otherwise it was text.
         if line.len() == 1 && b != b'|' {
@@ -646,6 +650,11 @@ impl Rip {
                 Feed::Done
             }
         }
+    }
+
+    /// The text window's left column, where a carriage return goes.
+    pub fn text_left(&self) -> usize {
+        self.text_window.0
     }
 
     /// A scene file a `1R` asked for: the caller plays it as if it came
@@ -685,10 +694,19 @@ impl Rip {
         match (level, op) {
             (0, b'w') => {
                 let (x0, y0, x1, y1) = (a.n2(), a.n2(), a.n2(), a.n2());
+                // All four 0: no text window, and text is not shown at all.
+                self.text_hidden = (x0, y0, x1, y1) == (0, 0, 0, 0);
+                if self.text_hidden {
+                    return;
+                }
                 // The corners come from the BBS: the first is clipped to the
                 // screen before the second is held to it, as SyncTERM does.
                 let (x0, y0) = (x0.min(COLS - 1), y0.min(ROWS - 1));
                 let (x1, y1) = (x1.clamp(x0, COLS - 1), y1.clamp(y0, ROWS - 1));
+                // The same window again leaves the cursor where it is.
+                if self.text_window == (x0, y0, x1, y1) {
+                    return;
+                }
                 self.text_window = (x0, y0, x1, y1);
                 s.set_scroll_region(self.text_window.1, self.text_window.3);
                 s.move_to(self.text_window.0, self.text_window.1);
@@ -1768,6 +1786,20 @@ mod tests {
             let (x, y) = t.screen.cursor();
             assert!(x < COLS && y < ROWS, "{:?}", String::from_utf8_lossy(w));
         }
+    }
+
+    #[test]
+    fn the_text_window_hides_and_keeps_its_left_edge() {
+        // All corners 0: no text is shown, escapes included, until a window.
+        let t = term(b"!|w0000000000\r\nhidden\x1b[5;5Hx\r\n!|w00002G1600\r\nshown");
+        assert!((0..ROWS).all(|y| !Screen::row_text(t.screen.row(y)).contains('x')));
+        assert_eq!(Screen::row_text(t.screen.row(0)), "shown");
+        // A window from column 10: a carriage return goes back to it.
+        let t = term(b"!|w0A050K0A00\r\nabc\r\ndef\r\n!|w0A050K0A00\r\nx");
+        assert_eq!(Screen::row_text(t.screen.row(5)), "          abc");
+        assert_eq!(Screen::row_text(t.screen.row(6)), "          def");
+        // The same window again left the cursor where it was.
+        assert_eq!(Screen::row_text(t.screen.row(7)), "          x");
     }
 
     #[test]

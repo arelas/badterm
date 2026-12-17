@@ -96,8 +96,10 @@ fonts and colors of a host terminal.
   about their size, and a title an artist filled in may fill wrongly. Buttons
   are drawn in their styles (bevelled, chiselled, sunken, recessed, icon
   and clipboard buttons, the label where the style puts it), and a
-  button's hot key, typed, sends its command. RIP support is partial: the
-  text window has no right edge, and RIPterm's own icons are not built in. BadTerm answers the BBS's RIP
+  button's hot key, typed, sends its command. A text window of all zeros hides text, and a carriage return goes to
+  the window's left edge. RIP support is partial: the text window has no
+  right edge and only the 8x8 font (no 7x8, 8x14 or 16x14 text), and
+  RIPterm's own icons are not built in. BadTerm answers the BBS's RIP
   query (`ESC [ !`), so the BBS knows to send them. Icons and scene
   files are kept in the BBS's folder of its file cache (or found in the
   downloads), and the BBS can ask whether you have them. RIP's own file

@@ -368,11 +368,6 @@ impl SyncTerm {
             }
             // JPEG XL is always there.
             ("Q", "JXL") => replies.extend_from_slice(b"\x1b[=1;1-n"),
-            // The version, in SyncTERM's form with BadTerm's own name.
-            ("VER", "") => {
-                let reply = concat!("\x1b_SyncTERM:VER;BadTerm ", env!("CARGO_PKG_VERSION"), "\x1b\\");
-                replies.extend_from_slice(reply.as_bytes());
-            }
             // C;Append is here (feature 102 of CTerm's feature query; 100 and
             // 101 are libsndfile's). A terminal without it says nothing, so a
             // BBS asks just before a query that is always answered.
@@ -781,14 +776,6 @@ mod tests {
         let img = decode_jxl(include_bytes!("../tests/data/red2048.jxl")).expect("decodes");
         assert_eq!((img.width, img.height), (2048, 2048));
         assert!(near(img.pixels[2048 * 2048 - 1], 0xFF0000));
-    }
-
-    #[test]
-    fn answers_the_version_query() {
-        let mut st = SyncTerm::default();
-        let mut s = Screen::new(80, 25, 0);
-        let reply = String::from_utf8(apc(&mut st, &mut s, "SyncTERM:VER")).unwrap();
-        assert_eq!(reply, format!("\x1b_SyncTERM:VER;BadTerm {}\x1b\\", env!("CARGO_PKG_VERSION")));
     }
 
     /// A JPEG XL file: `BADTERM_JXL=pic.jxl cargo test -p badterm-core jxl -- --ignored`
