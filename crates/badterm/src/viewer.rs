@@ -66,11 +66,6 @@ pub fn font_of_height(height: usize) -> Font {
     }
 }
 
-/// [`load_file`] for a file whose name isn't known.
-pub fn load(data: &[u8], font: u8, screen_only: bool) -> Art {
-    load_file(data, "", font, screen_only)
-}
-
 /// Play `data` into a terminal: as wide as SAUCE says (80 otherwise), in
 /// its font (unless `font` picks one) and with iCE colors if SAUCE or the
 /// art asks. `screen_only` keeps just the last 80x25 screen, as of a
@@ -150,7 +145,7 @@ fn load_bin(data: &[u8], sauce: Option<Sauce>) -> Art {
     let cols = sauce.as_ref().map_or(160, |s| s.width as usize).clamp(1, MAX_COLS);
     let ice = sauce.as_ref().is_some_and(|s| s.ice);
     let mut term = cell_screen(cols, data.len() / 2, ice);
-    for (i, pair) in data.chunks_exact(2).enumerate().take(cols * MAX_ROWS) {
+    for (i, pair) in data.as_chunks::<2>().0.iter().enumerate().take(cols * MAX_ROWS) {
         if let Some(c) = term.screen.cell_mut(i % cols, i / cols) {
             *c = pc_cell(pair[0], pair[1]);
         }
@@ -222,7 +217,7 @@ fn load_xbin(data: &[u8], sauce: Option<Sauce>) -> Option<Art> {
             match run >> 6 {
                 0 => {
                     let pairs = rest.get(..n * 2).unwrap_or(rest);
-                    cells.extend(pairs.chunks_exact(2).map(|p| (p[0], p[1])));
+                    cells.extend(pairs.as_chunks::<2>().0.iter().map(|&[c, a]| (c, a)));
                     rest = &rest[pairs.len()..];
                 }
                 1 | 2 => {
@@ -239,7 +234,7 @@ fn load_xbin(data: &[u8], sauce: Option<Sauce>) -> Option<Art> {
             }
         }
     } else {
-        cells.extend(rest.chunks_exact(2).map(|p| (p[0], p[1])));
+        cells.extend(rest.as_chunks::<2>().0.iter().map(|&[c, a]| (c, a)));
     }
     let bright_font = term.screen.look.bright_font;
     for (i, &(ch, attr)) in cells.iter().take(width * height).enumerate() {
@@ -341,19 +336,19 @@ mod tests {
         r[105] = 1;
         r[106..120].copy_from_slice(b"Amiga Topaz 2+");
         file.extend(r);
-        let art = load(&file, 0, false);
+        let art = load_file(&file, "", 0, false);
         assert_eq!(art.term.screen.cols(), 132);
         assert!(art.term.screen.ice_colors);
         assert_eq!(art.term.screen.look.fonts[0], 40);
         assert_eq!(art.rows, 25);
-        assert_eq!(load(&file, 42, false).term.screen.look.fonts[0], 42);
+        assert_eq!(load_file(&file, "", 42, false).term.screen.look.fonts[0], 42);
     }
 
     /// Art is drawn as art viewers and editors draw it, not as a call is.
     #[test]
     fn art_is_read_as_a_document() {
         let at = |data: &[u8], ch: u8| {
-            let art = load(data, 0, false);
+            let art = load_file(data, "", 0, false);
             let s = &art.term.screen;
             (0..s.rows()).find_map(|y| s.row(y).iter().position(|c| c.ch == ch).map(|x| (x, y)))
         };
@@ -368,7 +363,7 @@ mod tests {
         // One with CR LF keeps a lone LF's column.
         assert_eq!(at(b"ab\r\ncd\nX", b'X'), Some((2, 2)));
         // A captured call is shown as the call was.
-        let call = load(&[&full[..], b"\r\nX"].concat(), 0, true);
+        let call = load_file(&[&full[..], b"\r\nX"].concat(), "", 0, true);
         assert_eq!(call.term.screen.row(2)[0].ch, b'X');
     }
 
