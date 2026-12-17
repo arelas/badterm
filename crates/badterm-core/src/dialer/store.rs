@@ -78,6 +78,11 @@ pub struct DirectoryFile {
     /// It could be read, if it was there.
     readable: bool,
     damaged: bool,
+    /// The last save could not be made: what the directory in memory has
+    /// changed is not in the file yet.
+    unsaved: bool,
+    /// Keeping the backup has failed, and the log has said so.
+    backup_failed: bool,
     /// Something to tell the user about it.
     problem: Option<String>,
 }
@@ -103,10 +108,14 @@ pub(super) fn read(path: &Path) -> Result<Option<Contents>> {
     if text.trim().is_empty() {
         return Ok(None);
     }
-    let (table, whole) = files::read_toml(&text);
+    // (What is damaged is told by whoever reads it: see DirectoryFile.)
+    let (table, why) = files::read_toml_why(&text);
+    if let Some(why) = &why {
+        log::info!("{}: reading line by line: {why}", path.display());
+    }
     let mut directory = Directory::from_table(table);
     give_ids(&mut directory, None);
-    Ok(Some(Contents { directory, text, damaged: (!whole || !utf8).then_some(bytes) }))
+    Ok(Some(Contents { directory, text, damaged: (why.is_some() || !utf8).then_some(bytes) }))
 }
 
 impl Directory {
@@ -265,6 +274,7 @@ impl DirectoryFile {
     /// file it is empty.
     pub fn open(path: &Path) -> (DirectoryFile, Directory) {
         files::make_private(path);
+        files::clear_leftovers(path);
         let mut file = DirectoryFile {
             path: path.to_path_buf(),
             text: None,
@@ -275,6 +285,8 @@ impl DirectoryFile {
             older: false,
             readable: true,
             damaged: false,
+            unsaved: false,
+            backup_failed: false,
             problem: None,
         };
         match read(path) {
@@ -353,8 +365,21 @@ impl DirectoryFile {
     }
 
     /// Save what was changed in `dir` since it was last read or saved, and
-    /// take in what other BadTerms have changed in the file.
+    /// take in what other BadTerms have changed in the file. What could not
+    /// be saved is still changed in `dir`, and goes in with the next save.
     pub fn save(&mut self, dir: &mut Directory) -> Result<()> {
+        let saved = self.save_now(dir);
+        self.unsaved = saved.is_err();
+        saved
+    }
+
+    /// Whether the last save could not be made (a full disk, a folder that
+    /// cannot be written), so that changes are here and not in the file.
+    pub fn unsaved(&self) -> bool {
+        self.unsaved
+    }
+
+    fn save_now(&mut self, dir: &mut Directory) -> Result<()> {
         for e in &mut dir.entries {
             if e.id.is_empty() {
                 e.id = new_id(e);
@@ -385,6 +410,9 @@ impl DirectoryFile {
             self.back_up(before);
             files::write_private(&self.path, text.as_bytes())
                 .with_context(|| format!("writing {}", self.path.display()))?;
+            // Until a save is made, the file is still the one from before
+            // this run, and it is kept at the next try.
+            self.backed_up = true;
             self.text = Some(text);
             self.versioned = true;
             self.damaged = false;
@@ -423,14 +451,18 @@ impl DirectoryFile {
     }
 
     /// Keep the directory from before this run's first change beside it.
+    /// Until a save is made it is tried again at each (said in the log
+    /// once).
     fn back_up(&mut self, before: Option<String>) {
-        if std::mem::replace(&mut self.backed_up, true) {
+        if self.backed_up {
             return;
         }
         let Some(text) = before else { return };
         let name = self.path.file_name().unwrap_or_default().to_string_lossy();
         let to = self.path.with_file_name(format!("{name}.bak"));
-        if let Err(e) = files::write_private(&to, text.as_bytes()) {
+        if let Err(e) = files::write_private(&to, text.as_bytes())
+            && !std::mem::replace(&mut self.backup_failed, true)
+        {
             log::warn!("keeping {}: {e}", to.display());
         }
     }
@@ -726,6 +758,51 @@ mod tests {
         fs::write(&path, OLD).unwrap();
         file.save(&mut d).unwrap();
         assert_eq!(names(&d), ["Mine", "One", "Three", "Three", "Two"]);
+        clear(&path);
+    }
+
+    /// A save the folder would not take (as a full disk): the change is
+    /// held, said to be, and saved at the next try once it can be; and the
+    /// file from before this run is kept then, though the first try failed.
+    /// (Unix: a folder closed to writing; not as root, who writes anyway.)
+    #[cfg(unix)]
+    #[test]
+    fn a_change_the_folder_would_not_take_is_held() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = scratch("closed");
+        let folder = path.parent().unwrap().to_path_buf();
+        let was = "version = 1\n\n[[entry]]\nname = \"One\"\nhost = \"one.example\"\n";
+        fs::write(&path, was).unwrap();
+        let (mut file, mut d) = DirectoryFile::open(&path);
+        let open = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+        open(0o500);
+        if fs::write(folder.join("probe"), "").is_ok() {
+            open(0o700);
+            return clear(&path);
+        }
+        d.add(bbs("Two"));
+        assert!(file.save(&mut d).is_err());
+        assert!(file.unsaved());
+        assert_eq!(names(&d), ["One", "Two"], "held");
+        open(0o700);
+        file.save(&mut d).unwrap();
+        assert!(!file.unsaved());
+        assert_eq!(names(&Directory::load(&path).unwrap()), ["One", "Two"]);
+        assert_eq!(fs::read_to_string(path.with_file_name("dialer.toml.bak")).unwrap(), was);
+        clear(&path);
+    }
+
+    /// A save cut off (the program killed) left its temporary file: the
+    /// next start clears it away.
+    #[test]
+    fn a_start_clears_what_a_save_cut_off_left() {
+        let path = scratch("leftover");
+        fs::write(&path, OLD).unwrap();
+        let left = path.with_file_name(format!(".dialer.toml.{}-1.tmp", std::process::id().wrapping_add(1)));
+        fs::write(&left, OLD).unwrap();
+        let (_, d) = DirectoryFile::open(&path);
+        assert!(!left.exists());
+        assert_eq!(d, DirectoryFile::open(&path).1, "the file itself is as it was");
         clear(&path);
     }
 

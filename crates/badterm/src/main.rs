@@ -322,8 +322,9 @@ fn main() -> ExitCode {
             Ok(())
         }
         Command::Import(file, own) => app::import_into_directory(&paths, &file, own).map(|msg| println!("{msg}")),
-        Command::Export(file, passwords) => app::export_directory(&paths, &file, passwords)
-            .map(|n| println!("Exported {n} entries to {}", file.display())),
+        Command::Export(file, passwords) => {
+            app::export_directory(&paths, &file, passwords).map(|msg| println!("{msg}"))
+        }
         Command::Render(input, output, opts) => {
             viewer::render_file(&input, &output, opts).map(|(w, h)| println!("Wrote {} ({w}x{h})", output.display()))
         }

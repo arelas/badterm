@@ -31,6 +31,27 @@ impl App {
         }
     }
 
+    /// What "Exit BadTerm?" says: what exiting would end, or lose.
+    pub(super) fn exit_question(&self) -> String {
+        let live: Vec<&str> = self
+            .tabs
+            .iter()
+            .filter(|t| t.session.state == State::Connected)
+            .map(|t| t.session.entry.name.as_str())
+            .collect();
+        let mut msg = match live.as_slice() {
+            [] => String::new(),
+            [one] => format!("This hangs up the call to {one}."),
+            [_, _] => "This hangs up both calls.".to_string(),
+            many => format!("This hangs up all {} calls.", many.len()),
+        };
+        if self.directory_file.unsaved() {
+            let lost = "The dialing directory's changes could not be saved: exiting loses them.";
+            msg = if msg.is_empty() { lost.to_string() } else { format!("{msg} {lost}") };
+        }
+        msg
+    }
+
     pub(super) fn cell_width(&self) -> usize {
         if self.settings.nine_dot { 9 } else { 8 }
     }
@@ -71,9 +92,14 @@ impl App {
             return ui::text(s, 0, 0, cols, &ui::fit_words(&format!(" {help}"), cols), fg, bg);
         }
         let Some(tab) = self.tabs.get(self.active) else {
-            let help =
-                notice.unwrap_or_else(|| format!("{} Dialing directory  {} Help  {} Exit", hk("D"), hk("Z"), hk("X")));
-            let line = format!(" Not connected \u{2502} {help}");
+            // A notice has the bar to itself, as in a call: it is wrapped to
+            // the bar's width, and read whole.
+            let line = match notice {
+                Some(notice) => format!(" {notice}"),
+                None => {
+                    format!(" Not connected \u{2502} {} Dialing directory  {} Help  {} Exit", hk("D"), hk("Z"), hk("X"))
+                }
+            };
             return ui::text(s, 0, 0, cols, &ui::fit_words(&line, cols), fg, bg);
         };
         // With more than one call, a chip for each comes first.
@@ -134,6 +160,7 @@ impl App {
         }
         ui::take_spots();
         let crt = self.crt_mode();
+        let exit_question = if self.confirm_exit { self.exit_question() } else { String::new() };
         let Some(gfx) = self.gfx.as_mut() else { return };
         let size = gfx.window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
@@ -291,19 +318,7 @@ impl App {
                 let look = if frame.look_rows > 0 { frame.look } else { &own };
                 ui::metal::dim(&mut sc, look, frame.ice);
             }
-            let live: Vec<&str> = self
-                .tabs
-                .iter()
-                .filter(|t| t.session.state == State::Connected)
-                .map(|t| t.session.entry.name.as_str())
-                .collect();
-            let msg = match live.as_slice() {
-                [] => String::new(),
-                [one] => format!("This hangs up the call to {one}."),
-                [_, _] => "This hangs up both calls.".to_string(),
-                many => format!("This hangs up all {} calls.", many.len()),
-            };
-            ui::confirm_box(&mut sc, "Exit BadTerm?", &msg, &[("Y", "Exit"), ("N", "Stay")]);
+            ui::confirm_box(&mut sc, "Exit BadTerm?", &exit_question, &[("Y", "Exit"), ("N", "Stay")]);
             spots = ui::take_spots();
             confirm_screen = sc;
             let mut rows: Vec<&[Cell]> = (0..n).map(|y| confirm_screen.row(y)).collect();

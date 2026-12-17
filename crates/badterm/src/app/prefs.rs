@@ -142,8 +142,9 @@ impl App {
             }
             updater::State::Ready(next) => {
                 self.after_exit = Some(next.clone());
-                // A call is never hung up unasked.
-                match self.in_call() {
+                // A call is never hung up unasked, nor a change that could
+                // not be saved lost.
+                match self.in_call() || self.directory_unsaved() {
                     true => self.confirm_exit = true,
                     false => self.quit = true,
                 }

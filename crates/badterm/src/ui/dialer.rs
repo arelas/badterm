@@ -727,7 +727,8 @@ impl DialerUi {
                     let next = if key == Key::Left { (i + all.len() - 1) % all.len() } else { (i + 1) % all.len() };
                     form.encoding = all[next];
                 }
-                Key::Char(c) if form.focus == F_PORT && !c.is_ascii_digit() => {}
+                // (Ctrl-U clears it, as every field.)
+                Key::Char(c) if form.focus == F_PORT && !c.is_ascii_digit() && !mods.ctrl => {}
                 _ => {
                     if !OPTION_FIELDS.contains(&form.focus) {
                         form.text[form.focus].handle_key(key, mods);
@@ -1015,9 +1016,9 @@ impl DialerUi {
     }
 
     fn merge(&mut self, list: Imported, own: bool, dir: &mut Directory) -> Action {
-        let (left_out, with_own) = (list.left_out.clone(), list.with_own_in(dir));
+        let (left_out, with_own, differs) = (list.left_out.clone(), list.with_own_in(dir), list.differing_in(dir, own));
         let done = dir.merge(list.entries(own), own);
-        let msg = import_message(&done, dir, &left_out, if own { 0 } else { with_own });
+        let msg = import_message(&done, dir, &left_out, if own { 0 } else { with_own }, &differs);
         self.mode = Mode::Imported(msg, done);
         Action::Changed
     }
@@ -1273,8 +1274,9 @@ impl DialerUi {
             }
             Mode::ConfirmOwn(list) => {
                 let n = list.with_own_in(dir);
+                let say = if n == 1 { "says" } else { "say" };
                 let msg = format!(
-                    "{n} of its entries say where files go or what runs: captures, folders, scripts, keys, macros. \
+                    "{n} of its entries {say} where files go or what runs: captures, folders, scripts, keys, macros. \
                      Keep that? Only for a list of your own."
                 );
                 confirm_box(s, "Import", &msg, &[("N", "Leave that out"), ("Y", "Keep it")]);
@@ -1514,8 +1516,15 @@ fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
 }
 
 /// What an import did, in a few words: how many came, the group they are in,
-/// what was left out and why.
-pub fn import_message(done: &Merged, dir: &Directory, left_out: &[(String, String)], dropped: usize) -> String {
+/// what was left out and why. `differs`: the entries here already that the
+/// list says other things of, which are kept as they are.
+pub fn import_message(
+    done: &Merged,
+    dir: &Directory,
+    left_out: &[(String, String)],
+    dropped: usize,
+    differs: &[String],
+) -> String {
     let added = done.added.len();
     let new = if added == 1 { "1 new entry".to_string() } else { format!("{added} new entries") };
     let mut msg = match done.present.len() {
@@ -1525,7 +1534,14 @@ pub fn import_message(done: &Merged, dir: &Directory, left_out: &[(String, Strin
     let groups: Vec<&str> =
         done.added.iter().filter_map(|id| dir.position(id)).map(|i| dir.entries[i].group.trim()).collect();
     if let Some(&g) = groups.first().filter(|g| !g.is_empty() && groups.iter().all(|h| h == *g)) {
-        msg.push_str(&format!(" They are in the group \"{g}\" (G)."));
+        let they = if added == 1 { "It is" } else { "They are" };
+        msg.push_str(&format!(" {they} in the group \"{g}\" (G)."));
+    }
+    // What an import of one's own list changes in those already here.
+    match done.changed.len() {
+        0 => {}
+        1 => msg.push_str(" 1 entry already here took what the list says about files, keys and scripts."),
+        n => msg.push_str(&format!(" {n} entries already here took what the list says about files, keys and scripts.")),
     }
     if dropped > 0 {
         msg.push_str(&format!(" What {dropped} of them said about files, keys and scripts was left out."));
@@ -1533,6 +1549,25 @@ pub fn import_message(done: &Merged, dir: &Directory, left_out: &[(String, Strin
     if let [first, rest @ ..] = left_out {
         let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
         msg.push_str(&format!(" Left out, as BadTerm cannot call it: {} ({}){more}.", first.0, first.1));
+    }
+    // What the list says that did not come in, or came in beside what was
+    // here (a board moved, or renamed): the import changes no entry's own.
+    let some = |names: &[String]| match names {
+        [one] => (one.clone(), true),
+        [first, rest @ ..] => (format!("{first} and {} more", rest.len()), false),
+        [] => (String::new(), true),
+    };
+    if !differs.is_empty() {
+        let (who, one) = some(differs);
+        let is = if one { "is kept as it is" } else { "are kept as they are" };
+        msg.push_str(&format!(" {who} {is} here, though the list says otherwise."));
+    }
+    if !done.beside.is_empty() {
+        let (who, one) = some(&done.beside);
+        msg.push_str(&match one {
+            true => format!(" {who} was added beside one here by that name or at that address."),
+            false => format!(" {who} were added beside ones here by those names or at those addresses."),
+        });
     }
     msg
 }
@@ -1753,6 +1788,22 @@ mod tests {
         assert_eq!(d.entries.len(), 2);
     }
 
+    /// Ctrl-U clears the port, as it does every field of the form; a
+    /// letter is no port.
+    #[test]
+    fn ctrl_u_clears_the_port_too() {
+        let (mut ui, mut d) = (DialerUi::new(PathBuf::new(), Rc::new(Memory::default())), dir());
+        key(&mut ui, &mut d, Key::Char('e'));
+        let Mode::Edit(form) = &mut ui.mode else { panic!() };
+        form.focus = F_PORT;
+        ui.handle_key(Key::Char('u'), Mods { ctrl: true, ..Mods::default() }, &mut d);
+        for c in "2x6698".chars() {
+            key(&mut ui, &mut d, Key::Char(c));
+        }
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Changed));
+        assert_eq!(d.entries[0].port, 26698);
+    }
+
     /// The system password's note says when Alt-L sends it: third on
     /// telnet, at once where the protocol has logged in with the others.
     #[test]
@@ -1952,6 +2003,62 @@ mod tests {
         assert!(matches!(key(&mut ui, &mut d, Key::Escape), Action::None));
         assert_eq!(d.entries.len(), 2);
         std::fs::remove_dir_all(&files).unwrap();
+    }
+
+    /// One's own list, for a board that is here: the question and the
+    /// answer say what it does, in the singular where it is one.
+    #[test]
+    fn an_own_list_says_what_it_changed() {
+        let files = scratch("own-changed");
+        let list = files.join("mine.toml");
+        std::fs::write(
+            &list,
+            "[[entry]]\nname = \"alpha.example.org\"\nhost = \"alpha.example.org\"\nscript = \"x.rhai\"\n",
+        )
+        .unwrap();
+        let (mut ui, mut d) = (DialerUi::new(files.clone(), Rc::new(Memory::default())), dir());
+        assert!(matches!(ui.import(&list, &mut d), Action::None));
+        let mut s = Screen::new(COLS, ROWS, 0);
+        ui.draw(&mut s, &d);
+        let shown: String = (0..ROWS).map(|y| Screen::row_text(s.row(y)) + " ").collect();
+        assert!(shown.contains("1 of its entries says where files go"), "{shown}");
+        assert!(matches!(key(&mut ui, &mut d, Key::Char('y')), Action::Changed));
+        assert_eq!(d.entries[0].script, "x.rhai");
+        let Mode::Imported(msg, _) = &ui.mode else { panic!() };
+        assert_eq!(
+            msg,
+            "Imported 0 new entries (1 already present). 1 entry already here took what the list says about files, \
+             keys and scripts."
+        );
+        key(&mut ui, &mut d, Key::Enter);
+        // One new board of a list: "it is in the group".
+        let one = files.join("solo.lst");
+        std::fs::write(&one, "[Solo]\n\tAddress=solo.example\n").unwrap();
+        ui.import(&one, &mut d);
+        let Mode::Imported(msg, _) = &ui.mode else { panic!() };
+        assert_eq!(msg, "Imported 1 new entry. It is in the group \"solo\" (G).");
+        std::fs::remove_dir_all(&files).unwrap();
+    }
+
+    /// What an import kept as it was, and what it added beside a board that
+    /// was here, in the singular and the plural.
+    #[test]
+    fn an_import_says_what_it_kept_and_added_beside() {
+        let d = dir();
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let one = Merged { present: names(&["A"]), beside: names(&["B"]), ..Merged::default() };
+        assert_eq!(
+            import_message(&one, &d, &[], 0, &names(&["A"])),
+            "Imported 0 new entries (1 already present). A is kept as it is here, though the list says otherwise. B \
+             was added beside one here by that name or at that address."
+        );
+        let more = Merged { present: names(&["A", "D", "E"]), beside: names(&["B", "C"]), ..Merged::default() };
+        assert_eq!(
+            import_message(&more, &d, &[], 0, &names(&["A", "D", "E"])),
+            "Imported 0 new entries (3 already present). A and 2 more are kept as they are here, though the list \
+             says otherwise. B and 1 more were added beside ones here by those names or at those addresses."
+        );
+        assert_eq!(import_message(&Merged::default(), &d, &[], 0, &[]), "Imported 0 new entries.");
     }
 
     /// A thousand boards from a list: in a group of their own, and gone

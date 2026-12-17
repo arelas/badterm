@@ -460,10 +460,11 @@ impl Entry {
     }
 }
 
-/// Two names of one entry: SyncTERM's list keeps the first 30 letters.
+/// Two names of one entry: one may be as SyncTERM's list has the other (the
+/// first 30 letters, in the PC's characters, and "Name (2)" for the second
+/// of two by one name).
 fn same_name(a: &str, b: &str) -> bool {
-    let (a, b) = (a.trim().to_lowercase(), b.trim().to_lowercase());
-    a == b || syncterm::short_name(&a) == syncterm::short_name(&b)
+    a.trim().to_lowercase() == b.trim().to_lowercase() || syncterm::listed_as(a, b) || syncterm::listed_as(b, a)
 }
 
 /// An entry's id from what is in it: the same in every BadTerm that reads
@@ -849,8 +850,23 @@ impl Directory {
     /// and scripts, where the entry has nothing.
     pub fn merge(&mut self, new: Vec<Entry>, own: bool) -> Merged {
         let mut done = Merged::default();
+        // The names, systems and accounts that were here: a new entry by
+        // one of those names, or at one of those under another name, may
+        // be a board the list has moved, or named anew.
+        let name = |e: &Entry| e.name.trim().to_lowercase();
+        let names: HashSet<String> = self.entries.iter().map(name).collect();
+        let systems: HashSet<String> = self.entries.iter().map(Entry::system_id).collect();
+        let accounts: HashSet<(String, String)> =
+            self.entries.iter().map(|e| (e.system_id(), e.username.to_lowercase())).collect();
         for e in new {
             let Some(at) = self.entries.iter().position(|x| x.is_also(&e)) else {
+                let here = match e.username.is_empty() {
+                    true => systems.contains(&e.system_id()),
+                    false => accounts.contains(&(e.system_id(), e.username.to_lowercase())),
+                };
+                if here || names.contains(&name(&e)) {
+                    done.beside.push(e.name.clone());
+                }
                 done.added.push(self.add(e));
                 continue;
             };
@@ -892,6 +908,9 @@ pub struct Merged {
     pub present: Vec<String>,
     /// Those of them that got something from the list, as they were before.
     pub changed: Vec<Entry>,
+    /// The names of the new ones beside a board that was here by that name,
+    /// or at that address under another.
+    pub beside: Vec<String>,
 }
 
 #[cfg(test)]

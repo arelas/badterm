@@ -584,6 +584,39 @@ pub(super) fn short_name(name: &str) -> String {
     name.trim_end().to_string()
 }
 
+/// A name as it comes back from a list [`write`] wrote, to compare: cut to
+/// SyncTERM's room, in the PC's characters (a letter they lack is a `?`),
+/// in small letters.
+fn as_listed(name: &str) -> String {
+    let back = |c: char| match c {
+        c if c.is_ascii() => c,
+        c => match cp437::from_unicode(c) {
+            // (A list is read with the ones below a blank as line ends and
+            // such, not as their little pictures.)
+            Some(b) if b < 0x80 => char::from(b),
+            Some(b) => cp437::to_unicode(b),
+            None => '?',
+        },
+    };
+    let name: String = short_name(name).chars().map(back).filter(|c| !c.is_control()).collect();
+    name.trim().to_lowercase()
+}
+
+/// Whether `listed`, a name read from a list, is how [`write`] writes
+/// `name`: cut short, in the PC's characters, and, as the second of two by
+/// one name, as `Name (2)`.
+pub(super) fn listed_as(name: &str, listed: &str) -> bool {
+    if as_listed(name) == as_listed(listed) {
+        return true;
+    }
+    let numbered = listed.trim_end().strip_suffix(')').and_then(|s| s.rsplit_once(" ("));
+    let Some((stem, n)) = numbered.filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) else {
+        return false;
+    };
+    let room = NAME_MAX.saturating_sub(n.len() + 3);
+    as_listed(&short_name(name).chars().take(room).collect::<String>()) == as_listed(stem)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::sample;
