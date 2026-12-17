@@ -60,8 +60,9 @@ const ROWS: usize = 25;
 /// Terminal rows plus the status bar.
 const GRID_ROWS: usize = ROWS + 1;
 const SCROLLBACK_LINES: usize = 10_000;
-/// Cursor blink half-period; text blinks at half this rate.
-const TICK: Duration = Duration::from_millis(267);
+/// Cursor blink half-period, as on a PC (SyncTERM's 133 ms); text blinks
+/// at half this rate.
+const TICK: Duration = Duration::from_millis(133);
 const NOTICE_TIME: Duration = Duration::from_secs(4);
 /// How often to ask for a newer version, in a BadTerm left running.
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);

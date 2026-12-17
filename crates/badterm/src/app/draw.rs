@@ -330,7 +330,8 @@ impl App {
         self.renderer.set_layout(base, cell_w, cols, frame.rows.len());
         // Steady: what blinks stays on.
         let steady = !self.settings.blinking;
-        self.renderer.draw(&frame, steady || (self.tick / 2).is_multiple_of(2), steady || self.tick.is_multiple_of(2));
+        let (text_on, cursor_on) = blink_phases(self.tick, shown_encoding);
+        self.renderer.draw(&frame, steady || text_on, steady || cursor_on);
         if self.flash_until.is_some() {
             self.renderer.flash(text_rows);
         }
@@ -579,6 +580,26 @@ pub(super) fn bbs_graphics(session: &Session) -> Option<crate::render::Graphics<
     })
 }
 
+/// Whether blinking text and the cursor show at tick `tick`. A PC's screen
+/// blinks as a VGA (and SyncTERM) does: the cursor every 133 ms, a tick, and
+/// text every 266. The 8-bit machines' and the others' blink at half that.
+fn blink_phases(tick: u64, encoding: Option<Encoding>) -> (bool, bool) {
+    let other = matches!(
+        encoding,
+        Some(
+            Encoding::Petscii
+                | Encoding::C128
+                | Encoding::Atascii
+                | Encoding::Viewdata
+                | Encoding::Mode7
+                | Encoding::Igs
+                | Encoding::Skypix
+        )
+    );
+    let t = if other { tick / 2 } else { tick };
+    ((t / 2).is_multiple_of(2), t.is_multiple_of(2))
+}
+
 /// A failure as people read it: without the system's "(os error 111)".
 fn plain_error(err: &str) -> String {
     let mut s = err.to_string();
@@ -594,6 +615,20 @@ fn plain_error(err: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Text blinks about twice a second on a PC's screen, as on a VGA and
+    /// in SyncTERM (266 ms on, 266 off), and the cursor twice as fast.
+    #[test]
+    fn blinking_at_a_pcs_rate() {
+        let toggles = |enc: Option<Encoding>, which: fn((bool, bool)) -> bool| {
+            let ms = (0..60u64).filter(|&t| which(blink_phases(t, enc)) != which(blink_phases(t + 1, enc))).count();
+            60 * TICK.as_millis() as usize / ms
+        };
+        for enc in [None, Some(Encoding::Cp437), Some(Encoding::Utf8)] {
+            assert_eq!((toggles(enc, |p| p.0), toggles(enc, |p| p.1)), (266, 133));
+        }
+        assert_eq!((toggles(Some(Encoding::Petscii), |p| p.0), toggles(Some(Encoding::Petscii), |p| p.1)), (532, 266));
+    }
 
     /// Windows with one, two and no kept buffers all show the picture,
     /// whatever changes and whenever the whole of it is asked for.
