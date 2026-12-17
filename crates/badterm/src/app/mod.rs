@@ -182,7 +182,7 @@ impl Paths {
             }
         };
         let files = directories::UserDirs::new()
-            .map(|u| u.download_dir().unwrap_or(u.home_dir()).to_path_buf())
+            .map(|u| downloads_folder(u.download_dir(), u.home_dir()))
             .unwrap_or_else(|| PathBuf::from("."));
         Paths {
             directory: config.join("dialer.toml"),
@@ -201,6 +201,13 @@ impl Paths {
             logs: state.join("logs"),
         }
     }
+}
+
+/// The user's downloads folder: the system's, or (on a Linux without an
+/// XDG user-dirs entry for it) `Downloads` in the home folder, as SyncTERM
+/// falls back to.
+fn downloads_folder(system: Option<&std::path::Path>, home: &std::path::Path) -> PathBuf {
+    system.map_or_else(|| home.join("Downloads"), std::path::Path::to_path_buf)
 }
 
 struct Gfx {
@@ -1276,6 +1283,16 @@ mod cli_tests {
             assert!(kept.starts_with(dir), "{}", kept.display());
         }
         assert_eq!(p.directory, dir.join("dialer.toml"));
+    }
+
+    /// Downloads go to Downloads/BadTerm, as the README says, even where
+    /// the desktop names no downloads folder (no `user-dirs.dirs`).
+    #[test]
+    fn downloads_are_in_downloads() {
+        let home = std::path::Path::new("/home/caller");
+        assert_eq!(downloads_folder(None, home), home.join("Downloads"));
+        let own = std::path::Path::new("/home/caller/Telechargements");
+        assert_eq!(downloads_folder(Some(own), home), own);
     }
 
     /// The day in a file's name is the user's, not Greenwich's.
