@@ -46,6 +46,18 @@ impl Selection {
             }
     }
 
+    /// The web address the selection is, if it is exactly one (a double
+    /// click on it): its text whole, over the end of a row too, as it is
+    /// opened.
+    pub fn url(&self, rows: &[&[Cell]]) -> Option<String> {
+        let (first, last) = self.ends();
+        let cols = rows.first()?.len();
+        let found = url_at(rows, first).filter(|&(_, a, b)| self.shape == Shape::Run && (a, b) == (first, last));
+        found.map(|_| {
+            (first.1 * cols + first.0..=last.1 * cols + last.0).map(|i| rows[i / cols][i % cols].ch as char).collect()
+        })
+    }
+
     /// The selected part of each row in `rows`.
     pub fn lines<'a>(&self, rows: &[&'a [Cell]]) -> Vec<&'a [Cell]> {
         let ((x0, y0), (x1, y1)) = self.ends();
@@ -254,6 +266,14 @@ mod tests {
         assert_eq!(url(20, 2).as_deref(), Some("http://example.org/a/long/one?q=1"));
         assert_eq!(url(3, 3), url(20, 2));
         assert_eq!(url_at(&rows, (3, 3)).map(|(_, a, b)| (a, b)), Some(((15, 2), (7, 3))));
+        // A double click on one copies it whole, as it is written.
+        let picked = |at: At| {
+            let (a, b) = Grain::Word.around(&rows, at);
+            stretch((a, b), (a, b), Shape::Run).url(&rows)
+        };
+        assert_eq!(picked((3, 3)).as_deref(), Some("http://example.org/a/long/one?q=1"));
+        assert_eq!(picked((8, 1)).as_deref(), Some("www.vortexbbs.com"));
+        assert_eq!(picked((0, 2)), None);
         // Nothing that is not the web's.
         assert_eq!((url(10, 4), url(22, 4)), (None, None));
         for bad in ["file:///etc/passwd", "javascript:alert(1)", "https://", "calc.exe", "http://a b", "-http://x"] {

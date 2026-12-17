@@ -384,6 +384,12 @@ fn double_clicks_and_rectangles() {
     s.up((6, 1));
     // (Windows's clipboard has CR LF between lines.)
     assert_eq!(s.copied(), if cfg!(windows) { "two\r\ndef" } else { "two\ndef" });
+    // An address that runs over the end of a row is copied whole.
+    s.hold(ModifiersState::empty());
+    s.says("\x1b[2J\x1b[1;60Hsee https://example.com/a/very/long/path/to/the/next/row.html ok");
+    s.click(MouseButton::Left, (10, 1));
+    s.click(MouseButton::Left, (10, 1));
+    assert_eq!(s.copied(), "https://example.com/a/very/long/path/to/the/next/row.html");
 }
 
 #[test]
