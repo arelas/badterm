@@ -483,8 +483,8 @@ impl Screen {
         // New columns get a stop every 8, as a terminal starts.
         let old = self.tab_stops.len();
         self.tab_stops.resize(cols, false);
-        for x in old..cols {
-            self.tab_stops[x] = x % 8 == 0;
+        for (x, stop) in self.tab_stops.iter_mut().enumerate().skip(old) {
+            *stop = x % 8 == 0;
         }
     }
 
