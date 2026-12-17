@@ -20,14 +20,14 @@
 //! BBS's Kermit is receiving.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File};
-use std::io::{BufWriter, Read, Write};
+use std::fs::File;
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
-use crate::transfer::{self, Common, Direction, Outcome, Progress};
+use crate::transfer::{self, Common, Direction, Outcome, PartFile, Progress};
 
 const SOH: u8 = 0x01;
 const CR: u8 = 0x0D;
@@ -187,7 +187,13 @@ impl Params {
                 (Some(a), Some(b)) => unchar(a) as usize * 95 + unchar(b) as usize,
                 _ => 500,
             };
-            p.maxlx = Some(if len == 0 { 500 } else { len });
+            match len {
+                0 => p.maxlx = Some(500),
+                // No longer than a short packet: short packets, then.
+                // (A length of 1 once made the room for data negative.)
+                1..=94 => p.capas &= !CAP_LONG,
+                _ => p.maxlx = Some(len),
+            }
         }
         p
     }
@@ -283,7 +289,9 @@ impl Link {
 
     /// How much data fits in one packet for the other side.
     fn room(&self) -> usize {
-        if self.long { self.send_max - self.chkt as usize - 7 } else { self.send_max - 2 - self.chkt as usize }
+        let header = if self.long { 7 } else { 2 };
+        // Never less than an encoded byte or two, whatever was asked.
+        self.send_max.saturating_sub(header + self.chkt as usize).max(5)
     }
 
     /// Encode as much of `src` as fits in `room` bytes; returns the encoded
@@ -465,8 +473,20 @@ fn seq_after(a: u8, b: u8) -> usize {
 }
 
 enum Role {
-    Receive { dir: PathBuf, file: Option<(BufWriter<File>, PathBuf)>, saved: Vec<PathBuf> },
-    Send { queue: VecDeque<PathBuf>, file: Option<(File, PathBuf)>, sent: Vec<PathBuf>, eof: bool, skip: bool },
+    /// `modified`: the date the sender gave the file (seconds since 1970).
+    Receive {
+        dir: PathBuf,
+        file: Option<PartFile>,
+        saved: Vec<PathBuf>,
+        modified: Option<u64>,
+    },
+    Send {
+        queue: VecDeque<PathBuf>,
+        file: Option<(File, PathBuf)>,
+        sent: Vec<PathBuf>,
+        eof: bool,
+        skip: bool,
+    },
 }
 
 /// A Kermit transfer, either way.
@@ -495,7 +515,7 @@ impl Kermit {
     /// Receive files into `dir`. Feed it the BBS's Send-Init packet (or
     /// wait for it).
     pub fn receive(dir: PathBuf) -> Kermit {
-        Kermit::new(Role::Receive { dir, file: None, saved: Vec::new() }, Direction::Download)
+        Kermit::new(Role::Receive { dir, file: None, saved: Vec::new(), modified: None }, Direction::Download)
     }
 
     /// Send files to a Kermit that is ready to receive.
@@ -620,9 +640,9 @@ impl Kermit {
 
     fn drop_partial(&mut self) {
         if let Role::Receive { file, .. } = &mut self.role
-            && let Some((_, path)) = file.take()
+            && let Some(f) = file.take()
         {
-            let _ = fs::remove_file(path);
+            f.discard();
         }
     }
 
@@ -788,14 +808,17 @@ impl Kermit {
             }
             (State::Data, b'A') => {
                 self.c.progress.file_size = attribute_size(&p.data);
+                if let Role::Receive { modified, .. } = &mut self.role {
+                    *modified = attribute_date(&p.data);
+                }
                 self.ack(p.seq, b"Y", out);
             }
             (State::Data, b'D') => {
                 let data = self.link.decode(&p.data);
-                if let Role::Receive { file: Some((f, path)), .. } = &mut self.role
+                if let Role::Receive { file: Some(f), .. } = &mut self.role
                     && let Err(e) = f.write_all(&data)
                 {
-                    let msg = format!("writing {}: {e}", path.display());
+                    let msg = format!("writing {}: {e}", f.path().display());
                     return self.fail(msg, out);
                 }
                 self.c.progress.file_bytes += data.len() as u64;
@@ -804,18 +827,20 @@ impl Kermit {
             (State::Data, b'Z') => {
                 // "D" in the data: the sender discarded the file.
                 let discard = self.link.decode(&p.data).first() == Some(&b'D');
-                if let Role::Receive { file, saved, .. } = &mut self.role
-                    && let Some((mut f, path)) = file.take()
+                if let Role::Receive { file, saved, modified, .. } = &mut self.role
+                    && let Some(f) = file.take()
                 {
                     if discard {
-                        drop(f);
-                        let _ = fs::remove_file(&path);
-                    } else if let Err(e) = f.flush() {
-                        let msg = format!("writing {}: {e}", path.display());
-                        return self.fail(msg, out);
+                        f.discard();
                     } else {
-                        saved.push(path);
-                        self.c.progress.files_done += 1;
+                        let shown = f.path().display().to_string();
+                        match f.finish(modified.take()) {
+                            Ok(path) => {
+                                saved.push(path);
+                                self.c.progress.files_done += 1;
+                            }
+                            Err(e) => return self.fail(format!("writing {shown}: {e}"), out),
+                        }
                     }
                 }
                 self.ack(p.seq, &[], out);
@@ -826,10 +851,11 @@ impl Kermit {
     }
 
     fn open(&mut self, name: &str) -> std::io::Result<PathBuf> {
-        let Role::Receive { dir, file, .. } = &mut self.role else { unreachable!("receiving") };
-        fs::create_dir_all(&*dir)?;
-        let path = transfer::unique_path(dir, name)?;
-        *file = Some((BufWriter::new(File::create(&path)?), path.clone()));
+        let Role::Receive { dir, file, modified, .. } = &mut self.role else { unreachable!("receiving") };
+        let f = PartFile::create(dir, name)?;
+        let path = f.path().to_path_buf();
+        *file = Some(f);
+        *modified = None;
         let p = &mut self.c.progress;
         p.file_name = name.to_string();
         p.file_size = None;
@@ -871,6 +897,11 @@ impl Kermit {
                 let digits = size.to_string();
                 let mut data = vec![b'1', tochar(digits.len() as u8)];
                 data.extend_from_slice(digits.as_bytes());
+                // And its date, as Kermit gives it: local time.
+                if let Some(date) = self.file_date() {
+                    data.extend_from_slice(&[b'#', tochar(date.len() as u8)]);
+                    data.extend_from_slice(date.as_bytes());
+                }
                 self.state = State::Attrs;
                 self.put(b'A', &data, out);
             }
@@ -923,6 +954,13 @@ impl Kermit {
             Role::Send { file: Some((f, _)), .. } => f.metadata().map(|m| m.len()).unwrap_or(0),
             _ => 0,
         }
+    }
+
+    /// The file's date, as Kermit's `#` attribute has it.
+    fn file_date(&self) -> Option<String> {
+        let Role::Send { file: Some((f, _)), .. } = &self.role else { return None };
+        let when: chrono::DateTime<chrono::Local> = f.metadata().and_then(|m| m.modified()).ok()?.into();
+        Some(when.format("%Y%m%d %H:%M:%S").to_string())
     }
 
     /// Open the next file and send its header, or end the batch.
@@ -1090,6 +1128,33 @@ impl Kermit {
     }
 }
 
+/// The file date from an attribute packet (`#`, "yyyymmdd hh:mm:ss" or
+/// "yymmdd", in local time), in seconds since 1970.
+fn attribute_date(data: &[u8]) -> Option<u64> {
+    use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
+    let mut i = 0;
+    while i + 1 < data.len() {
+        let (tag, len) = (data[i], unchar(data[i + 1]) as usize);
+        let value = data.get(i + 2..i + 2 + len)?;
+        if tag == b'#' {
+            let text = std::str::from_utf8(value).ok()?.trim();
+            let (day, time) = text.split_once(' ').unwrap_or((text, "00:00:00"));
+            let day = match day.len() {
+                8 => NaiveDate::parse_from_str(day, "%Y%m%d").ok()?,
+                6 => NaiveDate::parse_from_str(&format!("19{day}"), "%Y%m%d").ok()?,
+                _ => return None,
+            };
+            let time = chrono::NaiveTime::parse_from_str(time, "%H:%M:%S")
+                .or_else(|_| chrono::NaiveTime::parse_from_str(time, "%H:%M"))
+                .ok()?;
+            let at = Local.from_local_datetime(&NaiveDateTime::new(day, time)).earliest()?;
+            return u64::try_from(at.timestamp()).ok();
+        }
+        i += 2 + len;
+    }
+    None
+}
+
 /// The file size from an attribute packet: `1` (bytes) or `!` (KiB).
 fn attribute_size(data: &[u8]) -> Option<u64> {
     let mut i = 0;
@@ -1110,6 +1175,8 @@ fn attribute_size(data: &[u8]) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1278,5 +1345,45 @@ mod tests {
         assert_eq!(out[0], SOH);
         assert_eq!(out[3], b'E');
         assert_eq!(rx.c.outcome, Some(Outcome::Cancelled));
+    }
+
+    /// A sender's S packet naming a long-packet length of 1 to 20 bytes,
+    /// then F: no crash (it once took all the tabs down), and an answer.
+    #[test]
+    fn tiny_long_packet_lengths() {
+        for maxlx in (1..=20).chain([94, 95, 500]) {
+            // MAXL TIME NPAD PADC EOL QCTL QBIN CHKT REPT CAPAS WINDO MAXLX1 MAXLX2
+            let params = [
+                126,
+                42,
+                32,
+                64,
+                45,
+                35,
+                89,
+                49,
+                126,
+                32 + CAP_LONG,
+                32,
+                tochar((maxlx / 95) as u8),
+                tochar((maxlx % 95) as u8),
+            ];
+            let packet = |seq: u8, kind: u8, data: &[u8]| {
+                let mut b = vec![tochar(data.len() as u8 + 3), tochar(seq), kind];
+                b.extend_from_slice(data);
+                b.extend(block_check(1, &b));
+                let mut o = vec![SOH];
+                o.extend(b);
+                o.push(CR);
+                o
+            };
+            let mut k = Kermit::receive(temp_dir("maxlx"));
+            let mut out = Vec::new();
+            k.c.input(&packet(0, b'S', &params));
+            k.pump(&mut out);
+            k.c.input(&packet(1, b'F', b"A.TXT"));
+            k.pump(&mut out);
+            assert!(!out.is_empty(), "MAXLX {maxlx}: no answer");
+        }
     }
 }

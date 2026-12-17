@@ -40,6 +40,8 @@ pub(super) enum Front {
     Upload,
     Download,
     Transfer,
+    /// Why a call failed, with what can be done about it.
+    Failure,
     /// The BBS's screen.
     Terminal,
     /// No call, and nothing else open.
@@ -92,6 +94,7 @@ impl App {
             Some(t) if t.upload_prompt.is_some() => Front::Upload,
             Some(t) if t.download_prompt.is_some() => Front::Download,
             Some(t) if t.session.transfer().is_some() => Front::Transfer,
+            Some(t) if t.failure_shown() => Front::Failure,
             Some(_) => Front::Terminal,
         }
     }
@@ -223,10 +226,12 @@ impl App {
             Front::Save => self.save_key(key, mods),
             Front::Upload => self.prompt_key(key, mods),
             Front::Download => self.download_key(key, mods),
+            Front::Failure => self.failure_key(key),
             Front::Transfer => {
-                if key == Key::Escape
-                    && let Some(tab) = self.tab_mut()
-                {
+                // Esc, or Ctrl-X and Ctrl-C, as BBS prompts and SyncTERM have it.
+                let cancel = key == Key::Escape
+                    || mods.ctrl && matches!(key, Key::Char('x' | 'X' | 'c' | 'C' | '\u{18}' | '\u{3}'));
+                if cancel && let Some(tab) = self.tab_mut() {
                     tab.session.cancel_transfer();
                     self.session_events(self.active);
                 }
@@ -728,6 +733,30 @@ impl App {
                 }
             }
         }
+    }
+
+    /// The box saying why the call could not be made: call again, accept a
+    /// BBS's new key, or close it.
+    fn failure_key(&mut self, key: Key) {
+        let t = self.active;
+        let Some(tab) = self.tabs.get_mut(t) else { return };
+        match key {
+            Key::Char('r' | 'R') => {}
+            Key::Char('a' | 'A') if tab.session.key_changed() => {
+                if let Err(e) = tab.session.accept_new_key() {
+                    return self.notify(format!("Could not forget the old key: {e}"));
+                }
+            }
+            Key::Escape | Key::Enter => {
+                tab.failure_closed = true;
+                return;
+            }
+            _ => return,
+        }
+        let entry = tab.session.entry.clone();
+        let index = self.entry_index(t);
+        self.tabs[t].redial = Some(Redial { entry, index, attempt: 0, at: Instant::now() });
+        self.redial_now(t);
     }
 
     pub(super) fn art_picker_key(&mut self, key: Key, mods: Mods) {

@@ -7,8 +7,13 @@
 //! ANSWER. What the modem says shows on the terminal as it goes, as it
 //! would have in a terminal program of the day. Once connected, the line is
 //! passed through untouched until the carrier drops (DCD goes low, or,
-//! where the port does not report DCD, the modem says NO CARRIER).
-//! Hanging up drops DTR, then tries `+++` and `ATH0`.
+//! where the port does not report DCD, the modem says NO CARRIER on a line
+//! of its own and then nothing more). Hanging up drops DTR, then tries
+//! `+++` and `ATH0`; hanging up while it dials stops the dial.
+//!
+//! What is sent goes out on a thread of its own, a little at a time, and
+//! waits for the modem as long as it holds the line (RTS/CTS): a slow modem
+//! does not end the call, and does not freeze the window.
 
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -19,7 +24,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serialport::SerialPort;
 
-use crate::transport::{NetEvent, Writer, WriterKind};
+use crate::transport::{Cmd, Emitter, HIGH_WATER_MODEM, NetEvent, Queue, Stop, Writer, WriterKind};
 
 /// How long the modem has to answer the init string.
 const INIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -29,6 +34,11 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(70);
 const GUARD_TIME: Duration = Duration::from_millis(1100);
 /// How long a read waits, so the thread notices a hang-up.
 const POLL: Duration = Duration::from_millis(100);
+/// Written in pieces this big: a cancel waits behind one at most.
+const WRITE_PIECE: usize = 512;
+/// NO CARRIER ends a call only when nothing follows it for this long: a
+/// tagline that quotes it goes on.
+const NO_CARRIER_QUIET: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -128,18 +138,20 @@ fn verdict(said: &str) -> Option<Verdict> {
 }
 
 /// Dial `number` on the modem in a background thread, reporting through
-/// `sink` like the network transports.
-pub fn spawn_modem<F>(number: String, config: ModemConfig, sink: F)
+/// `sink` like the network transports. Setting `cancel` (the call is hung
+/// up) stops a dial in progress.
+pub fn spawn_modem<F>(number: String, config: ModemConfig, cancel: Arc<AtomicBool>, sink: F)
 where
     F: Fn(NetEvent) + Send + 'static,
 {
     thread::spawn(move || {
-        let failure = run(&number, &config, &sink).err();
-        sink(NetEvent::Closed(failure.map(|e| e.to_string())));
+        let emitter = Emitter::new(sink);
+        let failure = run(&number, &config, &cancel, &emitter).err();
+        emitter.emit(NetEvent::Closed(failure));
     });
 }
 
-fn run<F: Fn(NetEvent)>(number: &str, config: &ModemConfig, sink: &F) -> Result<(), String> {
+fn run(number: &str, config: &ModemConfig, cancel: &AtomicBool, emitter: &Emitter) -> Result<(), String> {
     let device = config.device.trim();
     if device.is_empty() {
         return Err("choose the modem's serial port first: Settings (Alt-O), the Modem tab".into());
@@ -158,8 +170,9 @@ fn run<F: Fn(NetEvent)>(number: &str, config: &ModemConfig, sink: &F) -> Result<
     let mut said = String::new();
     if !config.init.trim().is_empty() {
         send(&mut port, &format!("{}\r", config.init.trim()))?;
-        let answer =
-            wait(&mut port, sink, INIT_TIMEOUT, &mut said, |s| s.lines().any(|l| matches!(l.trim(), "OK" | "ERROR")))?;
+        let answer = wait(&mut port, emitter, cancel, INIT_TIMEOUT, &mut said, |s| {
+            s.lines().any(|l| matches!(l.trim(), "OK" | "ERROR"))
+        })?;
         if !answer {
             return Err(format!("the modem on {device} did not answer \"{}\"", config.init.trim()));
         }
@@ -167,10 +180,10 @@ fn run<F: Fn(NetEvent)>(number: &str, config: &ModemConfig, sink: &F) -> Result<
             return Err(format!("the modem did not take the init string \"{}\" (ERROR)", config.init.trim()));
         }
     }
-    sink(NetEvent::Notice(format!("Dialing {number}...")));
+    emitter.emit(NetEvent::Notice(format!("Dialing {number}...")));
     said.clear();
     send(&mut port, &format!("{}{}\r", config.dial.trim(), number.trim()))?;
-    let answered = wait(&mut port, sink, DIAL_TIMEOUT, &mut said, |s| verdict(s).is_some())?;
+    let answered = wait(&mut port, emitter, cancel, DIAL_TIMEOUT, &mut said, |s| verdict(s).is_some())?;
     match verdict(&said) {
         Some(Verdict::Connect) => {}
         Some(Verdict::Failed(why)) => return Err(format!("connecting to {number}: {why}")),
@@ -184,8 +197,16 @@ fn run<F: Fn(NetEvent)>(number: &str, config: &ModemConfig, sink: &F) -> Result<
 
     let stop = Arc::new(AtomicBool::new(false));
     let writer = port.try_clone().map_err(|e| format!("using the modem: {e}"))?;
-    sink(NetEvent::Connected(Writer(WriterKind::Serial(std::sync::Mutex::new(writer), stop.clone()))));
-    pass_through(&mut port, sink, &stop)
+    let queue = Queue::new(HIGH_WATER_MODEM, emitter.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (q, flag) = (queue.clone(), stop.clone());
+    thread::spawn(move || serial_writer(writer, rx, q, flag));
+    emitter.emit(NetEvent::Connected(Writer::new(WriterKind::Thread(tx, Stop::Flag(stop.clone())), queue.clone())));
+    let ended = pass_through(&mut port, emitter, &stop);
+    match queue.take_error() {
+        Some(why) => Err(why),
+        None => ended,
+    }
 }
 
 fn send(port: &mut Box<dyn SerialPort>, text: &str) -> Result<(), String> {
@@ -193,10 +214,12 @@ fn send(port: &mut Box<dyn SerialPort>, text: &str) -> Result<(), String> {
 }
 
 /// Read what the modem says, showing it, until `done` says so (true) or
-/// the time is up (false).
-fn wait<F: Fn(NetEvent)>(
+/// the time is up (false). Hanging up meanwhile stops the modem (a CR
+/// ends a dial) and drops DTR.
+fn wait(
     port: &mut Box<dyn SerialPort>,
-    sink: &F,
+    emitter: &Emitter,
+    cancel: &AtomicBool,
     limit: Duration,
     said: &mut String,
     done: impl Fn(&str) -> bool,
@@ -204,10 +227,15 @@ fn wait<F: Fn(NetEvent)>(
     let deadline = Instant::now() + limit;
     let mut buf = [0u8; 1024];
     while Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = port.write_all(b"\r");
+            let _ = port.write_data_terminal_ready(false);
+            return Err("hung up".into());
+        }
         match port.read(&mut buf) {
             Ok(0) => {}
             Ok(n) => {
-                sink(NetEvent::Data(buf[..n].to_vec()));
+                emitter.emit(NetEvent::Data(buf[..n].to_vec()));
                 said.push_str(&String::from_utf8_lossy(&buf[..n]));
                 if done(said) {
                     return Ok(true);
@@ -220,32 +248,50 @@ fn wait<F: Fn(NetEvent)>(
     Ok(false)
 }
 
+/// Where the port does not report DCD, the modem's own word for the end
+/// of a call: NO CARRIER on a line of its own, after a line break.
+fn says_no_carrier(tail: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(tail);
+    let text = text.trim_end_matches(['\r', '\n']);
+    text.ends_with("NO CARRIER")
+        && {
+            let before = text[..text.len() - "NO CARRIER".len()].trim_end_matches(' ');
+            before.ends_with(['\r', '\n'])
+        }
+        && tail.ends_with(b"\n")
+}
+
 /// The call itself: everything the modem passes on, until the carrier
 /// drops or the user hangs up.
-fn pass_through<F: Fn(NetEvent)>(port: &mut Box<dyn SerialPort>, sink: &F, stop: &AtomicBool) -> Result<(), String> {
+fn pass_through(port: &mut Box<dyn SerialPort>, emitter: &Emitter, stop: &AtomicBool) -> Result<(), String> {
     // Ports that report DCD show the carrier's end; others only say so in
     // words.
     let mut carrier_seen = port.read_carrier_detect().unwrap_or(false);
     let mut tail: Vec<u8> = Vec::new();
+    // When the modem said NO CARRIER on a line of its own.
+    let mut no_carrier: Option<Instant> = None;
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         if stop.load(Ordering::Relaxed) {
             hang_up(port);
             return Ok(());
         }
+        if no_carrier.is_some_and(|t| t.elapsed() >= NO_CARRIER_QUIET) {
+            return Ok(());
+        }
         match port.read(&mut buf) {
             Ok(0) => {}
             Ok(n) => {
-                sink(NetEvent::Data(buf[..n].to_vec()));
+                emitter.emit(NetEvent::Data(buf[..n].to_vec()));
                 if !carrier_seen {
                     tail.extend_from_slice(&buf[..n]);
-                    if crate::transfer::find(&tail, b"NO CARRIER").is_some() {
-                        return Ok(());
-                    }
-                    tail.drain(..tail.len().saturating_sub(16));
+                    tail.drain(..tail.len().saturating_sub(32));
+                    no_carrier = says_no_carrier(&tail).then(Instant::now);
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::Interrupted => {}
+            // It said NO CARRIER, and went: the call is over.
+            Err(_) if no_carrier.is_some() => return Ok(()),
             Err(e) => return Err(format!("the modem: {e}")),
         }
         match port.read_carrier_detect() {
@@ -272,9 +318,51 @@ fn hang_up(port: &mut Box<dyn SerialPort>) {
     thread::sleep(Duration::from_millis(200));
 }
 
-/// The writing side of a modem call (see [`WriterKind::Serial`]).
-pub(crate) fn write(port: &std::sync::Mutex<Box<dyn SerialPort>>, data: &[u8]) -> io::Result<()> {
-    port.lock().unwrap_or_else(|e| e.into_inner()).write_all(data)
+/// The writing side of a modem call, on a thread of its own: a little at
+/// a time, and while the modem holds the line (a write that times out),
+/// again, until the call ends.
+fn serial_writer(
+    mut port: Box<dyn SerialPort>,
+    rx: std::sync::mpsc::Receiver<Cmd>,
+    queue: Arc<Queue>,
+    stop: Arc<AtomicBool>,
+) {
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            Cmd::Data(batch, data) => {
+                let sent =
+                    queue.send_pieces(batch, &data, WRITE_PIECE, |piece| write_waiting(&mut *port, piece, &stop));
+                if let Err(e) = sent {
+                    queue.failed(format!("the modem: {e}"));
+                    stop.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+            Cmd::Close => return,
+        }
+    }
+}
+
+/// Write all of `data`, waiting while the port takes nothing (a time-out
+/// is the modem holding CTS, or a full buffer at a low speed), until the
+/// call ends.
+fn write_waiting(port: &mut dyn Write, mut data: &[u8], stop: &AtomicBool) -> io::Result<()> {
+    while !data.is_empty() {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match port.write(data) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => data = &data[n..],
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -289,5 +377,38 @@ mod tests {
         assert_eq!(verdict("ATDT5551234\r\r\nCONNE"), None);
         assert_eq!(verdict("ATDT5551234\r\r\n"), None);
         assert!(matches!(verdict("\r\nNO DIALTONE\r\n"), Some(Verdict::Failed(_))));
+    }
+
+    #[test]
+    fn no_carrier_only_on_a_line_of_its_own() {
+        assert!(says_no_carrier(b"bye\r\n\r\nNO CARRIER\r\n"));
+        assert!(says_no_carrier(b"\r\nNO CARRIER\r\n"));
+        // A tagline, and one still being typed.
+        assert!(!says_no_carrier(b"I was disconne#@!NO CARRIER\r\n"));
+        assert!(!says_no_carrier(b"he said NO CARRIER and left\r\n"));
+        assert!(!says_no_carrier(b"\r\nNO CARRIER"));
+    }
+
+    /// A port that takes nothing twice (the modem holding the line), then
+    /// takes all: everything is written.
+    #[test]
+    fn a_held_line_is_waited_for() {
+        struct Held(u32, Vec<u8>);
+        impl Write for Held {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                if self.0 > 0 {
+                    self.0 -= 1;
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                self.1.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut port = Held(2, Vec::new());
+        write_waiting(&mut port, b"hello", &AtomicBool::new(false)).unwrap();
+        assert_eq!(port.1, b"hello");
     }
 }

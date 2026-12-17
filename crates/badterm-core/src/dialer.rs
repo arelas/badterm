@@ -178,10 +178,13 @@ pub struct Entry {
     /// the usual `name-date-time.ans`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub capture_file: String,
-    /// SSH private key to try first; otherwise the SSH agent and the usual
-    /// `~/.ssh/id_*` files are tried.
+    /// SSH private key to log in with, before the password.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub key_file: String,
+    /// Also offer the SSH agent's keys and the usual `~/.ssh/id_*` files
+    /// (two at most: a BBS counts each refused key as a failed login).
+    #[serde(skip_serializing_if = "is_false")]
+    pub ssh_agent: bool,
     /// Where this BBS's downloads go, and where uploads to it start
     /// looking; empty for the folders in the settings.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -252,6 +255,7 @@ impl Default for Entry {
             capture: false,
             capture_file: String::new(),
             key_file: String::new(),
+            ssh_agent: false,
             download_dir: String::new(),
             upload_dir: String::new(),
             hide_status: false,

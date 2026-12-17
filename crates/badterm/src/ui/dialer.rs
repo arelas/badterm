@@ -52,7 +52,7 @@ pub enum Action {
     Update,
 }
 
-const FIELDS: [&str; 29] = [
+const FIELDS: [&str; 30] = [
     "Name",
     "Group",
     "Address",
@@ -77,6 +77,7 @@ const FIELDS: [&str; 29] = [
     "Telnet binary",
     "Script",
     "SSH key file",
+    "SSH agent keys",
     "Capture",
     "Capture file",
     "Downloads",
@@ -106,13 +107,14 @@ const F_RLOGIN_SWAP: usize = 20;
 const F_TELNET_BINARY: usize = 21;
 const F_SCRIPT: usize = 22;
 const F_KEY_FILE: usize = 23;
-const F_CAPTURE: usize = 24;
-const F_CAPTURE_FILE: usize = 25;
-const F_DOWNLOADS: usize = 26;
-const F_UPLOADS: usize = 27;
-const F_COMMENT: usize = 28;
+const F_SSH_AGENT: usize = 24;
+const F_CAPTURE: usize = 25;
+const F_CAPTURE_FILE: usize = 26;
+const F_DOWNLOADS: usize = 27;
+const F_UPLOADS: usize = 28;
+const F_COMMENT: usize = 29;
 /// The fields changed with Space or the arrow keys rather than typed into.
-const OPTION_FIELDS: [usize; 14] = [
+const OPTION_FIELDS: [usize; 15] = [
     F_PROTOCOL,
     F_ENCODING,
     F_ROWS,
@@ -126,6 +128,7 @@ const OPTION_FIELDS: [usize; 14] = [
     F_AUTO_LOGIN,
     F_RLOGIN_SWAP,
     F_TELNET_BINARY,
+    F_SSH_AGENT,
     F_CAPTURE,
 ];
 /// Fields that hold a file or folder: F2 browses for one.
@@ -169,6 +172,7 @@ struct Form {
     auto_login: bool,
     rlogin_swap: bool,
     telnet_binary: bool,
+    ssh_agent: bool,
     capture: bool,
     hide_status: bool,
     focus: usize,
@@ -233,6 +237,7 @@ impl Form {
             auto_login: e.auto_login,
             rlogin_swap: e.rlogin_swap,
             telnet_binary: e.telnet_binary,
+            ssh_agent: e.ssh_agent,
             capture: e.capture,
             hide_status: e.hide_status,
             focus: 0,
@@ -297,6 +302,7 @@ impl Form {
             auto_login: self.auto_login,
             rlogin_swap: self.rlogin_swap,
             telnet_binary: self.telnet_binary,
+            ssh_agent: self.ssh_agent,
             capture: self.capture,
             capture_file: self.text[F_CAPTURE_FILE].value.trim().to_string(),
             download_dir: self.text[F_DOWNLOADS].value.trim().to_string(),
@@ -660,6 +666,9 @@ impl DialerUi {
                 }
                 Key::Char(' ') | Key::Left | Key::Right if form.focus == F_TELNET_BINARY => {
                     form.telnet_binary = !form.telnet_binary;
+                }
+                Key::Char(' ') | Key::Left | Key::Right if form.focus == F_SSH_AGENT => {
+                    form.ssh_agent = !form.ssh_agent;
                 }
                 Key::Char(' ') | Key::Left | Key::Right if form.focus == F_MUSIC => {
                     let all: Vec<Option<Music>> = std::iter::once(None).chain(Music::ALL.map(Some)).collect();
@@ -1371,6 +1380,12 @@ fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
                 let hint = if form.rlogin_swap { "(as some BBSes want them)" } else { "(RLogin only)" };
                 label(s, fx + 12, yy, hint, t.note.fg(), bg);
             }
+            F_SSH_AGENT => {
+                let v = if form.ssh_agent { "On " } else { "Off" };
+                text(s, fx, yy, fw, &format!("\u{25C4} {v} \u{25BA}"), fg, bg);
+                let hint = if form.ssh_agent { "(and ~/.ssh: two keys at most)" } else { "(only the key file above)" };
+                label(s, fx + 8, yy, hint, t.note.fg(), bg);
+            }
             F_TELNET_BINARY => {
                 let v = if form.telnet_binary { "On " } else { "Off" };
                 text(s, fx, yy, fw, &format!("\u{25C4} {v} \u{25BA}"), fg, bg);
@@ -1573,6 +1588,23 @@ mod tests {
         assert!(d.entries[0].pinned && d.entries[0].host == "beta.example.org");
         // The selection follows the entry.
         assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Connect(0)));
+    }
+
+    /// An entry can offer the SSH agent's keys; it doesn't unless told.
+    #[test]
+    fn the_ssh_agent_per_entry() {
+        let (mut ui, mut d) = (DialerUi::new(PathBuf::new(), Rc::new(Memory::default())), dir());
+        assert!(!d.entries[0].ssh_agent);
+        key(&mut ui, &mut d, Key::Char('e'));
+        let Mode::Edit(form) = &mut ui.mode else { panic!() };
+        form.focus = F_SSH_AGENT;
+        key(&mut ui, &mut d, Key::Char(' '));
+        let mut s = Screen::new(COLS, ROWS, 0);
+        ui.draw(&mut s, &d);
+        let text: String = (0..ROWS).map(|y| Screen::row_text(s.row(y)) + "\n").collect();
+        assert!(text.contains("SSH agent keys") && text.contains("two keys at most"), "{text}");
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Changed));
+        assert!(d.entries[0].ssh_agent);
     }
 
     #[test]

@@ -169,6 +169,14 @@ impl App {
                     overlay_cursor = prompt.draw(&mut self.overlay);
                 } else if let Some(t) = tab.session.transfer() {
                     transfer_ui::draw_progress(&mut self.overlay, t.name(), t.progress());
+                } else if let Some(heading) = tab.session.failure().filter(|_| tab.failure_shown()) {
+                    let detail = plain_error(tab.session.error.as_deref().unwrap_or_default());
+                    let mut keys = vec![("R", "Call again")];
+                    if tab.session.key_changed() {
+                        keys.push(("A", "Accept the new key"));
+                    }
+                    keys.push(("Esc", "Close"));
+                    ui::confirm_box(&mut self.overlay, heading, &detail, &keys);
                 }
                 true
             }
@@ -448,7 +456,10 @@ fn call_status(tab: &Tab, notice: Option<String>, calls: usize) -> (String, bool
         return (line, false);
     }
     if let Some(r) = tab.redial.as_ref().filter(|_| session.state == State::Closed) {
-        let why = if session.error.is_some() { "No connection" } else { "Busy" };
+        let why = match &session.error {
+            Some(_) => session.failure().unwrap_or("No connection"),
+            None => "Busy",
+        };
         let secs = r.at.saturating_duration_since(Instant::now()).as_secs() + 1;
         let line = format!(
             " {why} \u{2502} Calling again in {secs}s (redial {} of {MAX_REDIALS}) \u{2502} Esc cancel  {} now",
@@ -463,7 +474,10 @@ fn call_status(tab: &Tab, notice: Option<String>, calls: usize) -> (String, bool
         }
         State::Connecting => format!(" Connecting to {}...  {} cancel", e.address(), hk("H")),
         State::Closed => match &session.error {
-            Some(err) => format!(" Connection failed: {err} \u{2502} {} Call again", hk("R")),
+            Some(err) => match session.failure() {
+                Some(heading) => format!(" {heading} \u{2502} {} Call again", hk("R")),
+                None => format!(" Disconnected: {} \u{2502} {} Call again", plain_error(err), hk("R")),
+            },
             None => {
                 format!(
                     " Disconnected \u{2502} {HOTKEY}: {} Call again  {} Directory  {} Clear  {} Back",
@@ -543,6 +557,18 @@ fn bbs_graphics(session: &Session) -> Option<crate::render::Graphics<'_>> {
     })
 }
 
+/// A failure as people read it: without the system's "(os error 111)".
+fn plain_error(err: &str) -> String {
+    let mut s = err.to_string();
+    while let Some(i) = s.find(" (os error ") {
+        match s[i..].find(')') {
+            Some(j) => s.replace_range(i..i + j + 1, ""),
+            None => break,
+        }
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,5 +596,14 @@ mod tests {
                 before = changed;
             }
         }
+    }
+
+    #[test]
+    fn plain_errors() {
+        assert_eq!(
+            plain_error("connecting to bbs:23: Connection refused (os error 111)"),
+            "connecting to bbs:23: Connection refused"
+        );
+        assert_eq!(plain_error("no such host"), "no such host");
     }
 }

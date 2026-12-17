@@ -5,6 +5,8 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -27,13 +29,25 @@ const PROMPT_QUIET: Duration = Duration::from_millis(250);
 /// How soon after answering a BBS that hangs up may be called busy.
 const BUSY_WINDOW: Duration = Duration::from_secs(30);
 
-/// Whether the screen says the BBS has no free line.
+/// Whether the BBS's last lines say it has no free line (not a "busy"
+/// further up the screen, such as a who's-online list).
 fn says_busy(screen: &Screen) -> bool {
     const WORDS: [&str; 6] = ["busy", "no free node", "all nodes", "all lines", "try again later", "too many users"];
-    (0..screen.rows()).any(|y| {
+    let (_, y) = screen.cursor();
+    (y.saturating_sub(3)..=y.min(screen.rows().saturating_sub(1))).any(|y| {
         let line = Screen::row_text(screen.row(y)).to_ascii_lowercase();
         WORDS.iter().any(|w| line.contains(w))
     })
+}
+
+/// Whether a call that could not be made may get through if tried again:
+/// the BBS refused it or did not answer, or the modem heard BUSY or no
+/// answer. Not a name with no address, an SSH or TLS greeting that failed
+/// (no common cipher), or a modem that cannot dial.
+fn worth_redialing(error: &str) -> bool {
+    const HOPELESS: [&str; 6] =
+        ["no such host", "has no addresses", "NO DIALTONE", "NO DIAL TONE", "(ERROR)", "(DELAYED)"];
+    error.starts_with("connecting to ") && !HOPELESS.iter().any(|w| error.contains(w))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +82,9 @@ pub enum SessionEvent {
     /// what to upload, then call [`Session::start_upload`] or
     /// [`Session::decline_upload`].
     UploadRequested,
+    /// The BBS stopped waiting for the upload it asked for (it cancelled):
+    /// close the file picker.
+    UploadWithdrawn,
     /// The login has a question for the user: see [`Session::auth_prompt`],
     /// and reply with [`Session::answer_prompt`].
     AuthPrompt,
@@ -107,11 +124,18 @@ pub struct Session {
     scan_tail: Vec<u8>,
     /// Hides ZMODEM's closing bytes from the terminal after a transfer.
     trailer: Option<TrailerFilter>,
+    /// Telnet's binary mode was asked for at the start of the transfer, to
+    /// be left again at its end (as SyncTERM does).
+    binary_for_transfer: bool,
     started: Instant,
     connected_at: Option<Instant>,
     events: Vec<SessionEvent>,
     /// A copy of what is shown, for a script, while it is Some.
     pub tap: Option<Vec<u8>>,
+    /// Tells the connection thread the call was hung up (a dial stops).
+    cancel: Arc<AtomicBool>,
+    /// The BBS ended the call (not a hang-up here).
+    ended_by_bbs: bool,
 }
 
 impl Session {
@@ -125,7 +149,10 @@ impl Session {
         term.screen.look.fonts[0] = entry.font;
         // A C64 or Atari system: its colors and font.
         term.start_emulation();
-        let telnet = entry.protocol.is_telnet().then(|| Telnet::new(&entry.term_type, cols as u16, rows as u16));
+        let telnet = entry.protocol.is_telnet().then(|| {
+            let t = Telnet::new(&crate::transport::terminal_type(&entry), cols as u16, rows as u16);
+            if entry.telnet_binary { t } else { t.without_binary() }
+        });
         Session {
             entry,
             term,
@@ -147,10 +174,13 @@ impl Session {
             pace_at: Instant::now(),
             scan_tail: Vec::new(),
             trailer: None,
+            binary_for_transfer: false,
             started: Instant::now(),
             connected_at: None,
             events: Vec::new(),
             tap: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            ended_by_bbs: false,
         }
     }
 
@@ -167,6 +197,7 @@ impl Session {
             ssh_agent: self.config.ssh_agent,
             ssh_key_dir: self.config.ssh_key_dir.clone(),
             modem: self.config.modem.clone(),
+            cancel: self.cancel.clone(),
         };
         spawn_connection(&self.entry, &opts, sink);
     }
@@ -175,18 +206,24 @@ impl Session {
         match ev {
             NetEvent::Connected(w) => {
                 self.writer = Some(w);
+                if let Some(t) = &mut self.telnet {
+                    let first = t.start(self.entry.telnet_wait);
+                    self.write_raw(&first);
+                }
                 self.state = State::Connected;
                 self.connected_at = Some(Instant::now());
                 self.login.connected();
                 self.events.push(SessionEvent::Connected);
             }
             NetEvent::Data(bytes) => self.receive(&bytes),
+            NetEvent::Sent => self.resume_transfer(),
             NetEvent::Notice(msg) => self.events.push(SessionEvent::Notice(msg)),
             NetEvent::Prompt(p) => {
                 self.auth_prompt = Some(p);
                 self.events.push(SessionEvent::AuthPrompt);
             }
             NetEvent::Closed(err) => {
+                self.ended_by_bbs = self.state != State::Closed;
                 self.auth_prompt = None;
                 self.state = State::Closed;
                 self.error = err;
@@ -336,6 +373,8 @@ impl Session {
         }
         if let Some(t) = &mut self.transfer {
             let mut out = Vec::new();
+            let (room, unsent) = line(&self.writer);
+            t.set_line(room, unsent);
             t.feed(&data, &mut out);
             self.send(&out);
             self.end_transfer(None);
@@ -343,6 +382,15 @@ impl Session {
         }
         if let Some(buf) = &mut self.upload_wait {
             buf.extend_from_slice(&data);
+            // The BBS gave up waiting (its receiver cancels with CANs): the
+            // picker goes, and what it says next is shown.
+            if let Some(end) = transfer::find(buf, &[0x18; 5]) {
+                let rest = buf.split_off(end + 5);
+                self.upload_wait = None;
+                self.events.push(SessionEvent::UploadWithdrawn);
+                let text = rest.iter().position(|&b| b != 0x18 && b != 0x08).unwrap_or(rest.len());
+                self.process(rest[text..].to_vec());
+            }
             return;
         }
 
@@ -351,10 +399,10 @@ impl Session {
         scan.extend_from_slice(&data);
         if let Some(i) = transfer::find(&scan, transfer::ZRQINIT) {
             self.show(&scan[already_shown.min(i)..i]);
-            match Download::new(self.config.download_dir.clone()) {
+            match Download::new(self.config.download_dir.clone()).map(|d| d.with_origin(&self.entry.system_id())) {
                 Ok(d) => {
                     self.transfer = Some(Transfer::Download(d));
-                    self.events.push(SessionEvent::TransferStarted);
+                    self.began_transfer();
                     self.process(scan[i..].to_vec());
                 }
                 Err(e) => self.events.push(SessionEvent::Notice(format!("Cannot start download: {e:#}"))),
@@ -371,7 +419,7 @@ impl Session {
         if let Some(i) = crate::kermit::find_send_init(&scan) {
             self.show(&scan[already_shown.min(i)..i]);
             self.transfer = Some(Transfer::Kermit(Kermit::receive(self.config.download_dir.clone())));
-            self.events.push(SessionEvent::TransferStarted);
+            self.began_transfer();
             self.process(scan[i..].to_vec());
             return;
         }
@@ -446,7 +494,7 @@ impl Session {
                     (4, _) => self.start_kermit_upload(vec![path]),
                     _ => {
                         self.transfer = Some(Transfer::Upload(Upload::new(vec![path])?));
-                        self.events.push(SessionEvent::TransferStarted);
+                        self.began_transfer();
                         Ok(())
                     }
                 }
@@ -456,12 +504,13 @@ impl Session {
                     (_, Some(p)) => self.start_xy_download_to(p, dir.clone(), b.name.clone()),
                     (4, _) => {
                         self.transfer = Some(Transfer::Kermit(Kermit::receive(dir.clone())));
-                        self.events.push(SessionEvent::TransferStarted);
+                        self.began_transfer();
                         Ok(())
                     }
                     _ => {
-                        self.transfer = Some(Transfer::Download(Download::new(dir.clone())?));
-                        self.events.push(SessionEvent::TransferStarted);
+                        let d = Download::new(dir.clone())?.with_origin(&self.entry.system_id());
+                        self.transfer = Some(Transfer::Download(d));
+                        self.began_transfer();
                         Ok(())
                     }
                 }
@@ -477,6 +526,20 @@ impl Session {
         }
     }
 
+    /// A transfer began: say so, and over telnet ask for binary mode if it
+    /// is off, as SyncTERM does (a file is eight-bit data).
+    fn began_transfer(&mut self) {
+        self.events.push(SessionEvent::TransferStarted);
+        if let Some(t) = &mut self.telnet
+            && !t.is_binary()
+        {
+            let mut out = Vec::new();
+            t.binary(true, &mut out);
+            self.binary_for_transfer = !out.is_empty();
+            self.write_raw(&out);
+        }
+    }
+
     /// If the transfer finished (or `force` gives a reason to stop it),
     /// report the outcome and return its trailing bytes to the terminal.
     fn end_transfer(&mut self, force: Option<Outcome>) {
@@ -485,6 +548,19 @@ impl Session {
             return;
         }
         let Some(t) = self.transfer.take() else { return };
+        // Which ZMODEM end this was: its closing bytes are hidden.
+        let zmodem_download = match &t {
+            Transfer::Download(_) => Some(true),
+            Transfer::Upload(_) => Some(false),
+            _ => None,
+        };
+        if std::mem::take(&mut self.binary_for_transfer)
+            && let Some(tel) = &mut self.telnet
+        {
+            let mut out = Vec::new();
+            tel.binary(false, &mut out);
+            self.write_raw(&out);
+        }
         let (outcome, leftover) = t.finish();
         let outcome = if done { outcome } else { force.unwrap_or(outcome) };
         // RIP files a RIP transfer brought, to be shown.
@@ -502,9 +578,14 @@ impl Session {
         {
             sky.load(mode, &data);
         }
+        let trailer = match (zmodem_download, &outcome) {
+            (Some(true), Outcome::Completed(_)) => Some(TrailerFilter::new()),
+            (Some(false), Outcome::Completed(_)) => Some(TrailerFilter::line_end()),
+            _ => None,
+        };
         self.events.push(SessionEvent::TransferFinished(outcome));
         self.scan_tail.clear();
-        self.trailer = Some(TrailerFilter::new());
+        self.trailer = trailer;
         for f in show {
             match std::fs::read(&f) {
                 Ok(data) => self.show(&data),
@@ -550,7 +631,7 @@ impl Session {
         }
         let up = Upload::new(paths)?;
         self.transfer = Some(Transfer::Upload(up));
-        self.events.push(SessionEvent::TransferStarted);
+        self.began_transfer();
         // Replay what the BBS sent while waiting (its ZRINIT), if anything.
         let waiting = self.upload_wait.take().unwrap_or_default();
         self.process(waiting);
@@ -565,7 +646,7 @@ impl Session {
         let up = XySend::new(proto, paths)?;
         self.upload_wait = None;
         self.transfer = Some(Transfer::XyUpload(up));
-        self.events.push(SessionEvent::TransferStarted);
+        self.began_transfer();
         Ok(())
     }
 
@@ -584,7 +665,7 @@ impl Session {
         t.tick(Instant::now(), &mut out);
         self.transfer = Some(t);
         self.send(&out);
-        self.events.push(SessionEvent::TransferStarted);
+        self.began_transfer();
         Ok(())
     }
 
@@ -599,7 +680,7 @@ impl Session {
         self.upload_wait = None;
         self.transfer = Some(t);
         self.send(&out);
-        self.events.push(SessionEvent::TransferStarted);
+        self.began_transfer();
         Ok(())
     }
 
@@ -610,19 +691,27 @@ impl Session {
             anyhow::bail!("a transfer is already in progress");
         }
         self.transfer = Some(Transfer::Kermit(Kermit::receive(self.config.download_dir.clone())));
-        self.events.push(SessionEvent::TransferStarted);
+        self.began_transfer();
         Ok(())
     }
 
-    /// The user chose not to upload: make the BBS's receiver give up.
+    /// The user chose not to upload: make the BBS's receiver give up, and
+    /// show what it said meanwhile that was not ZMODEM's.
     pub fn decline_upload(&mut self) {
-        if self.upload_wait.take().is_some() {
+        if let Some(held) = self.upload_wait.take() {
             self.send(transfer::CANCEL);
+            let text = transfer::without_hex_headers(&held);
+            self.process(text);
         }
     }
 
     pub fn cancel_transfer(&mut self) {
         if let Some(t) = &mut self.transfer {
+            // What is queued of the transfer is dropped: the cancel goes
+            // out next, not after the rest of the file.
+            if let Some(w) = &self.writer {
+                w.discard();
+            }
             let mut out = Vec::new();
             t.cancel(&mut out);
             self.send(&out);
@@ -642,11 +731,25 @@ impl Session {
         self.events.extend(self.term.take_events().into_iter().map(SessionEvent::Term));
         if let Some(t) = &mut self.transfer {
             let mut out = Vec::new();
+            let (room, unsent) = line(&self.writer);
+            t.set_line(room, unsent);
             t.tick(Instant::now(), &mut out);
             self.send(&out);
             self.end_transfer(None);
         }
         self.check_login_prompt();
+    }
+
+    /// The line has room again: an upload goes on.
+    fn resume_transfer(&mut self) {
+        if let Some(t) = &mut self.transfer {
+            let mut out = Vec::new();
+            let (room, unsent) = line(&self.writer);
+            t.set_line(room, unsent);
+            t.resume(&mut out);
+            self.send(&out);
+            self.end_transfer(None);
+        }
     }
 
     /// When [`Session::tick`] next has something to do for the terminal.
@@ -676,6 +779,7 @@ impl Session {
     }
 
     pub fn hang_up(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
         self.answer_prompt(None);
         if let Some(w) = self.writer.take() {
             w.shutdown();
@@ -685,16 +789,67 @@ impl Session {
     }
 
     /// Whether a call that has ended is worth dialing again: the connection
-    /// could not be made (refused, timed out), or the BBS hung up soon after
-    /// answering, saying it is busy. Not for failed logins, changed host
-    /// keys and the like.
+    /// could not be made (refused, timed out, busy), or the BBS hung up soon
+    /// after answering, its last words saying it is busy. Not for failed
+    /// logins, changed host keys, no common cipher and the like.
     pub fn should_redial(&self) -> bool {
         if self.state != State::Closed {
             return false;
         }
         match self.connected_at {
-            None => self.error.as_deref().is_some_and(|e| e.contains("connecting to")),
-            Some(t) => t.elapsed() < BUSY_WINDOW && says_busy(&self.term.screen),
+            None => self.error.as_deref().is_some_and(worth_redialing),
+            Some(t) => {
+                self.ended_by_bbs && self.error.is_none() && t.elapsed() < BUSY_WINDOW && says_busy(&self.term.screen)
+            }
+        }
+    }
+
+    /// Why a call that never connected failed, in a word or two, for the
+    /// heading over [`Session::error`]; None if it did not.
+    pub fn failure(&self) -> Option<&'static str> {
+        let e = self.error.as_deref().filter(|_| self.state == State::Closed && self.connected_at.is_none())?;
+        let has = |w: &str| e.contains(w);
+        Some(if self.key_changed() {
+            "Key changed"
+        } else if has("no such host") || has("has no addresses") {
+            "No such host"
+        } else if has("refused (os error") || has("Connection refused") {
+            "Refused"
+        } else if has("timed out") || has("no answer") || has("NO ANSWER") || has("NO CARRIER") {
+            "No answer"
+        } else if has("BUSY") {
+            "Busy"
+        } else if has("was refused") {
+            "Login refused"
+        } else if has("Login cancelled") {
+            "Login cancelled"
+        } else if has("No common") {
+            "No common encryption"
+        } else {
+            "Could not connect"
+        })
+    }
+
+    /// Whether the call failed because the BBS's SSH key or TLS certificate
+    /// is not the one pinned for it: see [`Session::accept_new_key`].
+    pub fn key_changed(&self) -> bool {
+        self.error.as_deref().is_some_and(|e| {
+            e.contains("has CHANGED")
+                || e.contains("no longer signed")
+                || e.contains("certificate of") && e.contains("expired")
+        })
+    }
+
+    /// The user trusts the BBS's new key or certificate: forget the pinned
+    /// one, so the next call trusts what it is shown (and says so).
+    pub fn accept_new_key(&self) -> std::io::Result<()> {
+        let (host, port) = (&self.entry.host, self.entry.port);
+        match self.entry.protocol {
+            crate::dialer::Protocol::Ssh => crate::transport::forget_host_key(&self.config.known_hosts, host, port),
+            crate::dialer::Protocol::TelnetS => {
+                crate::tls::forget_pin(&crate::transport::tls_pins_path(&self.config.known_hosts), host, port)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -736,6 +891,15 @@ impl Session {
         if let Some(mut c) = self.capture.take() {
             let _ = c.file.flush();
         }
+    }
+}
+
+/// What the line can take now, and what of it is still waiting (see
+/// [`Transfer::set_line`]); no limit without a connection.
+fn line(writer: &Option<Writer>) -> (usize, usize) {
+    match writer {
+        Some(w) => (w.room(), w.queued()),
+        None => (usize::MAX, 0),
     }
 }
 

@@ -8,11 +8,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use badterm_core::session::{NetEvent, Session, SessionEvent, State};
-use badterm_core::telnet::{DO, IAC, SB, SE, Telnet, WILL, opt};
+use badterm_core::telnet::{DO, IAC, SB, SE, WILL, opt};
 use badterm_core::transfer::{Download, Outcome, Transfer, Upload};
 use badterm_core::{Entry, Protocol};
 
 mod common;
+use common::bbs::{self, Untel};
 use common::*;
 
 #[test]
@@ -105,9 +106,10 @@ fn connection_refused_reports_error() {
 }
 
 /// Run a ZMODEM transfer on the BBS side of a telnet connection: decode
-/// what the client sends, encode what the transfer produces.
+/// what the client sends, encode what the transfer produces, with a telnet
+/// side of the BBS's own (see `common::bbs`).
 fn bbs_transfer(sock: &mut TcpStream, mut transfer: Transfer) -> Outcome {
-    let mut telnet = Telnet::new("ANSI", 80, 25);
+    let mut untel = Untel::default();
     sock.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
     let mut buf = vec![0u8; 16 * 1024];
     let mut out = Vec::new();
@@ -115,14 +117,13 @@ fn bbs_transfer(sock: &mut TcpStream, mut transfer: Transfer) -> Outcome {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !transfer.is_finished() && Instant::now() < deadline {
         if !out.is_empty() {
-            sock.write_all(&telnet.encode(&out)).unwrap();
+            sock.write_all(&bbs::encode(&out)).unwrap();
             out.clear();
         }
         match sock.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                let (mut data, mut reply) = (Vec::new(), Vec::new());
-                telnet.receive(&buf[..n], &mut data, &mut reply);
+                let data = untel.decode(&buf[..n], &mut Vec::new());
                 transfer.feed(&data, &mut out);
             }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
@@ -132,7 +133,7 @@ fn bbs_transfer(sock: &mut TcpStream, mut transfer: Transfer) -> Outcome {
         }
     }
     if !out.is_empty() {
-        sock.write_all(&telnet.encode(&out)).unwrap();
+        sock.write_all(&bbs::encode(&out)).unwrap();
     }
     transfer.finish().0
 }
@@ -366,10 +367,11 @@ mod ssh {
             rows: u32,
             _: u32,
             _: u32,
-            _: &[(russh::Pty, u32)],
+            modes: &[(russh::Pty, u32)],
             session: &mut ServerSession,
         ) -> Result<(), Self::Error> {
-            session.data(channel, format!("PTY {term} {cols}x{rows}\r\n").into_bytes())?;
+            let erase = modes.iter().find(|(m, _)| *m == russh::Pty::VERASE).map(|(_, v)| format!(" VERASE={v}"));
+            session.data(channel, format!("PTY {term} {cols}x{rows}{}\r\n", erase.unwrap_or_default()).into_bytes())?;
             Ok(())
         }
 
@@ -445,7 +447,7 @@ mod ssh {
         let mut events = Vec::new();
         pump_until(&mut session, &rx, &mut events, |s, _| row(s, 1) == "Welcome to SSH BBS");
         assert_eq!(session.state, State::Connected);
-        assert_eq!(row(&session, 0), "PTY ANSI 80x25");
+        assert_eq!(row(&session, 0), "PTY ansi 80x25 VERASE=8");
         assert!(events.iter().any(|e| matches!(e, SessionEvent::Notice(n) if n.contains("Trusted new SSH host key"))));
         let pinned = std::fs::read_to_string(&known_hosts).unwrap();
         assert!(pinned.contains(&format!("[127.0.0.1]:{port} ssh-ed25519 ")), "{pinned}");
@@ -464,10 +466,24 @@ mod ssh {
         // A different key on the same host:port is refused.
         let impostor = start_server(2);
         let moved = pinned.replace(&format!("]:{port} "), &format!("]:{impostor} "));
-        std::fs::write(&known_hosts, moved).unwrap();
-        let (mut session, rx) = dial(ssh_entry(impostor, "secret"), cfg);
+        std::fs::write(&known_hosts, &moved).unwrap();
+        let (mut session, rx) = dial(ssh_entry(impostor, "secret"), cfg.clone());
         let err = closed_error(&mut session, &rx);
         assert!(err.contains("has CHANGED"), "{err}");
+        assert_eq!(session.failure(), Some("Key changed"));
+        // Refused, the pinned key stays; accepted, the next call trusts the
+        // new one (and says so), and the one after is silent.
+        assert_eq!(std::fs::read_to_string(&known_hosts).unwrap(), moved);
+        session.accept_new_key().unwrap();
+        for told in [true, false] {
+            let (mut session, rx) = dial(ssh_entry(impostor, "secret"), cfg.clone());
+            let mut events = Vec::new();
+            pump_until(&mut session, &rx, &mut events, |s, _| row(s, 1) == "Welcome to SSH BBS");
+            let notice =
+                events.iter().any(|e| matches!(e, SessionEvent::Notice(n) if n.contains("Trusted new SSH host key")));
+            assert_eq!(notice, told);
+            session.hang_up();
+        }
     }
 
     /// Wait for the login to ask something; returns (kind, instructions, prompt, echo).
@@ -605,8 +621,20 @@ mod ssh {
         // An unrelated key first, as people often have several.
         write_key(&cfg.ssh_key_dir.as_ref().unwrap().join("id_ed25519"), &client_key(23), None);
         write_key(&cfg.ssh_key_dir.as_ref().unwrap().join("id_rsa"), &key, None);
-        let (mut session, rx) = dial(ssh_entry(port, ""), cfg);
+        // Only for an entry that asks for them.
+        let (mut session, rx) = dial(Entry { ssh_agent: true, ..ssh_entry(port, "") }, cfg);
         welcomed(&mut session, &rx);
+    }
+
+    #[test]
+    fn default_keys_are_not_offered_unless_asked() {
+        let key = client_key(25);
+        let port = key_bbs(13, &key);
+        let cfg = with_key_dir("ssh-default-unasked");
+        write_key(&cfg.ssh_key_dir.as_ref().unwrap().join("id_ed25519"), &key, None);
+        let (mut session, rx) = dial(ssh_entry(port, ""), cfg);
+        let (kind, ..) = next_prompt(&mut session, &rx);
+        assert_eq!(kind, PromptKind::Password);
     }
 
     #[test]
@@ -616,7 +644,7 @@ mod ssh {
         let cfg = with_key_dir("ssh-default-encrypted");
         write_key(&cfg.ssh_key_dir.as_ref().unwrap().join("id_ed25519"), &key, Some("hunter2"));
         // No passphrase question: straight to the password.
-        let (mut session, rx) = dial(ssh_entry(port, ""), cfg);
+        let (mut session, rx) = dial(Entry { ssh_agent: true, ..ssh_entry(port, "") }, cfg);
         let (kind, ..) = next_prompt(&mut session, &rx);
         assert_eq!(kind, PromptKind::Password);
         session.answer_prompt(Some("secret".into()));
@@ -624,11 +652,24 @@ mod ssh {
     }
 
     #[test]
-    fn missing_user_name_is_explained() {
+    fn missing_user_name_is_asked_for() {
         let port = start_server(4);
-        let entry = Entry { username: String::new(), ..ssh_entry(port, "") };
+        let entry = Entry { username: String::new(), ..ssh_entry(port, "secret") };
         let (mut session, rx) = dial(entry, config("ssh-nouser"));
-        let err = closed_error(&mut session, &rx);
-        assert!(err.contains("needs a user name"), "{err}");
+        let (kind, why, prompt, echo) = next_prompt(&mut session, &rx);
+        assert_eq!((kind, prompt.as_str(), echo), (PromptKind::User, "User name:", true));
+        assert!(why.contains("new"), "{why}");
+        session.answer_prompt(Some("sysop".into()));
+        // The stored password then logs "sysop" in.
+        welcomed(&mut session, &rx);
+    }
+
+    #[test]
+    fn terminal_name_and_modes() {
+        let port = start_server(14);
+        let (mut session, rx) = dial(ssh_entry(port, "secret"), config("ssh-pty"));
+        welcomed(&mut session, &rx);
+        // ANSI in the lower case Unix knows, with ^H for Backspace.
+        assert_eq!(row(&session, 0), "PTY ansi 80x25 VERASE=8");
     }
 }
