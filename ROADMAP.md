@@ -163,8 +163,8 @@ The next things to do, in order.
 ## Done (1.1): the first round of the grand review
 
 Every feature of 1.0 used in a real window against servers of the kinds BBSes
-run: 77 findings, 59 fixed, each with a test that fails without it; the rest
-left for the owner or refuted. The ZMODEM upload that 1.0 broke works again.
+run: 62 findings, 60 fixed, each with a test that fails without it; one was
+refuted in part, and one (the update check turned on once) kept on purpose. The ZMODEM upload that 1.0 broke works again.
 See [CHANGELOG.md](CHANGELOG.md).
 
 ## Done (1.0): as the others do it
