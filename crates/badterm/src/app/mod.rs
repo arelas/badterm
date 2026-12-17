@@ -164,14 +164,20 @@ impl Paths {
         let exe = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf()));
         let portable = exe.filter(|dir| dir.join("portable").is_file()).map(|dir| dir.join("data"));
         let proj = directories::ProjectDirs::from("dev", "Bad Cluster", "BadTerm");
-        let (config, data, cache) = match (own.or(portable), &proj) {
+        let own = own.or(portable);
+        let (config, data, cache) = match (&own, &proj) {
             (Some(dir), _) => (dir.clone(), dir.clone(), dir.join("cache")),
             (None, Some(p)) => (p.config_dir().to_path_buf(), p.data_dir().to_path_buf(), p.cache_dir().to_path_buf()),
             (None, None) => (PathBuf::from("."), PathBuf::from("."), PathBuf::from(".")),
         };
-        // (Linux has a folder for such things; the others keep them with the data.)
-        let state =
-            proj.as_ref().and_then(|p| p.state_dir()).map_or_else(|| data.clone(), std::path::Path::to_path_buf);
+        // (Linux has a folder for such things; the others keep them with the
+        // data. A folder of one's own has it all.)
+        let state = match own {
+            Some(_) => data.clone(),
+            None => {
+                proj.as_ref().and_then(|p| p.state_dir()).map_or_else(|| data.clone(), std::path::Path::to_path_buf)
+            }
+        };
         let files = directories::UserDirs::new()
             .map(|u| u.download_dir().unwrap_or(u.home_dir()).to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
@@ -303,8 +309,9 @@ pub struct App {
     /// has the frame before it in the other one.
     last_changed: Vec<std::ops::Range<usize>>,
     secrets: Rc<dyn Store>,
-    /// False once the keychain has failed; passwords then stay in the file.
-    keychain_ok: bool,
+    /// Whether there is a keychain, once that is known (it has been asked,
+    /// or has failed); passwords stay in the file without one.
+    keychain_ok: Option<bool>,
     /// The calls, each in a tab, and which of them is on screen.
     tabs: Vec<Tab>,
     active: usize,
@@ -357,10 +364,12 @@ impl App {
         let mut dialer = DialerUi::new(paths.files.clone(), secrets.clone());
         dialer.scripts_dir = paths.scripts.clone();
         // The app starts on the idle screen; the dialer opens only to show a
-        // problem with the directory file.
-        let dialer_open = load_error.is_some();
-        if let Some(msg) = load_error {
-            dialer.show_message(msg);
+        // problem with the directory file or the settings, where the name
+        // of the copy that was kept can be read whole.
+        let problems: Vec<String> = load_error.into_iter().chain(settings_problem).collect();
+        let dialer_open = !problems.is_empty();
+        if dialer_open {
+            dialer.show_message(problems.join(" "));
         }
         let running = updater::running(&paths.update);
         App {
@@ -423,7 +432,7 @@ impl App {
             settings_file,
             player,
             secrets,
-            keychain_ok: true,
+            keychain_ok: None,
             tabs: Vec::new(),
             active: 0,
             last_id: 0,
@@ -436,7 +445,7 @@ impl App {
             ime: None,
             tick: 0,
             next_tick: Instant::now() + TICK,
-            notice: settings_problem.map(|m| (m, Instant::now() + NOTICE_TIME * 3)),
+            notice: None,
             startup,
             last_bell: None,
             last_flash: None,
@@ -570,10 +579,10 @@ impl App {
     }
 
     fn save_directory(&mut self) {
-        if self.keychain_ok
+        if self.keychain_ok != Some(false)
             && let Err(e) = secrets::migrate(&mut self.directory, &*self.secrets)
         {
-            self.keychain_ok = false;
+            self.keychain_ok = Some(false);
             log::warn!("keychain unavailable: {e}");
             self.notify("No keychain available; passwords are kept in the directory file");
         }
@@ -587,6 +596,18 @@ impl App {
         self.dialer.keep_selected(&self.directory, selected);
         // An entry's own music may have changed, for a call that is on.
         self.apply_sound();
+    }
+
+    /// Whether a password remembered now goes into a keychain (or, without
+    /// one, into the directory file): asked of the keychain the first time.
+    fn keychain_works(&mut self) -> bool {
+        *self.keychain_ok.get_or_insert_with(|| match secrets::available(&*self.secrets) {
+            Ok(()) => true,
+            Err(e) => {
+                log::info!("no keychain: {e}");
+                false
+            }
+        })
     }
 
     /// Take in what other BadTerms have saved in the directory.
@@ -1091,15 +1112,18 @@ fn import_with(paths: &Paths, file: &std::path::Path, own: bool, store: &dyn Sto
         anyhow::bail!(problem);
     }
     let list = dialer::import(file)?;
-    let (left_out, with_own) = (list.left_out.clone(), list.with_own());
+    let (left_out, with_own) = (list.left_out.clone(), list.with_own_in(&dir));
     let done = dir.merge(list.entries(own), own);
-    if let Err(e) = secrets::migrate(&mut dir, store) {
-        log::warn!("keychain unavailable: {e}");
-    }
+    let keychain = secrets::migrate(&mut dir, store);
     dir_file.save(&mut dir).context("saving the dialing directory")?;
     let mut msg = dialer_ui::import_message(&done, &dir, &left_out, if own { 0 } else { with_own });
     if !own && with_own > 0 {
         msg.push_str(" If the list is your own, --mine keeps it.");
+    }
+    // Said here, in the user's words, not as a line of the log.
+    if let Err(e) = keychain {
+        log::info!("keychain unavailable: {e}");
+        msg.push_str(" No keychain is available, so the passwords are kept in the directory file.");
     }
     Ok(msg)
 }
@@ -1175,6 +1199,15 @@ mod cli_tests {
         std::fs::remove_file(&p.directory).unwrap();
         let said = import_with(&p, &list, true, &store).unwrap();
         assert!(!said.contains("--mine"), "{said}");
+        // Again, and without --mine: nothing would be left out that is not
+        // here already.
+        let said = import_with(&p, &list, false, &store).unwrap();
+        assert_eq!(said, "Imported 0 new entries (1 already present).");
+        // Without a keychain, it says where the passwords are.
+        std::fs::remove_file(&p.directory).unwrap();
+        let broken = Memory { broken: true, ..Memory::default() };
+        let said = import_with(&p, &list, true, &broken).unwrap();
+        assert!(said.ends_with("No keychain is available, so the passwords are kept in the directory file."), "{said}");
         let e = &Directory::load(&p.directory).unwrap().entries[0];
         assert_eq!((e.capture, e.capture_file.as_str()), (true, "~/.bashrc"));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1185,7 +1218,8 @@ mod cli_tests {
     fn a_folder_of_ones_own() {
         let dir = std::path::Path::new("/x/bt");
         let p = Paths::new(Some(dir.to_path_buf()));
-        for kept in [&p.directory, &p.settings, &p.known_hosts, &p.captures, &p.bbs_cache, &p.update, &p.fonts] {
+        for kept in [&p.directory, &p.settings, &p.known_hosts, &p.captures, &p.bbs_cache, &p.update, &p.fonts, &p.logs]
+        {
             assert!(kept.starts_with(dir), "{}", kept.display());
         }
         assert_eq!(p.directory, dir.join("dialer.toml"));

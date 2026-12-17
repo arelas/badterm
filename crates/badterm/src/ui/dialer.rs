@@ -178,6 +178,9 @@ struct Form {
     focus: usize,
     /// The first field shown.
     top: usize,
+    /// Settings the entry has from a newer BadTerm, which this one cannot
+    /// read (see [`Entry::cannot_call`]), that have been chosen here since.
+    chosen: Vec<&'static str>,
     error: Option<String>,
     /// Browsing for a file or folder for this field (F2).
     browse: Option<(usize, FilePicker)>,
@@ -205,7 +208,8 @@ impl Form {
             (0, t(&e.name)),
             (F_GROUP, t(&e.group)),
             (F_ADDRESS, t(&e.host)),
-            (F_PORT, TextField::new(&e.port.to_string(), 5)),
+            // A newer BadTerm's port shows as it is, to be chosen again.
+            (F_PORT, TextField::new(&e.unread("port").unwrap_or_else(|| e.port.to_string()), 5)),
             (F_TERM, t(&e.term_type)),
             (F_USER, t(&e.username)),
             (F_PASSWORD, t(&password)),
@@ -242,6 +246,7 @@ impl Form {
             hide_status: e.hide_status,
             focus: 0,
             top: 0,
+            chosen: Vec::new(),
             browse: None,
             error: problem.clone(),
             base: e,
@@ -585,9 +590,24 @@ impl DialerUi {
             Mode::Edit(form) => match key {
                 Key::Escape => self.mode = Mode::List,
                 Key::Enter => match form.to_entry() {
-                    Ok(e) => {
+                    Ok(mut e) => {
                         // (Removed meanwhile by another BadTerm: it is new again.)
                         let at = form.id.as_deref().and_then(|id| dir.position(id));
+                        if let Some(old) = at.map(|i| dir.entries[i].clone()) {
+                            // What the form changed, on the entry as it is now:
+                            // another BadTerm may have changed or called it
+                            // since the form opened.
+                            e = old.with_changes(&form.base, &e);
+                        }
+                        // What was chosen here stands over what a newer
+                        // BadTerm had there.
+                        let port_was = form.base.unread("port").unwrap_or_else(|| form.base.port.to_string());
+                        if form.text[F_PORT].value != port_was {
+                            form.chosen.push("port");
+                        }
+                        for key in &form.chosen {
+                            e.extra.0.remove(*key);
+                        }
                         if let Some(old) = at.map(|i| dir.entries[i].clone()) {
                             // A password that moved (new user or address) or
                             // was cleared leaves the keychain.
@@ -627,6 +647,7 @@ impl DialerUi {
                         form.text[F_PORT] = TextField::new(&all[next].default_port().to_string(), 5);
                     }
                     form.protocol = all[next];
+                    form.chosen.push("protocol");
                 }
                 Key::Char(' ') | Key::Left | Key::Right if form.focus == F_ROWS => {
                     let all = dialer::SCREEN_MODES;
@@ -660,6 +681,7 @@ impl DialerUi {
                 }
                 Key::Char(' ') | Key::Left | Key::Right if form.focus == F_AUTO_LOGIN => {
                     form.auto_login = !form.auto_login;
+                    form.chosen.push("auto_login");
                 }
                 Key::Char(' ') | Key::Left | Key::Right if form.focus == F_RLOGIN_SWAP => {
                     form.rlogin_swap = !form.rlogin_swap;
@@ -736,7 +758,11 @@ impl DialerUi {
                     for e in &gone {
                         secrets::forget(e, dir, &*self.secrets);
                     }
-                    self.show_message(format!("The import is undone: {} entries are gone again.", gone.len()));
+                    let gone = match gone.len() {
+                        1 => "1 entry is".to_string(),
+                        n => format!("{n} entries are"),
+                    };
+                    self.show_message(format!("The import is undone: {gone} gone again."));
                     return Action::Changed;
                 }
             }
@@ -974,7 +1000,7 @@ impl DialerUi {
     /// whether it is the user's own.
     pub fn import(&mut self, path: &Path, dir: &mut Directory) -> Action {
         match dialer::import(path) {
-            Ok(list) if list.with_own() > 0 => {
+            Ok(list) if list.with_own_in(dir) > 0 => {
                 self.mode = Mode::ConfirmOwn(Box::new(list));
                 Action::None
             }
@@ -987,7 +1013,7 @@ impl DialerUi {
     }
 
     fn merge(&mut self, list: Imported, own: bool, dir: &mut Directory) -> Action {
-        let (left_out, with_own) = (list.left_out.clone(), list.with_own());
+        let (left_out, with_own) = (list.left_out.clone(), list.with_own_in(dir));
         let done = dir.merge(list.entries(own), own);
         let msg = import_message(&done, dir, &left_out, if own { 0 } else { with_own });
         self.mode = Mode::Imported(msg, done);
@@ -1124,7 +1150,9 @@ impl DialerUi {
             }
             label(s, 5, y, &truncate(&e.name, 28), name.fg(), bg);
             label(s, 34, y, &truncate(&e.address(), 27), addr.fg(), bg);
-            label(s, 62, y, e.protocol.name(), a.fg(), bg);
+            // A newer BadTerm's protocol by its own name, not as Telnet.
+            let kind = e.unread("protocol").unwrap_or_else(|| e.protocol.name().to_string());
+            label(s, 62, y, &truncate(&kind, 8), a.fg(), bg);
             let calls = e.calls.to_string();
             label(s, 75 - calls.len().min(5), y, &calls, a.fg(), bg);
         }
@@ -1242,7 +1270,7 @@ impl DialerUi {
                 None
             }
             Mode::ConfirmOwn(list) => {
-                let n = list.with_own();
+                let n = list.with_own_in(dir);
                 let msg = format!(
                     "{n} of its entries say where files go or what runs: captures, folders, scripts, keys, macros. \
                      Keep that? Only for a list of your own."
@@ -1302,7 +1330,12 @@ fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
         let (fg, bg) = (a.fg(), a.bg());
         match i {
             F_PROTOCOL => {
-                let v = format!("\u{25C4} {:<7} \u{25BA}", form.protocol.name());
+                // A newer BadTerm's, until another is chosen here.
+                let newer = form.base.unread("protocol").filter(|_| !form.chosen.contains(&"protocol"));
+                let v = match newer {
+                    Some(p) => format!("\u{25C4} {} \u{25BA} (a newer BadTerm's)", truncate(&p, 16)),
+                    None => format!("\u{25C4} {:<7} \u{25BA}", form.protocol.name()),
+                };
                 text(s, fx, yy, fw, &v, fg, bg);
             }
             F_ENCODING => {
@@ -1350,6 +1383,11 @@ fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
                 if form.baud != 0 {
                     label(s, fx + 15, yy, "(as over a modem)", t.note.fg(), bg);
                 }
+            }
+            F_AUTO_LOGIN if form.base.unread("auto_login").is_some() && !form.chosen.contains(&"auto_login") => {
+                let newer = form.base.unread("auto_login").unwrap_or_default();
+                let v = format!("\u{25C4} {} \u{25BA} (a newer BadTerm's)", truncate(&newer, 16));
+                text(s, fx, yy, fw, &v, fg, bg);
             }
             F_AUTO_LOGIN => {
                 let v = if form.auto_login { "On " } else { "Off" };
@@ -1443,6 +1481,13 @@ fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
                     F_GROUP => "none; G in the list shows one group".into(),
                     F_SCRIPT => "a .rhai file, run once connected".into(),
                     F_USER if form.protocol == Protocol::Ssh => "asked when calling".into(),
+                    // (RLogin and SSH log in with the others as they call.)
+                    F_SYSTEM_PASSWORD
+                        if form.protocol == Protocol::Rlogin
+                            || form.protocol == Protocol::Ssh && form.text[F_SSH_USER].value.trim().is_empty() =>
+                    {
+                        format!("a sysop's; {} sends it", crate::hotkeys::label("L"))
+                    }
                     F_SYSTEM_PASSWORD => format!("a sysop's; {} sends it third", crate::hotkeys::label("L")),
                     F_SSH_USER => "SSH's own, where the BBS then asks; empty: the user name".into(),
                     _ => String::new(),
@@ -1470,10 +1515,10 @@ fn draw_form(s: &mut Screen, form: &Form) -> (usize, usize) {
 /// what was left out and why.
 pub fn import_message(done: &Merged, dir: &Directory, left_out: &[(String, String)], dropped: usize) -> String {
     let added = done.added.len();
-    let mut msg = match (added, done.present.len()) {
-        (1, 0) => "Imported 1 new entry.".to_string(),
-        (n, 0) => format!("Imported {n} new entries."),
-        (n, present) => format!("Imported {n} new entries ({present} already present)."),
+    let new = if added == 1 { "1 new entry".to_string() } else { format!("{added} new entries") };
+    let mut msg = match done.present.len() {
+        0 => format!("Imported {new}."),
+        present => format!("Imported {new} ({present} already present)."),
     };
     let groups: Vec<&str> =
         done.added.iter().filter_map(|id| dir.position(id)).map(|i| dir.entries[i].group.trim()).collect();
@@ -1481,7 +1526,7 @@ pub fn import_message(done: &Merged, dir: &Directory, left_out: &[(String, Strin
         msg.push_str(&format!(" They are in the group \"{g}\" (G)."));
     }
     if dropped > 0 {
-        msg.push_str(&format!(" What {dropped} of them said about files and scripts was left out."));
+        msg.push_str(&format!(" What {dropped} of them said about files, keys and scripts was left out."));
     }
     if let [first, rest @ ..] = left_out {
         let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
@@ -1588,6 +1633,102 @@ mod tests {
         assert!(d.entries[0].pinned && d.entries[0].host == "beta.example.org");
         // The selection follows the entry.
         assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Connect(0)));
+    }
+
+    /// Another BadTerm changes an entry, and calls it, while its form is
+    /// open here: Enter puts in what the form changed and keeps the rest.
+    #[test]
+    fn an_open_form_keeps_what_changed_meanwhile() {
+        let (mut ui, mut d) = (DialerUi::new(PathBuf::new(), Rc::new(Memory::default())), dir());
+        key(&mut ui, &mut d, Key::Char('e'));
+        let Mode::Edit(form) = &mut ui.mode else { panic!() };
+        form.focus = F_USER;
+        let host = d.entries[0].host.clone();
+        // As a refresh from the other window brings it in.
+        let e = &mut d.entries[0];
+        (e.comment, e.calls, e.last_connected, e.pinned) = ("B-comment".into(), 1, Some(1_797_514_534), true);
+        for c in "fromA".chars() {
+            key(&mut ui, &mut d, Key::Char(c));
+        }
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Changed));
+        let e = d.entries.iter().find(|e| e.host == host).unwrap();
+        assert_eq!(
+            (e.username.as_str(), e.comment.as_str(), e.calls, e.last_connected, e.pinned),
+            ("fromA", "B-comment", 1, Some(1_797_514_534), true)
+        );
+        // Opened and left as it was, Enter changes nothing.
+        let before = d.clone();
+        key(&mut ui, &mut d, Key::Char('e'));
+        d.entries[0].calls = 2;
+        let mut want = d.clone();
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Changed));
+        want.sort();
+        assert_eq!(d, want);
+        assert_ne!(d, before);
+    }
+
+    /// A newer BadTerm's protocol and port show in the form as they are; Enter
+    /// keeps them, and they go once something else is chosen here (Telnet
+    /// and port 23 too, which this BadTerm reads them as).
+    #[test]
+    fn a_newer_badterms_settings_in_the_form() {
+        let text = "[[entry]]\nname = \"W\"\nhost = \"w.example\"\nprotocol = \"websocket\"\n\n\
+                    [[entry]]\nname = \"X\"\nhost = \"x.example\"\nport = \"abc\"\n";
+        let (mut ui, mut d) = (DialerUi::new(PathBuf::new(), Rc::new(Memory::default())), Directory::default());
+        for e in Directory::from_table(text.parse().unwrap()).entries {
+            d.add(e);
+        }
+        let shown = |ui: &mut DialerUi, d: &Directory| {
+            let mut s = Screen::new(COLS, ROWS, 0);
+            ui.draw(&mut s, d);
+            (0..ROWS).map(|y| Screen::row_text(s.row(y)) + "\n").collect::<String>()
+        };
+        assert!(shown(&mut ui, &d).contains("websock"), "the list's Type");
+        key(&mut ui, &mut d, Key::Char('e'));
+        let form = shown(&mut ui, &d);
+        assert!(form.lines().any(|l| l.contains("websocket") && l.contains("(a newer BadTerm's)")), "{form}");
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Changed));
+        assert!(d.entries[0].cannot_call().is_some(), "kept as it was");
+        // Telnet, chosen: on to the next one and back.
+        key(&mut ui, &mut d, Key::Char('e'));
+        let Mode::Edit(form) = &mut ui.mode else { panic!() };
+        form.focus = F_PROTOCOL;
+        key(&mut ui, &mut d, Key::Right);
+        key(&mut ui, &mut d, Key::Left);
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Changed));
+        assert_eq!((d.entries[0].cannot_call(), d.entries[0].protocol), (None, Protocol::Telnet));
+        // The port that cannot be read is shown, and must be another.
+        key(&mut ui, &mut d, Key::Down);
+        key(&mut ui, &mut d, Key::Char('e'));
+        let Mode::Edit(form) = &mut ui.mode else { panic!() };
+        assert_eq!(form.text[F_PORT].value, "abc");
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::None));
+        let Mode::Edit(form) = &mut ui.mode else { panic!() };
+        form.text[F_PORT] = TextField::new("23", 5);
+        assert!(matches!(key(&mut ui, &mut d, Key::Enter), Action::Changed));
+        assert_eq!((d.entries[1].cannot_call(), d.entries[1].port), (None, 23));
+        assert_eq!(d.entries.len(), 2);
+    }
+
+    /// The system password's note says when Alt-L sends it: third on
+    /// telnet, at once where the protocol has logged in with the others.
+    #[test]
+    fn the_system_passwords_note_follows_the_protocol() {
+        let (mut ui, mut d) = (DialerUi::new(PathBuf::new(), Rc::new(Memory::default())), dir());
+        let mut note = |protocol: Protocol| {
+            key(&mut ui, &mut d, Key::Char('e'));
+            let Mode::Edit(form) = &mut ui.mode else { panic!() };
+            (form.protocol, form.focus) = (protocol, 0);
+            let mut s = Screen::new(COLS, ROWS, 0);
+            ui.draw(&mut s, &d);
+            key(&mut ui, &mut d, Key::Escape);
+            (0..ROWS).map(|y| Screen::row_text(s.row(y))).find(|r| r.contains("a sysop's")).unwrap_or_default()
+        };
+        assert!(note(Protocol::Telnet).contains("sends it third"));
+        for protocol in [Protocol::Rlogin, Protocol::Ssh] {
+            let row = note(protocol);
+            assert!(row.contains("sends it") && !row.contains("third"), "{protocol}: {row}");
+        }
     }
 
     /// An entry can offer the SSH agent's keys; it doesn't unless told.
@@ -1801,6 +1942,20 @@ mod tests {
         assert!(ui.status_help().contains("G The whole group"));
         assert!(matches!(key(&mut ui, &mut d, Key::Char('g')), Action::Changed));
         assert_eq!(d.entries, before.entries);
+
+        // One board, then one more and the same again: "entry", not "entries".
+        let one = files.join("one.lst");
+        std::fs::write(&one, "[Board 1]\n\tAddress=b1.example\n").unwrap();
+        ui.import(&one, &mut d);
+        key(&mut ui, &mut d, Key::Char('u'));
+        let Mode::Message(msg) = &ui.mode else { panic!() };
+        assert_eq!(msg, "The import is undone: 1 entry is gone again.");
+        ui.import(&one, &mut d);
+        key(&mut ui, &mut d, Key::Enter);
+        std::fs::write(&one, "[Board 1]\n\tAddress=b1.example\n[Board 2]\n\tAddress=b2.example\n").unwrap();
+        ui.import(&one, &mut d);
+        let Mode::Imported(msg, _) = &ui.mode else { panic!() };
+        assert!(msg.starts_with("Imported 1 new entry (1 already present)."), "{msg}");
         std::fs::remove_dir_all(&files).unwrap();
     }
 

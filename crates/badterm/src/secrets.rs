@@ -44,6 +44,12 @@ impl Store for Keychain {
     }
 }
 
+/// Whether the store is there to keep passwords in: asked for one that is
+/// not there, it answers, or says why it cannot.
+pub fn available(store: &dyn Store) -> Result<(), String> {
+    store.get("BadTerm: is the keychain there?").map(|_| ())
+}
+
 /// The credential name for an entry, e.g. `guest@ssh://bbs.example.com:22`.
 pub fn account(e: &Entry) -> String {
     format!("{}@{}", e.username, e.system_id())

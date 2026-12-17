@@ -393,7 +393,8 @@ whether to call it in a new tab (`T`) or hang up and dial it (`Y`); see
 | `M` | The entry's own keyboard macros |
 | `Q` | Quick connect to an address |
 | `I` / `X` | Import / export a directory file |
-| letter or digit | Jump to the next entry starting with it |
+| `O` | Settings |
+| any other letter, or a digit | Jump to the next entry starting with it (to find a name that starts with one of the letters above, use `/`) |
 | `U` | Get a newer BadTerm, when the line under the list says there is one; `U` again restarts into it |
 | `Esc` | Close the dialing directory |
 

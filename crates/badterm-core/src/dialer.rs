@@ -373,6 +373,23 @@ impl Entry {
         Some(value.as_str().map_or_else(|| value.to_string(), String::from))
     }
 
+    /// Why this BadTerm cannot make the call the entry asks for: a newer
+    /// BadTerm's protocol, say, or a port it cannot read. Made with the
+    /// usual one in its place, the call would go somewhere else, or in
+    /// another way, than the user chose (and the login with it).
+    pub fn cannot_call(&self) -> Option<String> {
+        const CALL: [(&str, &str); 4] =
+            [("protocol", "protocol"), ("host", "address"), ("port", "port"), ("auto_login", "auto-login")];
+        let (key, what) = CALL.iter().find(|(key, _)| self.extra.0.contains_key(*key))?;
+        let value = self.unread(key).unwrap_or_default();
+        let value: String = value.chars().filter(|c| !c.is_control()).take(24).collect();
+        Some(format!(
+            "{} has a {what} this BadTerm cannot read ({value}): a newer BadTerm's, or a hand edit of the file. \
+             Choose one in its settings (E), or call it from the newer BadTerm.",
+            self.name
+        ))
+    }
+
     /// Forget what could not be read of the settings that have been chosen
     /// here since they were as in `before`.
     fn drop_chosen(&mut self, before: &Entry) {
@@ -382,6 +399,17 @@ impl Entry {
         let known = |e: &Entry| Entry { extra: Extra::default(), ..e.clone() }.to_table();
         let (was, is) = (known(before), known(self));
         self.extra.0.retain(|k, _| was.get(k) == is.get(k));
+    }
+
+    /// This entry, with what was changed from `before` to `after` and the
+    /// rest of it as it is: an edit made of the entry as it was when its
+    /// form opened, put in after another BadTerm has changed (or called) it
+    /// meanwhile.
+    pub fn with_changes(&self, before: &Entry, after: &Entry) -> Entry {
+        let known = |e: &Entry| Entry { extra: Extra::default(), ..e.clone() }.to_table();
+        let mut table = known(self);
+        files::put_changes(&mut table, &known(before), &known(after));
+        Entry { extra: self.extra.clone(), ..Entry::from_table(table) }
     }
 
     /// What the entry would be from a list of somebody else's. Where files
@@ -399,6 +427,9 @@ impl Entry {
             upload_dir: String::new(),
             script: String::new(),
             key_file: String::new(),
+            // Offering the agent's keys and ~/.ssh's tells the board who
+            // the user is.
+            ssh_agent: false,
             font_file: if by_name { self.font_file.clone() } else { String::new() },
             macros: Vec::new(),
             syncterm,
@@ -416,6 +447,7 @@ impl Entry {
             }
         };
         self.capture |= list.capture;
+        self.ssh_agent |= list.ssh_agent;
         fill(&mut self.capture_file, &list.capture_file);
         fill(&mut self.download_dir, &list.download_dir);
         fill(&mut self.upload_dir, &list.upload_dir);
@@ -1076,6 +1108,28 @@ mod tests {
         assert_eq!(d, before);
     }
 
+    /// An edit lands on the entry as it is by then, setting by setting.
+    #[test]
+    fn an_edit_keeps_what_changed_meanwhile() {
+        let opened = Entry { name: "A".into(), host: "a.example".into(), added: Some(5), ..Entry::default() };
+        let edited = Entry { username: "fromA".into(), ..opened.clone() };
+        let now = Entry {
+            comment: "B-comment".into(),
+            calls: 1,
+            last_connected: Some(9),
+            pinned: true,
+            extra: Extra([("proxy".to_string(), Value::from("socks5://p"))].into_iter().collect()),
+            ..opened.clone()
+        };
+        let got = now.with_changes(&opened, &edited);
+        assert_eq!(got, Entry { username: "fromA".into(), ..now.clone() });
+        // Nothing changed is the entry as it is.
+        assert_eq!(now.with_changes(&opened, &opened), now);
+        // A setting changed in both is the edit's.
+        let edited = Entry { comment: "A-comment".into(), ..opened.clone() };
+        assert_eq!(now.with_changes(&opened, &edited).comment, "A-comment");
+    }
+
     /// What a newer BadTerm writes: a protocol, a setting and a whole table
     /// this one does not know.
     #[test]
@@ -1088,6 +1142,10 @@ mod tests {
         assert_eq!(d.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["A", "W"]);
         assert_eq!((d.entries[0].calls, d.entries[0].bell), (7, None));
         assert_eq!(d.entries[1].unread("protocol").as_deref(), Some("websocket"));
+        // Not called as something else.
+        assert_eq!(d.entries[0].cannot_call(), None);
+        let why = d.entries[1].cannot_call().unwrap();
+        assert!(why.contains("protocol") && why.contains("websocket"), "{why}");
         let back: Table = d.to_toml().unwrap().parse().unwrap();
         for key in ["version", "flavour", "sort"] {
             assert_eq!(back[key], t[key], "{key}");

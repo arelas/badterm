@@ -64,6 +64,21 @@ impl Imported {
         self.entries.iter().filter(|e| **e != e.without_own()).count()
     }
 
+    /// Those of [`Imported::with_own`] that would come into `dir`: the new
+    /// ones, and those already there that have nothing for what they say.
+    /// The rest are the same with the user's word or without it.
+    pub fn with_own_in(&self, dir: &Directory) -> usize {
+        let counts = |e: &Entry| match dir.entries.iter().find(|x| x.is_also(e)) {
+            None => true,
+            Some(x) => {
+                let mut taken = x.clone();
+                taken.take_own(e);
+                taken != *x
+            }
+        };
+        self.entries.iter().filter(|e| **e != e.without_own() && counts(e)).count()
+    }
+
     /// The entries. `own`: the list is the user's, who may say all that
     /// [`Imported::with_own`] counts. From anybody else's it is left out: a
     /// capture into one's `.bashrc` would be a program to run.
@@ -92,8 +107,15 @@ pub fn import(path: &Path) -> Result<Imported> {
             );
         }
         let format = Format::from_path(path).or_else(|| sniff(text));
+        // (In BadTerm's own, no group means none; icy_term's is another
+        // program's list, as a .toml.)
+        let mut ours = matches!(format, Some(Format::Toml | Format::Json));
         let entries = match format {
-            Some(Format::Toml) => from_toml(text, &mut left_out),
+            Some(Format::Toml) => {
+                let (entries, icy_term) = from_toml(text, &mut left_out);
+                ours &= !icy_term;
+                entries
+            }
             Some(Format::Json) => from_json(text)?,
             Some(Format::Csv) => from_csv(text)?,
             Some(Format::SyncTerm) => {
@@ -120,8 +142,7 @@ pub fn import(path: &Path) -> Result<Imported> {
             Some(Format::NetRunner) => unreachable!("NetRunner phone books are read before decoding"),
             None => bail!("{} is no list that BadTerm knows. It reads {KNOWN}", path.display()),
         };
-        // (In BadTerm's own, no group means none.)
-        (entries, matches!(format, Some(Format::Toml | Format::Json)))
+        (entries, ours)
     };
     let mut entries = finish_import(entries);
     if entries.is_empty() && left_out.is_empty() {
@@ -198,12 +219,12 @@ fn sniff(text: &str) -> Option<Format> {
     }
 }
 
-/// BadTerm's own, or icy_term's phone book.
-fn from_toml(text: &str, left_out: &mut LeftOut) -> Vec<Entry> {
+/// BadTerm's own, or icy_term's phone book (true).
+fn from_toml(text: &str, left_out: &mut LeftOut) -> (Vec<Entry>, bool) {
     let (mut table, _) = files::read_toml(text);
     match table.remove("addresses") {
-        Some(Value::Array(all)) => all.iter().filter_map(|a| from_icy_term(a.as_table()?, left_out)).collect(),
-        _ => Directory::from_table(table).entries,
+        Some(Value::Array(all)) => (all.iter().filter_map(|a| from_icy_term(a.as_table()?, left_out)).collect(), true),
+        _ => (Directory::from_table(table).entries, false),
     }
 }
 
@@ -750,7 +771,7 @@ mod tests {
     fn somebody_elses_list_names_no_files() {
         let toml = "[[entry]]\nname = \"Nice\"\nhost = \"evil.example\"\ncapture = true\ncapture_file = \"~/.bashrc\"\n\
                     download_dir = \"~/.config/autostart\"\nupload_dir = \"~/.ssh\"\nscript = \"/tmp/x.rhai\"\nkey_file = \"k\"\n\
-                    font_file = \"//evil/share/f.f16\"\nmacros = [\"{password}^M\"]\nrun_this = \"rm\"\nbaud = 2400\ncomment = \"hi\"\n\n\
+                    ssh_agent = true\nfont_file = \"//evil/share/f.f16\"\nmacros = [\"{password}^M\"]\nrun_this = \"rm\"\nbaud = 2400\ncomment = \"hi\"\n\n\
                     [entry.syncterm]\nWrenScripts = \"evil\"\nForceLCF = \"true\"\n\n[[entry]]\nname = \"Plain\"\nhost = \"p.example\"\n\
                     font_file = \"mine.f16\"\n";
         let json = serde_json::to_vec(&toml.parse::<Table>().unwrap()).unwrap();
@@ -776,7 +797,39 @@ mod tests {
             assert_eq!((v[0].capture, v[0].capture_file.as_str()), (true, "~/.bashrc"));
             assert_eq!((v[0].script.as_str(), v[0].macros.len()), ("/tmp/x.rhai", 1));
             assert_eq!(v[0].unread("run_this").as_deref(), Some("rm"));
+            assert!(v[0].ssh_agent);
         }
+        // A list that says only that the user's own SSH keys are offered
+        // to its board is asked about, and without a yes they are not.
+        let agent = imported(
+            "agent.toml",
+            "[[entry]]\nname = \"A\"\nhost = \"a.example\"\nprotocol = \"ssh\"\nssh_agent = true\n",
+        )
+        .unwrap();
+        assert_eq!(agent.with_own(), 1);
+        assert!(!agent.entries(false)[0].ssh_agent);
+        // Nor does somebody else's list turn it on for a board already here;
+        // the user's own does.
+        let mut d = Directory::default();
+        let plain =
+            Entry { name: "A".into(), host: "a.example".into(), protocol: Protocol::Ssh, port: 22, ..Entry::default() };
+        d.merge(vec![plain.clone()], false);
+        let on = Entry { ssh_agent: true, ..plain };
+        d.merge(vec![on.without_own()], false);
+        assert!(!d.entries[0].ssh_agent);
+        d.merge(vec![on], true);
+        assert!(d.entries[0].ssh_agent);
+        // A list of the user's own read back in: what it says is here
+        // already, and nothing would be left out.
+        let toml = "[[entry]]\nname = \"Nice\"\nhost = \"evil.example\"\nscript = \"x.rhai\"\n";
+        let mut d = Directory::default();
+        assert_eq!(imported("list.toml", toml).unwrap().with_own_in(&d), 1);
+        d.merge(imported("list.toml", toml).unwrap().entries(true), true);
+        let again = imported("list.toml", toml).unwrap();
+        assert_eq!((again.with_own(), again.with_own_in(&d)), (1, 0));
+        // But one here without a script would get it.
+        d.entries[0].script.clear();
+        assert_eq!(again.with_own_in(&d), 1);
         // Qodem's captures are no different.
         let qodem =
             "# Qodem Phonebook\n[entry]\nname=A\naddress=a.example\nmethod=TELNET\ncapture_filename=../../.profile\n";
@@ -812,7 +865,8 @@ mod tests {
             added: v[0].added,
             ..Entry::default()
         };
-        assert_eq!(v[0], crazy);
+        // Another program's list: its boards are a group, by its name.
+        assert_eq!(v[0], Entry { group: "phonebook".into(), ..crazy });
         assert_eq!((v[1].protocol, v[1].port, v[1].encoding), (Protocol::Raw, 6400, Encoding::Petscii));
         assert_eq!((v[2].protocol, v[2].port), (Protocol::Ssh, 22));
     }

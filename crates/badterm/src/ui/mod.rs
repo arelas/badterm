@@ -316,18 +316,26 @@ impl TextField {
     }
 }
 
-/// Word-wrap `s` into lines of at most `width` characters.
+/// Word-wrap `s` into lines of at most `width` characters. A word longer
+/// than a line (a file's path) goes on over the next ones, broken after a
+/// `/` or `\\` where it can be, so that none of it is cut off.
 pub fn wrap(s: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
     let mut lines = Vec::new();
     let mut cur = String::new();
     for word in s.split_whitespace() {
-        if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > width {
+        let mut word: Vec<char> = word.chars().collect();
+        if !cur.is_empty() && cur.chars().count() + 1 + word.len() > width {
             lines.push(std::mem::take(&mut cur));
+        }
+        while word.len() > width {
+            let at = ((width / 2).max(1)..=width).rev().find(|&i| matches!(word[i - 1], '/' | '\\')).unwrap_or(width);
+            lines.push(word.drain(..at).collect());
         }
         if !cur.is_empty() {
             cur.push(' ');
         }
-        cur.push_str(&truncate(word, width));
+        cur.extend(word);
     }
     lines.push(cur);
     lines
@@ -388,6 +396,19 @@ pub fn format_date(ts: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A path longer than the box goes on over the lines after, whole.
+    #[test]
+    fn a_long_path_is_wrapped_not_cut() {
+        let path = "/home/somebody/.config/badterm/a-folder-with-a-long-name/dialer.toml.bad-2026-12-17-080820";
+        let msg = format!("The file as it was is kept as {path}.");
+        let lines = wrap(&msg, 40);
+        assert!(lines.iter().all(|l| l.chars().count() <= 40), "{lines:#?}");
+        assert_eq!(lines.concat().replace(' ', ""), msg.replace(' ', ""));
+        assert!(lines.iter().any(|l| l.contains("dialer.toml.bad-2026-12-17-080820")), "{lines:#?}");
+        assert_eq!(wrap("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+    }
 
     /// A tidied path reads back as the same path, on every system.
     #[test]

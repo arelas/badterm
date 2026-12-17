@@ -614,6 +614,76 @@ fn the_directory_answers_the_mouse() {
     assert_eq!(s.app.front(), Front::Terminal);
 }
 
+/// Without a keychain, the SSH login's "remember" says the password goes
+/// into the directory file before the first one is remembered, not after.
+#[test]
+fn remember_says_where_the_password_goes() {
+    let mut s = Seat::new("keychain");
+    s.app.secrets = Rc::new(Memory { broken: true, ..Memory::default() });
+    assert!(!s.app.keychain_works());
+    let mut s = Seat::new("keychain-there");
+    assert!(s.app.keychain_works());
+    // Once it has failed, it is not asked again.
+    s.app.secrets = Rc::new(Memory { broken: true, ..Memory::default() });
+    s.app.keychain_ok = Some(false);
+    assert!(!s.app.keychain_works());
+}
+
+/// A damaged directory and settings file are each kept beside it, and the
+/// window says where, in full: the names are on the screen, not cut off.
+#[test]
+fn a_damaged_files_copy_is_named_whole() {
+    let home = std::env::temp_dir()
+        .join(format!("badterm-app-damaged-{}", std::process::id()))
+        .join("a-folder-with-a-name-as-long-as-some-peoples-home-folders-are")
+        .join("BadTerm");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings.toml"), "check_updates = false\nsplash = false\ncrt = \"amb").unwrap();
+    std::fs::write(home.join("dialer.toml"), "version = 1\n\n[[entry]]\nname = \"A\"\nhost = \"a.exa").unwrap();
+    let (tell, _events) = channel();
+    let mut app = App::new(Proxy::Test(tell), paths(&home), None, None);
+    assert!(app.dialer_open);
+    let mut page = Screen::new(80, 25, 0);
+    app.dialer.draw(&mut page, &app.directory);
+    let shown: String = (0..25).map(|y| Screen::row_text(page.row(y)) + "\n").collect();
+    for file in ["dialer.toml", "settings.toml"] {
+        let kept = std::fs::read_dir(&home)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.starts_with(&format!("{file}.bad-")))
+            .unwrap_or_else(|| panic!("{file} kept"));
+        assert!(shown.contains(&kept), "{kept}: {shown}");
+    }
+    std::fs::remove_dir_all(home.parent().unwrap().parent().unwrap()).unwrap();
+}
+
+/// An entry with a protocol only a newer BadTerm has is not called as
+/// telnet (with its login): the user is told why.
+#[test]
+fn a_newer_badterms_protocol_is_not_called_as_another() {
+    let mut s = Seat::new("newer-protocol");
+    s.app.close_tab(0);
+    let door = TcpListener::bind("127.0.0.1:0").unwrap();
+    door.set_nonblocking(true).unwrap();
+    let port = door.local_addr().unwrap().port();
+    let text = format!(
+        "[[entry]]\nname = \"W\"\nhost = \"127.0.0.1\"\nport = {port}\nprotocol = \"websocket\"\nusername = \"me\"\n\
+         password = \"hunter2\"\n"
+    );
+    s.app.directory = Directory::from_table(text.parse().unwrap());
+    s.app.dialer_open = true;
+    s.app.dialer_action(Action::Connect(0));
+    assert!(s.app.tabs.is_empty());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(door.accept().is_err(), "nothing called it");
+    let mut page = Screen::new(80, 25, 0);
+    s.app.dialer.draw(&mut page, &s.app.directory);
+    let shown: String = (0..25).map(|y| Screen::row_text(page.row(y)) + "\n").collect();
+    assert!(shown.contains("newer BadTerm") && shown.contains("websocket"), "{shown}");
+}
+
 #[test]
 fn the_close_button_asks_in_a_call() {
     let mut s = Seat::new("close");

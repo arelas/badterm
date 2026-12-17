@@ -49,6 +49,15 @@ enum Typing {
     NewFolder,
 }
 
+/// What a typed path starts as: the folder shown, ready for a name in it.
+fn typing_start(dir: &Path) -> String {
+    let mut start = dir.to_string_lossy().into_owned();
+    if !start.ends_with(std::path::MAIN_SEPARATOR) {
+        start.push(std::path::MAIN_SEPARATOR);
+    }
+    start
+}
+
 pub struct FilePicker {
     dir: PathBuf,
     items: Vec<Item>,
@@ -264,6 +273,12 @@ impl FilePicker {
                         Typing::NewFolder => self.new_folder(&value),
                     }
                 }
+                // A path from the top (or the home folder) typed over the
+                // folder the field starts with starts afresh, as the
+                // desktop's own file choosers have it.
+                Key::Char(c @ ('/' | '~')) if *kind == Typing::Path && field.value == typing_start(&self.dir) => {
+                    *field = TextField::new(&c.to_string(), 1000);
+                }
                 _ => {
                     field.handle_key(key, mods);
                 }
@@ -287,13 +302,7 @@ impl FilePicker {
             Key::End => self.selected = n.saturating_sub(1),
             Key::Backspace => self.up(),
             Key::Tab if self.purpose == Purpose::Save => self.on_name = true,
-            Key::Tab => {
-                let mut start = self.dir.to_string_lossy().into_owned();
-                if !start.ends_with(std::path::MAIN_SEPARATOR) {
-                    start.push(std::path::MAIN_SEPARATOR);
-                }
-                self.typing = Some((Typing::Path, TextField::new(&start, 1000)));
-            }
+            Key::Tab => self.typing = Some((Typing::Path, TextField::new(&typing_start(&self.dir), 1000))),
             Key::Char(' ') if self.multi => {
                 if let Some(item) = self.items.get(self.selected).filter(|i| !i.dir) {
                     let path = self.dir.join(&item.name);
@@ -587,6 +596,14 @@ mod tests {
         key(&mut p, Key::Tab);
         typed(&mut p, "sub/inner.ans");
         assert_eq!(chosen(key(&mut p, Key::Enter)), vec![dir.join("sub").join("inner.ans")]);
+        // One from the top, or the home folder, is typed over the folder.
+        for start in ["/", "~"] {
+            key(&mut p, Key::Tab);
+            typed(&mut p, &format!("{start}x/y.ans"));
+            let Some((_, field)) = &p.typing else { panic!() };
+            assert_eq!(field.value, format!("{start}x/y.ans"));
+            key(&mut p, Key::Escape);
+        }
         // Only some kinds of file; a letter in an empty list does nothing.
         let mut p = FilePicker::new(dir.join("sub"), false, &[".zip"]);
         assert_eq!(p.items.len(), 1);

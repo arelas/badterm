@@ -368,6 +368,12 @@ impl Session {
         self.login.has_login()
     }
 
+    /// Whether the protocol (RLogin, SSH) logged in with the entry's user
+    /// name and password, leaving only a system password to send.
+    pub fn login_by_protocol(&self) -> bool {
+        self.login.by_protocol()
+    }
+
     fn send_login_step(&mut self, step: Step) {
         let (text, what) = match step {
             Step::User(u) => (u, "user name"),

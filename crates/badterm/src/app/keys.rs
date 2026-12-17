@@ -439,6 +439,9 @@ impl App {
                     None => None,
                     Some(s) if !s.has_login() => Some("This entry has no user name or password"),
                     // The session reports what it sent.
+                    Some(s) if s.login_by_protocol() => {
+                        (!s.send_login()).then_some("The user name and password went with the call's own login")
+                    }
                     Some(s) => (!s.send_login()).then_some("The user name and password were sent"),
                 };
                 if let Some(m) = msg {
