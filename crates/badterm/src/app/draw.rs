@@ -75,8 +75,7 @@ impl App {
                 notice.unwrap_or_else(|| format!("{} Dialing directory  {} Help  {} Exit", hk("D"), hk("Z"), hk("X")));
             return ui::text(s, 0, 0, cols, &format!(" Not connected \u{2502} {help}"), fg, bg);
         };
-        let notice = notice.or_else(|| self.hover.clone());
-        let (line, alt) = call_status(tab, notice, self.tabs.len());
+        let (line, alt) = call_status(tab, notice, self.hover.clone(), self.tabs.len());
         // With more than one call, a chip for each comes first.
         let mut x = 0;
         if self.tabs.len() > 1 {
@@ -452,7 +451,10 @@ fn rows_to_copy(
 
 /// The status bar for a call: the line, and whether it's in the scrollback's
 /// colors. `calls` is how many are open, for which keys it suggests.
-fn call_status(tab: &Tab, notice: Option<String>, calls: usize) -> (String, bool) {
+/// The status bar of a call. A notice takes the whole bar of a connected
+/// call (the time and the keys come back after it), so it can be read; what
+/// the mouse points at takes the keys' place.
+fn call_status(tab: &Tab, notice: Option<String>, hover: Option<String>, calls: usize) -> (String, bool) {
     let session = &tab.session;
     let screen = &session.term.screen;
     if tab.scroll > 0 {
@@ -490,6 +492,11 @@ fn call_status(tab: &Tab, notice: Option<String>, calls: usize) -> (String, bool
         );
         return (line, false);
     }
+    if session.state == State::Connected
+        && let Some(n) = notice
+    {
+        return (format!(" {n}"), false);
+    }
     let line = match session.state {
         State::Connecting if tab.redials > 0 => {
             format!(" Redialing {} (redial {} of {MAX_REDIALS})...  {} cancel", e.address(), tab.redials, hk("H"))
@@ -525,7 +532,7 @@ fn call_status(tab: &Tab, notice: Option<String>, calls: usize) -> (String, bool
             if e.baud > 0 {
                 flags.push_str(&format!(" {}bps", e.baud));
             }
-            let right = notice.unwrap_or_else(|| {
+            let right = hover.unwrap_or_else(|| {
                 if calls > 1 {
                     format!("{HOTKEY}: {} Next tab {} Dir {} Hangup {} Help", key("T"), key("D"), key("H"), key("Z"))
                 } else {

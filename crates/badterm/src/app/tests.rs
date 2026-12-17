@@ -610,3 +610,40 @@ fn a_window_at_the_edge_keeps_its_place() {
     assert!(!title_bar_on((100, 1070), 640, screen));
     assert!(title_bar_on((-1900, 40), 640, ((-1920, 0), (1920, 1080))));
 }
+
+/// Two notices at once (a new SSH host key, and the old encryption its
+/// board has) both show, each for long enough to read; one longer than the
+/// bar shows a bar at a time, so a fingerprint is seen whole.
+#[test]
+fn notices_take_turns_and_are_seen_whole() {
+    let mut s = Seat::new("notices");
+    let bar = |app: &mut App| {
+        app.draw_status();
+        Screen::row_text(app.status.row(0)).trim_end().to_string()
+    };
+    let fingerprint = "SHA256:XBnz3pHUtBYCbx0eK4aOiURMn1VXP7rv4tUGaDZTvpo";
+    s.app.notify(format!("Trusted new SSH host key for bbs.example.org: {fingerprint}"));
+    s.app.notify("Old encryption with bbs.example.org (diffie-hellman-group-exchange-sha1): it has nothing newer");
+    assert_eq!(bar(&mut s.app), " Trusted new SSH host key for bbs.example.org:");
+    // Not yet: the first is still being read.
+    s.app.next_notice(Instant::now() + Duration::from_millis(500));
+    assert_eq!(bar(&mut s.app), " Trusted new SSH host key for bbs.example.org:");
+    let mut later = Instant::now();
+    let mut seen = vec![bar(&mut s.app)];
+    for _ in 0..3 {
+        later += NOTICE_READ;
+        s.app.next_notice(later);
+        seen.push(bar(&mut s.app));
+    }
+    assert_eq!(
+        seen,
+        [
+            " Trusted new SSH host key for bbs.example.org:".to_string(),
+            format!(" {fingerprint}"),
+            " Old encryption with bbs.example.org (diffie-hellman-group-exchange-sha1): it".into(),
+            " has nothing newer".into(),
+        ]
+    );
+    assert!(notice_pages("one two", 78) == ["one two"] && notice_pages("", 10) == [""]);
+    assert_eq!(notice_pages("abcdefghij klm", 4), ["abcd", "efgh", "ij", "klm"]);
+}
