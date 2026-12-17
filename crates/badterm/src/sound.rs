@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use badterm_core::audio::{self, AudioOp, BASE_DB, CHANNELS, FIRST_APC_CHANNEL, Sound};
+use badterm_core::audio::{self, AudioOp, BASE_DB, CHANNELS, EFFECTS_CHANNEL, Sound};
 use badterm_core::music::Tone;
 
 mod limiter;
@@ -519,7 +519,7 @@ struct Mixer {
 impl Mixer {
     fn new(rate: u32) -> Mixer {
         let channels =
-            (0..CHANNELS).map(|c| Channel::new(if c >= FIRST_APC_CHANNEL { BASE_DB } else { 0.0 })).collect();
+            (0..CHANNELS).map(|c| Channel::new(if c >= EFFECTS_CHANNEL { BASE_DB } else { 0.0 })).collect();
         Mixer {
             step: audio::RATE as f64 / rate as f64,
             music: VecDeque::new(),
@@ -650,9 +650,9 @@ impl Mixer {
             out[i * 2] += m * g0.0;
             out[i * 2 + 1] += m * g0.1;
         }
-        // The BBS's channels.
+        // RIP's sound effects, and the BBS's channels.
         let step = self.step;
-        for c in &mut self.channels[FIRST_APC_CHANNEL..] {
+        for c in &mut self.channels[EFFECTS_CHANNEL..] {
             if c.idle() && c.ramp.is_none() {
                 continue;
             }
@@ -1147,6 +1147,19 @@ mod tests {
         m.audio(AudioOp::Volume { channel: 2, left: Some(0.0), right: None, ramp: 0 });
         queue(&mut m, 2, &pcm, false, false, 0);
         assert!((m.render(1)[0] - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn rip_sound_effects_are_heard_on_their_channel() {
+        // Channel 1, RIP's $BEEP$ and the rest: heard, at SyncTERM's
+        // effects level (-12 dB).
+        let mut m = Mixer::new(audio::RATE);
+        let pcm: Vec<i16> = (0..100).flat_map(|_| [16384, 16384]).collect();
+        queue(&mut m, 1, &pcm, false, false, 0);
+        let out = m.render(150);
+        assert!((out[0] - 0.5 * db(-12.0)).abs() < 1e-3, "{}", out[0]);
+        assert_eq!(out[120 * 2], 0.0, "finished after 100 frames");
+        assert!(m.idle());
     }
 
     #[test]

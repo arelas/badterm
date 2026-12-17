@@ -20,6 +20,9 @@ pub const CHANNELS: usize = 16;
 /// The first channel the BBS may queue sound on; 0 is ANSI music, 1
 /// sound effects (RIP), which are the terminal's own.
 pub const FIRST_APC_CHANNEL: usize = 2;
+/// RIP's sound effects (`$BEEP$` and the rest): SyncTERM's own effects
+/// stream, at -12 dB as the BBS's channels are.
+pub const EFFECTS_CHANNEL: usize = 1;
 /// APC channels start at -12 dB.
 pub const BASE_DB: f32 = -12.0;
 /// Longer sounds are cut off (ten minutes).
@@ -385,8 +388,14 @@ impl Shape {
 /// sound the same; the ends are softened over a few zero crossings so
 /// they don't click.
 fn synth(shape: Shape, hz: f64, frames: usize) -> Vec<i16> {
+    stereo(&wave(shape, hz, frames, true))
+}
+
+/// One channel of [`synth`]'s tone, its ends softened if `soften_ends`
+/// (`WAVE_SHAPE_NO_CLEAN` is without).
+fn wave(shape: Shape, hz: f64, frames: usize, soften_ends: bool) -> Vec<i16> {
     if hz <= 0.0 || shape == Shape::Silence {
-        return vec![0; frames * 2];
+        return vec![0; frames];
     }
     use std::f64::consts::{PI, TAU};
     let inc = TAU * hz / RATE as f64;
@@ -420,8 +429,66 @@ fn synth(shape: Shape, hz: f64, frames: usize) -> Vec<i16> {
             }
         })
         .collect();
-    soften(&mut mono, hz);
+    if soften_ends {
+        soften(&mut mono, hz);
+    }
+    mono
+}
+
+/// The same on both sides.
+fn stereo(mono: &[i16]) -> Vec<i16> {
     mono.iter().flat_map(|&v| [v, v]).collect()
+}
+
+/// A sine sweeping from `start` Hz to `end` over `frames`, from `phase`,
+/// as SyncTERM's RIP sounds make it (ripper.c `sweep`, at -12 dB; its rising
+/// sweep starts below zero, as SyncTERM's does). Returns the phase it ends at.
+fn sweep(phase: f64, start: f64, end: f64, frames: usize, out: &mut Vec<i16>) -> f64 {
+    use std::f64::consts::TAU;
+    let k = TAU / RATE as f64;
+    let (pc0, dpc) =
+        if start < end { (-k * start, k * (end - start) / frames as f64) } else { (k * start, -k * (start - end) / frames as f64) };
+    let mut phase = phase;
+    for i in 0..frames {
+        phase += pc0 + i as f64 * dpc;
+        if phase > TAU {
+            phase -= TAU;
+        }
+        out.push((phase.sin() * 8192.0) as i16);
+    }
+    phase
+}
+
+/// RIP's sound effects (`$BEEP$`, `$BLIP$`, `$ALARM$`, `$MUSIC$`, `$PHASER$`,
+/// `$REVPHASER$`), as SyncTERM plays them (ripper.c `rv_sound`), for
+/// [`EFFECTS_CHANNEL`]; None for any other name.
+pub fn rip_effect(name: &str) -> Option<Pcm> {
+    let frames = |ms: usize| ms * RATE as usize / 1000;
+    let tone = |hz: f64, ms: usize| wave(Shape::Sine, hz, frames(ms), true);
+    let mut mono = Vec::new();
+    match name {
+        "BEEP" => mono = tone(1000.0, 75),
+        "BLIP" => mono = wave(Shape::Sine, 50.0, frames(25), false),
+        "ALARM" => {
+            for _ in 0..3 {
+                mono.extend(tone(320.0, 200));
+                mono.extend(tone(160.0, 425));
+            }
+        }
+        // Four warbles, 360 ms in all.
+        "MUSIC" => {
+            let mut phase = 0.0;
+            for _ in 0..4 {
+                phase = sweep(phase, 1300.0, 700.0, 3086, &mut mono);
+                phase = sweep(phase, 700.0, 850.0, 442, &mut mono);
+                phase = sweep(phase, 850.0, 1300.0, 440, &mut mono);
+            }
+        }
+        "PHASER" => _ = sweep(0.0, 2500.0, 50.0, 10760, &mut mono),
+        "REVPHASER" => _ = sweep(0.0, 50.0, 2500.0, 10760, &mut mono),
+        _ => return None,
+    }
+    Some(stereo(&mono).into())
 }
 
 /// `xptone_makewave`'s click prevention: drop the last partial wave and

@@ -111,7 +111,9 @@ fonts and colors of a host terminal.
   them, and show scenes as they arrive. Text variables (`$DATE$`, `$XY$`,
   ...) are filled in where buttons and the BBS's queries use them, and a
   BBS can define its own, asking you for the value (and keeping it, if it
-  says to).
+  says to). Its six sounds (`$BEEP$`, `$BLIP$`, `$ALARM$`, `$MUSIC$`,
+  `$PHASER$`, `$REVPHASER$`) are SyncTERM's, and `Alt-M`'s "off" silences
+  them.
 - **Sixel graphics**: pictures sent by the BBS (`ESC P q`) are drawn
   where the text cursor is, in up to 256 colors, as SyncTERM draws them:
   each pixel as wide and as tall as the picture asks (xterm draws them all

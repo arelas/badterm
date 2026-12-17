@@ -302,8 +302,8 @@ pub struct Rip {
     /// to do with the answer.
     question: Option<Question>,
     pending: Option<Pending>,
-    /// `$BEEP$` and the other sounds: ring the bell.
-    pub bell: bool,
+    /// `$BEEP$` and the other sounds, for the effects channel.
+    pub audio: Vec<crate::audio::AudioOp>,
     /// `ESC [ 1 !` turns RIP off (lines are text), `ESC [ 2 !` back on.
     pub enabled: bool,
     /// Buttons' hot keys work (`$HKEYON$`, `$HKEYOFF$`).
@@ -407,7 +407,7 @@ impl Default for Rip {
             deferred: None,
             question: None,
             pending: None,
-            bell: false,
+            audio: Vec::new(),
             enabled: true,
             hotkeys: true,
             last: 0,
@@ -572,7 +572,21 @@ impl Rip {
                 s.move_to(x0, y0);
             }
             "MKILL" => self.regions.clear(),
-            "BEEP" | "BLIP" | "MUSIC" | "ALARM" | "PHASER" | "REVPHASER" => self.bell = true,
+            // SyncTERM's six sounds, one after another on its effects
+            // channel.
+            "BEEP" | "BLIP" | "MUSIC" | "ALARM" | "PHASER" | "REVPHASER" => {
+                if let Some(pcm) = crate::audio::rip_effect(name) {
+                    self.audio.push(crate::audio::AudioOp::Queue {
+                        channel: crate::audio::EFFECTS_CHANNEL,
+                        sound: crate::audio::Sound::ready(pcm),
+                        fade_in: 0,
+                        fade_out: 0,
+                        crossfade: false,
+                        looped: false,
+                        volume: (0.0, 0.0),
+                    });
+                }
+            }
             "HKEYON" | "HKEYOFF" => self.hotkeys = name == "HKEYON",
             "CON" => s.cursor_visible = true,
             "COFF" => s.cursor_visible = false,
@@ -1734,10 +1748,10 @@ mod tests {
         assert_eq!((q.name.as_str(), q.prompt.as_str(), q.value.as_str(), q.width), ("NAME", "Your name", "Ann", 20));
         t.rip_answer(Some("Bob".into()));
         assert!(std::fs::read_to_string(dir.join("RIP/variables.ini")).unwrap().contains("NAME=Bob"));
-        // A button sends it, and the mouse position; the bell rings.
+        // A button sends it, and the mouse position; it beeps.
         t.feed(b"!|1M00000010101100000hi $name$ $X$$BEEP$\r\n");
         assert_eq!(t.rip_press(5, 7), Some(b"hi Bob 0005".to_vec()));
-        assert_eq!(t.take_events(), [TermEvent::Bell]);
+        assert!(matches!(&t.take_events()[..], [TermEvent::Audio(crate::audio::AudioOp::Queue { channel: 1, .. })]));
         // One not known yet is asked for, and the query sent after.
         t.feed(b"!|1\x1b0000age=$AGE$\r\n");
         assert!(t.take_replies().is_empty());
@@ -1790,6 +1804,57 @@ mod tests {
         let t = term(b"!|Y020004|@0A0AA\r\n");
         let lit = |y0: usize, y1: usize| (y0..y1).any(|y| (0..60).any(|x| px(&t, x, y) != 0));
         assert!(lit(10, 19) && !lit(19, 60));
+    }
+
+    #[test]
+    fn rip_sounds_are_syncterm_s_six_effects() {
+        use crate::ansi::TermEvent;
+        use crate::audio::{AudioOp, RATE};
+        // What each one plays, on the effects channel (1): one channel of it.
+        let heard = |name: &str| -> Vec<i16> {
+            let mut t = term(b"");
+            t.feed(format!("!|1\x1b0000${name}$\r\n").as_bytes());
+            match &t.take_events()[..] {
+                [TermEvent::Audio(AudioOp::Queue { channel: 1, sound, .. })] => {
+                    sound.wait().iter().step_by(2).copied().collect()
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+        };
+        // Its pitch over frames `a..b`, by upward zero crossings.
+        let hz = |pcm: &[i16], a: usize, b: usize| {
+            let up = pcm[a..b].windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
+            (up * RATE as usize / (b - a)) as i32
+        };
+        let ms = |n: usize| n * RATE as usize / 1000;
+        // $BEEP$ 1000 Hz for 75 ms; $BLIP$ 50 Hz for 25 ms.
+        let beep = heard("BEEP");
+        assert_eq!(beep.len(), ms(75));
+        assert!((hz(&beep, 0, beep.len()) - 1000).abs() < 30, "{}", hz(&beep, 0, beep.len()));
+        assert_eq!(heard("BLIP").len(), ms(25));
+        // $ALARM$: three times 320 Hz for 200 ms, then 160 Hz for 425.
+        let alarm = heard("ALARM");
+        let (a, b) = (ms(200), ms(425));
+        assert_eq!(alarm.len(), 3 * (a + b));
+        for i in 0..3 {
+            let at = i * (a + b);
+            assert!((hz(&alarm, at, at + a) - 320).abs() < 15, "{}", hz(&alarm, at, at + a));
+            assert!((hz(&alarm, at + a, at + a + b) - 160).abs() < 10, "{}", hz(&alarm, at + a, at + a + b));
+        }
+        // $MUSIC$: four warbles in 360 ms, each starting high.
+        let music = heard("MUSIC");
+        assert_eq!(music.len(), 15872);
+        assert!(hz(&music, 0, 1000) > 1000 && hz(&music, 2000, 3000) < 1000);
+        // $PHASER$ sweeps down, $REVPHASER$ up, a quarter second each.
+        let (down, up) = (heard("PHASER"), heard("REVPHASER"));
+        assert_eq!((down.len(), up.len()), (10760, 10760));
+        assert!(hz(&down, 0, 1000) > 2000 && hz(&down, 9760, 10760) < 400);
+        assert!(hz(&up, 0, 1000) < 400 && hz(&up, 9760, 10760) > 2000);
+        // With the BBS's sounds off (Alt-M), nothing, not even the bell.
+        let mut t = term(b"");
+        t.music_enabled = false;
+        t.feed(b"!|1\x1b0000$ALARM$\r\n");
+        assert!(t.take_events().is_empty());
     }
 
     #[test]

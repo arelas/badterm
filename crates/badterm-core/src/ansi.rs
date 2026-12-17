@@ -754,11 +754,14 @@ impl Terminal {
         self.rip_block.take()
     }
 
-    /// A RIP question or bell, as an event.
+    /// A RIP question or sound, as an event. Its sounds are the BBS's, so
+    /// Alt-M's "off" silences them as it does IGS's and SyncTERM's.
     fn rip_events(&mut self) {
         let Some(rip) = self.rip.as_deref_mut() else { return };
-        if std::mem::take(&mut rip.bell) {
-            self.events.push(TermEvent::Bell);
+        for op in rip.audio.drain(..) {
+            if self.music_enabled {
+                self.events.push(TermEvent::Audio(op));
+            }
         }
         if let Some(q) = rip.take_question() {
             self.events.push(TermEvent::RipQuestion(q));
@@ -811,7 +814,7 @@ impl Terminal {
         match rip.byte(&mut self.screen, b, at_line_start, &mut io) {
             Feed::Pass => false,
             Feed::Done => {
-                let ask = rip.bell;
+                let ask = !rip.audio.is_empty();
                 // A scene file plays here, as if the BBS had sent it.
                 if let Some(scene) = rip.take_scene() {
                     rip.scene_depth += 1;
