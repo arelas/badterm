@@ -19,6 +19,45 @@ use crate::files;
 /// an older one must not touch would say 2.
 pub const VERSION: i64 = 1;
 
+/// The settings of an entry that BadTerm 0.4 has: what it writes. It writes
+/// its whole directory, as it read it when it started, with no `version`:
+/// the rest of an entry it leaves out, and an entry added since it started
+/// is not in what it writes.
+const OLD_KEYS: [&str; 32] = [
+    "name",
+    "host",
+    "port",
+    "protocol",
+    "encoding",
+    "username",
+    "password",
+    "auto_login",
+    "term_type",
+    "cols",
+    "rows",
+    "font",
+    "font_file",
+    "ice",
+    "baud",
+    "crt",
+    "bell",
+    "capture",
+    "capture_file",
+    "key_file",
+    "download_dir",
+    "upload_dir",
+    "hide_status",
+    "group",
+    "script",
+    "macros",
+    "comment",
+    "keychain",
+    "pinned",
+    "added",
+    "last_connected",
+    "calls",
+];
+
 /// The file, as it was last read or written here.
 #[derive(Debug)]
 pub struct DirectoryFile {
@@ -30,6 +69,12 @@ pub struct DirectoryFile {
     base: Directory,
     /// The file from before this run is in `dialer.toml.bak`.
     backed_up: bool,
+    /// It says which version of the file it is, as BadTerm 1.0 and after
+    /// write it.
+    versioned: bool,
+    /// What [`DirectoryFile::look`] found was written by a BadTerm from
+    /// before versions, over one that had one.
+    older: bool,
     /// It could be read, if it was there.
     readable: bool,
     damaged: bool,
@@ -131,9 +176,26 @@ fn give_ids(dir: &mut Directory, known: Option<&Directory>) {
     }
 }
 
+/// What an older BadTerm (see [`OLD_KEYS`]) has said in `theirs`: what it
+/// cannot have changed, as `base` has it. An entry missing from it is one
+/// it never knew of, not one taken out: see [`merged`].
+fn as_older_saw_it(base: &Directory, mut theirs: Directory) -> Directory {
+    theirs.extra = base.extra.clone();
+    for e in &mut theirs.entries {
+        let Some(b) = base.position(&e.id) else { continue };
+        let (was, mut table) = (base.entries[b].to_table(), e.to_table());
+        table.retain(|k, _| OLD_KEYS.contains(&k));
+        table.extend(was.into_iter().filter(|(k, _)| !OLD_KEYS.contains(&k.as_str())));
+        *e = Entry::from_table(table);
+    }
+    theirs
+}
+
 /// `theirs`, the file as it is now, with what was changed from `base` to
-/// `mine`.
-fn merged(base: &Directory, mine: &Directory, theirs: Directory) -> Directory {
+/// `mine`. `older`: a BadTerm from before versions (0.4) wrote it, over one
+/// that a newer one wrote; it has what that one could say, and no more.
+fn merged(base: &Directory, mine: &Directory, theirs: Directory, older: bool) -> Directory {
+    let theirs = if older { as_older_saw_it(base, theirs) } else { theirs };
     let by_id = |d: &Directory| d.entries.iter().enumerate().map(|(i, e)| (e.id.clone(), i)).collect::<HashMap<_, _>>();
     let (in_base, in_mine, in_theirs) = (by_id(base), by_id(mine), by_id(&theirs));
     let mut top = theirs.top();
@@ -155,8 +217,9 @@ fn merged(base: &Directory, mine: &Directory, theirs: Directory) -> Directory {
     }
     for e in mine.entries.iter().filter(|e| !in_theirs.contains_key(&e.id)) {
         match in_base.get(&e.id) {
-            // Removed there; but not if it has been worked on here.
-            Some(&b) if !edited(&base.entries[b], e) => {}
+            // Removed there; but not if it has been worked on here, nor by
+            // an older BadTerm, which may never have seen it.
+            Some(&b) if !older && !edited(&base.entries[b], e) => {}
             _ => out.entries.push(e.clone()),
         }
     }
@@ -205,6 +268,8 @@ impl DirectoryFile {
             written: written(path),
             base: Directory::default(),
             backed_up: false,
+            versioned: false,
+            older: false,
             readable: true,
             damaged: false,
             problem: None,
@@ -216,6 +281,7 @@ impl DirectoryFile {
                     file.set_aside(bytes, c.directory.entries.len());
                 }
                 file.text = Some(c.text);
+                file.versioned = c.directory.extra.0.contains_key("version");
                 file.base = c.directory;
             }
             Err(e) => {
@@ -260,6 +326,7 @@ impl DirectoryFile {
     fn look(&mut self) -> Result<Option<Directory>> {
         let now = read(&self.path)?;
         self.readable = true;
+        self.older = false;
         let Some(mut c) = now.filter(|c| self.text.as_ref() != Some(&c.text)) else { return Ok(None) };
         if let Some(bytes) = &c.damaged {
             self.set_aside(bytes, c.directory.entries.len());
@@ -268,6 +335,9 @@ impl DirectoryFile {
         // Again: an entry without an id may be one that had one.
         c.directory = Directory::from_table(files::read_toml(&c.text).0);
         give_ids(&mut c.directory, Some(&self.base));
+        let versioned = c.directory.extra.0.contains_key("version");
+        self.older = self.versioned && !versioned;
+        self.versioned = versioned;
         self.text = Some(c.text);
         Ok(Some(c.directory))
     }
@@ -286,8 +356,15 @@ impl DirectoryFile {
         let _turn = files::lock(&self.path);
         let before = self.text.clone();
         let there = self.look()?;
+        self.put(dir, there, before)
+    }
+
+    /// Write `dir` with what is `there` in the file now (None: as it was
+    /// last read or written here), if that changes it. `before`: the file's
+    /// text from before, for the backup.
+    fn put(&mut self, dir: &mut Directory, there: Option<Directory>, before: Option<String>) -> Result<()> {
         let mut new = match &there {
-            Some(theirs) => merged(&self.base, dir, theirs.clone()),
+            Some(theirs) => merged(&self.base, dir, theirs.clone(), self.older),
             None => dir.clone(),
         };
         new.sort();
@@ -299,6 +376,7 @@ impl DirectoryFile {
             files::write_private(&self.path, text.as_bytes())
                 .with_context(|| format!("writing {}", self.path.display()))?;
             self.text = Some(text);
+            self.versioned = true;
             self.damaged = false;
         }
         self.written = written(&self.path);
@@ -314,10 +392,19 @@ impl DirectoryFile {
         if now == self.written {
             return Ok(false);
         }
+        let _turn = files::lock(&self.path);
+        let before = self.text.clone();
         let there = self.look()?;
         self.written = now;
         let Some(theirs) = there else { return Ok(false) };
-        let mut new = merged(&self.base, dir, theirs.clone());
+        // What an older BadTerm left out goes back in the file at once, not
+        // only once something is changed here.
+        if self.older {
+            let was = dir.clone();
+            self.put(dir, Some(theirs), before)?;
+            return Ok(*dir != was);
+        }
+        let mut new = merged(&self.base, dir, theirs.clone(), false);
         new.sort();
         self.base = theirs;
         let changed = new != *dir;
@@ -468,6 +555,46 @@ mod tests {
         file.save(&mut d).unwrap();
         assert_eq!(names(&d), ["One", "Zwei"]);
         assert_eq!(d.entries[0].calls, 1);
+        clear(&path);
+    }
+
+    /// BadTerm 0.4 still open beside this one (the updater restarts only the
+    /// window it was asked in): it writes its whole directory as it read it
+    /// when it started, without what was added here since and without the
+    /// settings it does not have. They are kept, and go back in the file.
+    #[test]
+    fn an_old_badterm_window_beside_this_one() {
+        let path = scratch("old-window");
+        fs::write(&path, OLD).unwrap();
+        let (mut file, mut d) = DirectoryFile::open(&path);
+        d.add(Entry { system_password: "sys".into(), ..bbs("Added") });
+        (at(&mut d, "One").ssh_user, at(&mut d, "One").telnet_binary) = ("bbs".into(), false);
+        file.save(&mut d).unwrap();
+        let check = |d: &Directory, when: &str| {
+            let find =
+                |name: &str| d.entries.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("{name}: {when}"));
+            assert_eq!(find("Added").system_password, "sys", "{when}");
+            let one = find("One");
+            assert_eq!((one.ssh_user.as_str(), one.telnet_binary, one.calls), ("bbs", false, 5), "{when}");
+            // What 0.4 did is kept too.
+            assert!(find("Two").pinned, "{when}");
+            assert_eq!(d.entries.len(), 5, "{when}");
+        };
+        // 0.4 pins Two, and saves: as it read the file, with the pin.
+        let by_04 = OLD.replace("port = 2323\n", "port = 2323\npinned = true\n");
+        fs::write(&path, &by_04).unwrap();
+        assert!(file.refresh(&mut d).unwrap());
+        check(&d, "here");
+        check(&DirectoryFile::open(&path).1, "in the file at once");
+        // Again, seen as this one saves (its directory closed meanwhile).
+        fs::write(&path, by_04.replace("calls = 5", "calls = 6")).unwrap();
+        at(&mut d, "Three").comment = "mine".into();
+        file.save(&mut d).unwrap();
+        let now = DirectoryFile::open(&path).1;
+        assert_eq!(now.entries.iter().find(|e| e.name == "One").unwrap().calls, 6);
+        assert!(now.entries.iter().any(|e| e.comment == "mine"));
+        assert_eq!(now.entries.iter().find(|e| e.name == "Added").unwrap().system_password, "sys");
+        assert!(fs::read_to_string(&path).unwrap().starts_with("version = 1\n"));
         clear(&path);
     }
 

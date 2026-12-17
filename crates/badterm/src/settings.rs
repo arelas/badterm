@@ -403,9 +403,12 @@ impl SettingsFile {
         let now = settings.to_table();
         files::put_changes(&mut table, &self.base, &now);
         // Settings the file has never had are written out, so that it says
-        // them all.
+        // them all; and so are those every BadTerm since 1.0 writes that the
+        // file has lost: a BadTerm 0.4 still open, which has no such setting,
+        // wrote its own over them.
+        let always = Settings::default().to_table();
         for (key, value) in &now {
-            if !table.contains_key(key) && !had.contains(key) {
+            if !table.contains_key(key) && (!had.contains(key) || always.contains_key(key)) {
                 table.insert(key.clone(), value.clone());
             }
         }
@@ -695,6 +698,29 @@ mod tests {
             std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o077,
             0
         );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// A BadTerm 0.4 still open beside this one writes its own settings,
+    /// without those it does not have: the choices made here stand.
+    #[test]
+    fn an_old_badterm_window_beside_this_one() {
+        let path = scratch("old-window");
+        let (mut file, mut s) = SettingsFile::open(&path);
+        (s.right_click, s.blinking, s.offer_to_save) = (RightClick::Nothing, false, false);
+        file.save(&s).unwrap();
+        let by_04: String = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter(|l| !["right_click", "blinking", "offer_to_save"].iter().any(|k| l.starts_with(k)))
+            .map(|l| if l.starts_with("volume") { "volume = 33\n".to_string() } else { format!("{l}\n") })
+            .collect();
+        std::fs::write(&path, by_04).unwrap();
+        s.crt = CrtMode::Green;
+        file.save(&s).unwrap();
+        let now = SettingsFile::open(&path).1;
+        assert_eq!((now.right_click, now.blinking, now.offer_to_save), (RightClick::Nothing, false, false));
+        assert_eq!((now.crt, now.volume), (CrtMode::Green, 33));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
