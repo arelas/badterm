@@ -231,9 +231,6 @@ impl Form {
         if !modem && parsed.port != parsed.protocol.default_port() {
             port = parsed.port;
         }
-        if self.protocol == Protocol::Ssh && self.text[F_USER].value.trim().is_empty() {
-            return Err("SSH needs a user name (BBSes often accept \"new\" or \"guest\")".into());
-        }
         let name = self.text[0].value.trim();
         let password = self.text[F_PASSWORD].value.clone();
         // A password still in the keychain stays there; a new one is moved

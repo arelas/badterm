@@ -21,12 +21,13 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 
-use crate::transport::{CONNECT_TIMEOUT, Cmd, Emitter, NetEvent, Writer, WriterKind};
+use crate::transport::{
+    Cmd, Emitter, HANDSHAKE_TIMEOUT, HIGH_WATER, NetEvent, Queue, Writer, WriterKind, connect_tokio, is_hang_up,
+};
 
 /// The pin for a system verified by a certificate authority.
 const CA_VERIFIED: &str = "ca";
@@ -47,11 +48,7 @@ where
 }
 
 async fn run_tls(host: &str, port: u16, pins: PathBuf, emitter: Emitter) -> Result<()> {
-    let tcp = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await {
-        Err(_) => bail!("connecting to {host}:{port}: timed out"),
-        Ok(r) => r.with_context(|| format!("connecting to {host}:{port}"))?,
-    };
-    let _ = tcp.set_nodelay(true);
+    let tcp = connect_tokio(host, port).await?;
 
     let verifier = Arc::new(Verifier::new(host, port, pins, emitter.clone())?);
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -62,7 +59,7 @@ async fn run_tls(host: &str, port: u16, pins: PathBuf, emitter: Emitter) -> Resu
         .with_no_client_auth();
     let name = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("{host} is not a valid host name"))?;
     let handshake = TlsConnector::from(Arc::new(config)).connect(name, tcp);
-    let tls = match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
+    let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
         Err(_) => bail!("TLS handshake with {host}:{port}: timed out"),
         Ok(Err(e)) => {
             if let Some(msg) = verifier.problem.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -73,29 +70,60 @@ async fn run_tls(host: &str, port: u16, pins: PathBuf, emitter: Emitter) -> Resu
         Ok(Ok(s)) => s,
     };
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    emitter.emit(NetEvent::Connected(Writer(WriterKind::Channel(tx))));
-    let (mut read, mut write) = tokio::io::split(tls);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let queue = Queue::new(HIGH_WATER, emitter.clone());
+    emitter.emit(NetEvent::Connected(Writer::new(WriterKind::Task(tx), queue.clone())));
+    let (mut read, write) = tokio::io::split(tls);
+    // Writing in a task of its own, so a slow BBS does not stop the reading.
+    let mut writing = tokio::spawn(tls_writer(write, rx, queue));
     let mut buf = vec![0u8; 16 * 1024];
-    loop {
+    let result = loop {
         tokio::select! {
             n = read.read(&mut buf) => match n {
-                Ok(0) => break,
+                Ok(0) => break Ok(()),
                 Ok(n) => emitter.emit(NetEvent::Data(buf[..n].to_vec())),
-                // Many servers close without TLS's close_notify.
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(e).context("reading"),
+                // Many servers close without TLS's close_notify, or with a
+                // reset: an end, not a failure.
+                Err(e) if is_hang_up(&e) => break Ok(()),
+                Err(e) => break Err(e).context("reading"),
             },
-            cmd = rx.recv() => match cmd {
-                Some(Cmd::Data(d)) => {
-                    write.write_all(&d).await.context("sending data")?;
-                    write.flush().await.context("sending data")?;
+            done = &mut writing => break done.unwrap_or(Ok(())),
+        }
+    };
+    writing.abort();
+    result
+}
+
+/// The writing side of a TLS call, until the [`Writer`] closes it.
+async fn tls_writer<W: AsyncWrite + Unpin>(
+    mut write: W,
+    mut rx: mpsc::UnboundedReceiver<Cmd>,
+    queue: Arc<Queue>,
+) -> Result<()> {
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            Cmd::Data(batch, data) => {
+                for piece in data.chunks(16 * 1024) {
+                    let result = if queue.current(batch) {
+                        match write.write_all(piece).await {
+                            Ok(()) => write.flush().await,
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        Ok(())
+                    };
+                    queue.done(piece.len());
+                    match result {
+                        Ok(()) => {}
+                        Err(e) if is_hang_up(&e) => return Ok(()),
+                        Err(e) => return Err(e).context("sending data"),
+                    }
                 }
-                Some(Cmd::Close) | None => {
-                    let _ = write.shutdown().await;
-                    break;
-                }
-            },
+            }
+            Cmd::Close => {
+                let _ = write.shutdown().await;
+                break;
+            }
         }
     }
     Ok(())
@@ -143,7 +171,16 @@ impl ServerCertVerifier for Verifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         let ca = self.webpki.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now);
         let fingerprint = fingerprint(end_entity);
-        match check_pin(&self.pins, &self.host, self.port, &fingerprint, ca.is_ok()) {
+        // An authority's certificate that has merely run out is said so.
+        let expired = match &ca {
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ExpiredContext { not_after, .. })) => Some(
+                chrono::DateTime::from_timestamp(not_after.as_secs() as i64, 0)
+                    .map_or_else(|| "some time ago".to_string(), |d| format!("on {}", d.format("%Y-%m-%d"))),
+            ),
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Expired)) => Some(String::new()),
+            _ => None,
+        };
+        match check_pin(&self.pins, &self.host, self.port, &fingerprint, ca.is_ok(), expired.as_deref()) {
             Ok(notice) => {
                 if let Some(n) = notice {
                     self.emitter.emit(NetEvent::Notice(n));
@@ -185,10 +222,18 @@ fn fingerprint(cert: &CertificateDer<'_>) -> String {
 }
 
 /// Decide on a certificate with this `fingerprint`, which a certificate
-/// authority vouched for (`ca_ok`) or not, and update the pins. Returns a
-/// notice for the user when something new was trusted, or why the
-/// certificate is refused.
-pub fn check_pin(pins: &Path, host: &str, port: u16, fingerprint: &str, ca_ok: bool) -> Result<Option<String>, String> {
+/// authority vouched for (`ca_ok`) or not (`expired` says when, if that is
+/// the only thing wrong with it), and update the pins. Returns a notice for
+/// the user when something new was trusted, or why the certificate is
+/// refused.
+pub fn check_pin(
+    pins: &Path,
+    host: &str,
+    port: u16,
+    fingerprint: &str,
+    ca_ok: bool,
+    expired: Option<&str>,
+) -> Result<Option<String>, String> {
     let key = pin_key(host, port);
     let text = match fs::read_to_string(pins) {
         Ok(t) => t,
@@ -209,6 +254,12 @@ pub fn check_pin(pins: &Path, host: &str, port: u16, fingerprint: &str, ca_ok: b
         (Some(CA_VERIFIED), true) => Ok(None),
         // Verified now: remember that, replacing any self-signed pin.
         (_, true) => save(CA_VERIFIED).map(|()| None),
+        (Some(CA_VERIFIED), false) if expired.is_some() => Err(format!(
+            "The TLS certificate of {host} expired{}: the BBS has not renewed it. If you trust it, accept it \
+             (it is pinned in {}).",
+            expired.filter(|w| !w.is_empty()).map(|w| format!(" {w}")).unwrap_or_default(),
+            pins.display()
+        )),
         (Some(CA_VERIFIED), false) => Err(format!(
             "The TLS certificate of {host} is no longer signed by a certificate authority, as it was before. \
              Someone may be intercepting the connection. If the BBS really changed it, remove the line for \
@@ -227,6 +278,19 @@ pub fn check_pin(pins: &Path, host: &str, port: u16, fingerprint: &str, ca_ok: b
     }
 }
 
+/// Forget the certificate pinned for `host` and `port`, so the next call
+/// trusts the one it is shown (the user accepted a changed one).
+pub fn forget_pin(pins: &Path, host: &str, port: u16) -> std::io::Result<()> {
+    let key = pin_key(host, port);
+    let text = match fs::read_to_string(pins) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let kept: Vec<&str> = text.lines().filter(|l| l.split_once(' ').is_none_or(|(k, _)| k != key)).collect();
+    fs::write(pins, kept.iter().map(|l| format!("{l}\n")).collect::<String>())
+}
+
 fn pin_key(host: &str, port: u16) -> String {
     let host = host.to_ascii_lowercase();
     if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
@@ -243,20 +307,28 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         // Self-signed: trusted on first use, then held to its fingerprint.
-        assert!(check_pin(&pins, "bbs.example", 992, "sha256:aa", false).unwrap().is_some());
-        assert_eq!(check_pin(&pins, "BBS.example", 992, "sha256:aa", false), Ok(None));
-        assert!(check_pin(&pins, "bbs.example", 992, "sha256:bb", false).unwrap_err().contains("CHANGED"));
+        assert!(check_pin(&pins, "bbs.example", 992, "sha256:aa", false, None).unwrap().is_some());
+        assert_eq!(check_pin(&pins, "BBS.example", 992, "sha256:aa", false, None), Ok(None));
+        assert!(check_pin(&pins, "bbs.example", 992, "sha256:bb", false, None).unwrap_err().contains("CHANGED"));
         // Another port is another system.
-        assert!(check_pin(&pins, "bbs.example", 993, "sha256:bb", false).unwrap().is_some());
+        assert!(check_pin(&pins, "bbs.example", 993, "sha256:bb", false, None).unwrap().is_some());
 
         // Verified by an authority: remembered, so self-signed is refused.
-        assert_eq!(check_pin(&pins, "bbs.example", 992, "sha256:cc", true), Ok(None));
-        assert!(check_pin(&pins, "bbs.example", 992, "sha256:aa", false).unwrap_err().contains("no longer"));
-        assert_eq!(check_pin(&pins, "other.example", 992, "sha256:dd", true), Ok(None));
+        assert_eq!(check_pin(&pins, "bbs.example", 992, "sha256:cc", true, None), Ok(None));
+        assert!(check_pin(&pins, "bbs.example", 992, "sha256:aa", false, None).unwrap_err().contains("no longer"));
+        assert_eq!(check_pin(&pins, "other.example", 992, "sha256:dd", true, None), Ok(None));
 
         let text = fs::read_to_string(&pins).unwrap();
         assert_eq!(text, "bbs.example:993 sha256:bb\nbbs.example:992 ca\nother.example:992 ca\n");
         assert_eq!(pin_key("::1", 992), "[::1]:992");
+
+        // Expired, after an authority vouched for it: said so.
+        let err = check_pin(&pins, "bbs.example", 992, "sha256:ee", false, Some("on 2026-01-02")).unwrap_err();
+        assert!(err.contains("expired on 2026-01-02"), "{err}");
+        // Accepted: forgotten, then trusted on first use again.
+        forget_pin(&pins, "bbs.example", 992).unwrap();
+        assert!(check_pin(&pins, "bbs.example", 992, "sha256:ee", false, None).unwrap().is_some());
+        assert!(fs::read_to_string(&pins).unwrap().contains("other.example:992 ca"));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

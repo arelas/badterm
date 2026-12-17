@@ -58,6 +58,8 @@ pub(super) struct Tab {
     /// Off screen, it rang, asked something, finished a transfer or hung
     /// up.
     pub(super) attention: bool,
+    /// The box saying why the call could not be made was closed.
+    pub(super) failure_closed: bool,
 }
 
 impl Tab {
@@ -68,6 +70,13 @@ impl Tab {
             || self.upload_prompt.is_some()
             || self.download_prompt.is_some()
             || self.session.transfer().is_some()
+            || self.failure_shown()
+    }
+
+    /// Whether the box saying why the call could not be made is up: until
+    /// it is closed, and not while a redial waits (its line says why).
+    pub(super) fn failure_shown(&self) -> bool {
+        !self.failure_closed && self.redial.is_none() && self.session.failure().is_some()
     }
 
     pub(super) fn new(session: Session, id: u64, index: Option<usize>) -> Tab {
@@ -92,6 +101,7 @@ impl Tab {
             script: None,
             unseen: false,
             attention: false,
+            failure_closed: false,
         }
     }
 

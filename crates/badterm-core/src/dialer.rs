@@ -90,6 +90,17 @@ pub struct Entry {
     pub username: String,
     /// Stored in plain text, as in other BBS dialers.
     pub password: String,
+    /// RLogin with the user name where the password goes, and the other way
+    /// round, as some BBSes have it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub rlogin_swap: bool,
+    /// Telnet's binary mode; off for a BBS that gets it wrong.
+    #[serde(skip_serializing_if = "is_true")]
+    pub telnet_binary: bool,
+    /// Ask for no telnet options until the BBS has asked for one: there may
+    /// be a mailer in front of it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub telnet_wait: bool,
     /// Answer the BBS's login prompts with `username` and `password`.
     #[serde(skip_serializing_if = "is_true")]
     pub auto_login: bool,
@@ -131,10 +142,13 @@ pub struct Entry {
     /// the usual `name-date-time.ans`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub capture_file: String,
-    /// SSH private key to try first; otherwise the SSH agent and the usual
-    /// `~/.ssh/id_*` files are tried.
+    /// SSH private key to log in with, before the password.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub key_file: String,
+    /// Also offer the SSH agent's keys and the usual `~/.ssh/id_*` files
+    /// (two at most: a BBS counts each refused key as a failed login).
+    #[serde(skip_serializing_if = "is_false")]
+    pub ssh_agent: bool,
     /// Where this BBS's downloads go, and where uploads to it start
     /// looking; empty for the folders in the settings.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -176,6 +190,9 @@ impl Default for Entry {
             encoding: Encoding::Cp437,
             username: String::new(),
             password: String::new(),
+            rlogin_swap: false,
+            telnet_binary: true,
+            telnet_wait: false,
             auto_login: true,
             term_type: "ANSI".into(),
             cols: 80,
@@ -189,6 +206,7 @@ impl Default for Entry {
             capture: false,
             capture_file: String::new(),
             key_file: String::new(),
+            ssh_agent: false,
             download_dir: String::new(),
             upload_dir: String::new(),
             hide_status: false,

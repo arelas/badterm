@@ -23,6 +23,7 @@ russh.workspace = true
 ring.workspace = true
 rustls.workspace = true
 tokio.workspace = true
+socket2.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
 zmodem2.workspace = true

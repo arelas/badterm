@@ -7,14 +7,14 @@
 //! begin (with 'C', NAK or 'G'), an upload waits for the receiver to.
 
 use std::collections::VecDeque;
-use std::fs::{self, File};
-use std::io::{BufWriter, Read, Write};
+use std::fs::File;
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 
-use crate::transfer::{self, Common, Direction, Outcome, Progress};
+use crate::transfer::{self, Common, Direction, Outcome, PartFile, Progress};
 
 const SOH: u8 = 0x01;
 const STX: u8 = 0x02;
@@ -30,8 +30,6 @@ const START_EVERY: Duration = Duration::from_secs(3);
 const START_TRIES: u32 = 20;
 /// Retries of one block (or EOT) before giving up.
 const MAX_RETRIES: u32 = 10;
-/// Blocks sent per call while streaming (YMODEM-G).
-const STREAM_BURST: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum XyProtocol {
@@ -137,9 +135,11 @@ pub struct XyReceive {
     last_ask: Option<Instant>,
     asks: u32,
     retries: u32,
-    file: Option<(BufWriter<File>, PathBuf)>,
+    file: Option<PartFile>,
     /// YMODEM's file size, to cut the padding off the last block.
     remaining: Option<u64>,
+    /// YMODEM's date for the file.
+    modified: Option<u64>,
     /// XMODEM's last block, held back until EOT so its padding can go.
     held: Vec<u8>,
     eots: u32,
@@ -163,6 +163,7 @@ impl XyReceive {
             retries: 0,
             file: None,
             remaining: None,
+            modified: None,
             held: Vec::new(),
             eots: 0,
             saved: Vec::new(),
@@ -188,8 +189,8 @@ impl XyReceive {
 
     /// A partly received file is removed.
     fn drop_file(&mut self) {
-        if let Some((_, path)) = self.file.take() {
-            let _ = fs::remove_file(path);
+        if let Some(f) = self.file.take() {
+            f.discard();
         }
     }
 
@@ -297,7 +298,10 @@ impl XyReceive {
                 let rest = &data[(name_end + 1).min(data.len())..];
                 let info = String::from_utf8_lossy(&rest[..rest.iter().position(|&b| b == 0).unwrap_or(rest.len())])
                     .into_owned();
-                let size = info.split_whitespace().next().and_then(|s| s.parse::<u64>().ok());
+                let mut fields = info.split_whitespace();
+                let size = fields.next().and_then(|s| s.parse::<u64>().ok());
+                // "The mod date is sent as an octal number" (0: unknown).
+                self.modified = fields.next().and_then(|d| u64::from_str_radix(d, 8).ok());
                 if let Err(e) = self.open(&name, size) {
                     return self.fail(e.to_string(), out);
                 }
@@ -344,10 +348,7 @@ impl XyReceive {
     }
 
     fn open(&mut self, name: &str, size: Option<u64>) -> std::io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
-        let path = transfer::unique_path(&self.dir, name)?;
-        let f = File::create(&path)?;
-        self.file = Some((BufWriter::new(f), path));
+        self.file = Some(PartFile::create(&self.dir, name)?);
         self.remaining = size;
         self.held.clear();
         self.eots = 0;
@@ -370,7 +371,7 @@ impl XyReceive {
         }
         self.c.progress.file_bytes += data.len() as u64;
         match &mut self.file {
-            Some((f, path)) => f.write_all(&data).map_err(|e| format!("writing {}: {e}", path.display())),
+            Some(f) => f.write_all(&data).map_err(|e| format!("writing {}: {e}", f.path().display())),
             None => Ok(()),
         }
     }
@@ -414,8 +415,11 @@ impl XyReceive {
             last.pop();
         }
         self.c.progress.file_bytes += last.len() as u64;
-        if let Some((mut f, path)) = self.file.take() {
-            f.write_all(&last).and_then(|()| f.flush()).map_err(|e| format!("writing {}: {e}", path.display()))?;
+        if let Some(mut f) = self.file.take() {
+            let shown = f.path().display().to_string();
+            let modified = self.modified.take();
+            let path =
+                f.write_all(&last).and_then(|()| f.finish(modified)).map_err(|e| format!("writing {shown}: {e}"))?;
             self.saved.push(path);
         }
         self.c.progress.files_done += 1;
@@ -627,8 +631,11 @@ impl XySend {
                 if !self.c.pending.is_empty() && self.c.pending.contains(&CAN) {
                     // Fall through to read it.
                 } else {
-                    for _ in 0..STREAM_BURST {
+                    // As much as the line has room for (see
+                    // `Transfer::set_line`); it says nothing back.
+                    while out.len() < self.c.room {
                         self.next_block(out);
+                        self.c.alive();
                         if self.state != SState::Streaming {
                             break;
                         }
@@ -741,6 +748,8 @@ impl XySend {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {

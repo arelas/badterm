@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/badterm-core", "crates/badterm"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.4.17"
@@ -28,6 +29,8 @@ toml = "1.1"
 csv = "1.4"
 russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
 tokio = { version = "1", features = ["rt", "sync", "macros", "time", "net", "io-util"] }
+# Keep-alive times on a socket (std has none); already built for tokio.
+socket2 = "0.6.5"
 # Telnet over TLS, on the same ring crypto as SSH.
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
@@ -61,3 +64,10 @@ nanomp3 = "0.2.0"
 
 [profile.release]
 lto = "thin"
+
+# zmodem2 0.7.3 with BadTerm's changes (MIT or Apache-2.0, as upstream):
+# - it receives ZedZap's 8K subpackets (receiver.rs, RECEIVE_SUBPACKET_MAX_SIZE);
+# - a file the receiver declines (ZSKIP) is Event::FileSkipped, not FileCompleted;
+# - a receiver that times out inside a file asks for it again (ZRPOS), not for the next (ZRINIT).
+[patch.crates-io]
+zmodem2 = { path = "vendor/zmodem2" }

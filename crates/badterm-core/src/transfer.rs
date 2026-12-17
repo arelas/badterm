@@ -43,6 +43,12 @@ pub enum Direction {
 pub enum Outcome {
     /// Finished; lists the files saved (download) or sent (upload).
     Completed(Vec<PathBuf>),
+    /// An upload finished, but the BBS did not take some of the files (it
+    /// has them already, or does not want them).
+    Refused {
+        sent: Vec<PathBuf>,
+        refused: Vec<PathBuf>,
+    },
     Cancelled,
     Failed(String),
 }
@@ -84,6 +90,10 @@ impl Progress {
     }
 }
 
+/// How much a sender puts out in one go when the line has not said how
+/// much room it has (see [`Transfer::set_line`]).
+pub(crate) const DEFAULT_ROOM: usize = 256 * 1024;
+
 /// State shared by both directions.
 pub(crate) struct Common {
     pub(crate) pending: Vec<u8>,
@@ -92,6 +102,14 @@ pub(crate) struct Common {
     pub(crate) last_input: Instant,
     pub(crate) timeouts: u32,
     pub(crate) cancelled: bool,
+    /// How many bytes a sender may put out now: the line's room.
+    pub(crate) room: usize,
+    /// Bytes put out that the line has not sent yet.
+    pub(crate) unsent: u64,
+    /// The line took more of what is sent since the last tick.
+    flowed: bool,
+    /// CANs in a row so far, across reads.
+    cans: usize,
 }
 
 impl Common {
@@ -103,17 +121,52 @@ impl Common {
             last_input: Instant::now(),
             timeouts: 0,
             cancelled: false,
+            room: DEFAULT_ROOM,
+            unsent: 0,
+            flowed: false,
+            cans: 0,
         }
     }
 
     pub(crate) fn input(&mut self, data: &[u8]) {
         self.pending.extend_from_slice(data);
-        self.last_input = Instant::now();
+        if !data.is_empty() {
+            self.last_input = Instant::now();
+            self.timeouts = 0;
+        }
+    }
+
+    /// Where in `data` the fifth CAN in a row ends, counting those at the
+    /// end of the last read. That is how `sz`, `rz` and SEXYZ end a session
+    /// on any error (ZMODEM spec 7.2); a CAN in ZMODEM data is always
+    /// escaped, so five never come in a row otherwise.
+    fn five_cans(&mut self, data: &[u8]) -> Option<usize> {
+        for (i, &b) in data.iter().enumerate() {
+            if b == 0x18 {
+                self.cans += 1;
+                if self.cans >= 5 {
+                    self.cans = 0;
+                    return Some(i + 1);
+                }
+            } else {
+                self.cans = 0;
+            }
+        }
+        None
+    }
+
+    /// The line took more of what is sent: the other side is there,
+    /// though a streaming receiver says nothing until the end.
+    pub(crate) fn alive(&mut self) {
+        self.flowed = true;
         self.timeouts = 0;
     }
 
     /// True when the timeout elapsed; sets a failure once too many have.
     fn timed_out(&mut self, now: Instant) -> bool {
+        if std::mem::take(&mut self.flowed) {
+            self.last_input = now;
+        }
         if self.outcome.is_some() || now.duration_since(self.last_input) < TIMEOUT {
             return false;
         }
@@ -139,12 +192,28 @@ impl Common {
 /// Downloads are written under this suffix until they are complete, so an
 /// interrupted one can be resumed when the BBS sends the file again.
 pub const PARTIAL_SUFFIX: &str = ".part";
+/// Beside a `.part`, what it is part of: the size and date the BBS gave,
+/// and which BBS. Only a file that matches all three is resumed.
+pub const PARTIAL_INFO_SUFFIX: &str = ".part.info";
+
+/// What a `.part` file is part of (see [`PARTIAL_INFO_SUFFIX`]).
+fn partial_info(size: Option<u64>, modified: Option<u32>, origin: &str) -> String {
+    let size = size.map(|s| s.to_string()).unwrap_or_default();
+    let modified = modified.map(|m| m.to_string()).unwrap_or_default();
+    format!("size={size}\nmodified={modified}\nfrom={origin}\n")
+}
 
 pub struct Download {
-    rx: Receiver,
+    /// Boxed: it holds ZedZap's 8K buffer.
+    rx: Box<Receiver>,
     dir: PathBuf,
+    /// The BBS the files come from, so a `.part` left by another BBS's
+    /// file of the same name is not taken for this one.
+    origin: String,
     /// The file being written (`name.part`), and its name once complete.
     file: Option<(BufWriter<File>, PathBuf, String)>,
+    /// Its date, as the BBS gave it.
+    modified: Option<u32>,
     /// Where to ask the sender to start the file just announced, once the
     /// receiver has room to say so.
     accept: Option<u32>,
@@ -156,10 +225,25 @@ impl Download {
     pub fn new(dir: PathBuf) -> Result<Download> {
         // TCP and SSH are reliable and flow-controlled, so let the sender
         // stream without per-buffer acknowledgements.
-        let mut rx = Receiver::with_flow_control(0, true).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut rx = Box::new(Receiver::with_flow_control(0, true).map_err(|e| anyhow::anyhow!("{e}"))?);
         // Decide where each file starts: a partial one is resumed.
         rx.set_manual_file_accept(true);
-        Ok(Download { rx, dir, file: None, accept: None, saved: Vec::new(), c: Common::new(Direction::Download) })
+        Ok(Download {
+            rx,
+            dir,
+            origin: String::new(),
+            file: None,
+            modified: None,
+            accept: None,
+            saved: Vec::new(),
+            c: Common::new(Direction::Download),
+        })
+    }
+
+    /// The BBS the files come from (its address), for resuming.
+    pub fn with_origin(mut self, origin: &str) -> Download {
+        self.origin = origin.to_string();
+        self
     }
 
     fn fail(&mut self, msg: String) {
@@ -168,20 +252,26 @@ impl Download {
     }
 
     /// Open the file the sender announced, as `name.part`: appending to
-    /// one left by an interrupted download of it (when its size says there
-    /// is more to come), or new. Returns where the sender should start.
-    fn open(&mut self, wire_name: &[u8], size: Option<u64>) -> Option<u32> {
+    /// one left by an interrupted download of the same file (its size, date
+    /// and BBS as now, and more to come), or new. Returns where the sender
+    /// should start.
+    fn open(&mut self, wire_name: &[u8], size: Option<u64>, modified: Option<u32>) -> Option<u32> {
         self.close();
         let name = sanitize_file_name(wire_name);
         let part = self.dir.join(format!("{name}{PARTIAL_SUFFIX}"));
+        let info_path = self.dir.join(format!("{name}{PARTIAL_INFO_SUFFIX}"));
+        let info = partial_info(size, modified, &self.origin);
         let have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        let resume = size.is_some_and(|s| have > 0 && have < s && have <= u32::MAX as u64);
+        let same_file = fs::read_to_string(&info_path).is_ok_and(|i| i == info);
+        let resume = same_file && size.is_some_and(|s| have > 0 && have < s && have <= u32::MAX as u64);
         let result = fs::create_dir_all(&self.dir)
+            .and_then(|()| if resume { Ok(()) } else { fs::write(&info_path, &info) })
             .and_then(|()| if resume { fs::OpenOptions::new().append(true).open(&part) } else { File::create(&part) });
         match result {
             Ok(f) => {
                 let offset = if resume { have } else { 0 };
                 self.file = Some((BufWriter::new(f), part, name.clone()));
+                self.modified = modified;
                 let p = &mut self.c.progress;
                 p.file_name = name;
                 p.file_size = size;
@@ -209,8 +299,12 @@ impl Download {
         if !complete {
             return None;
         }
+        let _ = fs::remove_file(self.dir.join(format!("{name}{PARTIAL_INFO_SUFFIX}")));
         match unique_path(&self.dir, &name).and_then(|dest| fs::rename(&part, &dest).map(|()| dest)) {
-            Ok(dest) => Some(dest),
+            Ok(dest) => {
+                set_date(&dest, self.modified.map(u64::from));
+                Some(dest)
+            }
             Err(e) => {
                 self.fail(format!("saving {name}: {e}"));
                 None
@@ -248,7 +342,8 @@ impl Download {
                 Action::Event(Event::FileStarted(info)) => {
                     let name = info.name.to_vec();
                     let size = info.size.map(|s| u64::from(s.get()));
-                    self.accept = self.open(&name, size);
+                    let modified = info.modified;
+                    self.accept = self.open(&name, size, modified);
                 }
                 Action::Event(Event::FileCompleted) => {
                     let path = self.close_file(true);
@@ -286,6 +381,18 @@ impl Download {
                         Ok(n) => {
                             self.c.pending.drain(..n);
                         }
+                        // What the receiver cannot recover from by asking
+                        // again ends the transfer, and says why.
+                        Err(
+                            e @ (zmodem2::Error::OutOfMemory
+                            | zmodem2::Error::InvalidState
+                            | zmodem2::Error::MalformedFileName
+                            | zmodem2::Error::MalformedFileSize
+                            | zmodem2::Error::UnsupportedFeature),
+                        ) => {
+                            self.c.pending.clear();
+                            self.fail(format!("the BBS sent what BadTerm cannot take ({e})"));
+                        }
                         Err(e) => {
                             // The receiver has asked for a resend; drop the damaged input.
                             log::debug!("zmodem receive error: {e}");
@@ -300,10 +407,16 @@ impl Download {
 }
 
 pub struct Upload {
-    tx: Sender,
+    /// Boxed, as the receiver is: the engine's buffers are large.
+    tx: Box<Sender>,
     queue: VecDeque<PathBuf>,
     file: Option<(File, PathBuf)>,
+    /// How far into the file the engine has read: what is sent, once the
+    /// line has sent what is queued.
+    read_to: u64,
     sent: Vec<PathBuf>,
+    /// Files the BBS declined.
+    refused: Vec<PathBuf>,
     /// Start the next file (or finish) once the outgoing buffer drains.
     advance: bool,
     finishing: bool,
@@ -319,13 +432,15 @@ impl Upload {
         for p in &paths {
             check_upload(p)?;
         }
-        let mut tx = Sender::new().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut tx = Box::new(Sender::new().map_err(|e| anyhow::anyhow!("{e}"))?);
         tx.set_streaming_window(usize::MAX);
         let mut up = Upload {
             tx,
             queue: paths.into(),
             file: None,
+            read_to: 0,
             sent: Vec::new(),
+            refused: Vec::new(),
             advance: false,
             finishing: false,
             buf: Vec::new(),
@@ -379,7 +494,13 @@ impl Upload {
         p.file_size = Some(size);
         p.file_bytes = 0;
         p.file_started = Instant::now();
+        self.read_to = 0;
         self.file = Some((f, path));
+    }
+
+    /// What of the file has gone: read, less what still waits on the line.
+    fn update_progress(&mut self) {
+        self.c.progress.file_bytes = self.read_to.saturating_sub(self.c.unsent);
     }
 
     fn read_chunk(&mut self, offset: u64, max_len: usize) -> std::io::Result<usize> {
@@ -398,6 +519,11 @@ impl Upload {
                     self.tx.wire_written(n);
                 }
                 Action::ReadFile { offset, max_len } => {
+                    // No more than the line has room for: the rest goes as
+                    // it drains, so a cancel is not stuck behind the file.
+                    if out.len() >= self.c.room {
+                        break;
+                    }
                     let offset = u64::from(offset.get());
                     match self.read_chunk(offset, max_len) {
                         Ok(0) => self.fail(format!("{} got shorter while sending", self.c.progress.file_name)),
@@ -405,20 +531,30 @@ impl Upload {
                             if let Err(e) = self.tx.submit_file(&self.buf[..n]) {
                                 log::debug!("zmodem submit_file: {e}");
                             }
-                            self.c.progress.file_bytes = offset + n as u64;
+                            self.read_to = offset + n as u64;
+                            self.c.alive();
                         }
                         Err(e) => self.fail(format!("reading {}: {e}", self.c.progress.file_name)),
                     }
                 }
-                Action::Event(Event::FileCompleted) => {
+                Action::Event(e @ (Event::FileCompleted | Event::FileSkipped)) => {
                     if let Some((_, path)) = self.file.take() {
-                        self.sent.push(path);
+                        if e == Event::FileSkipped {
+                            self.refused.push(path);
+                        } else {
+                            self.sent.push(path);
+                        }
                     }
                     self.c.progress.files_done += 1;
                     self.advance = true;
                 }
                 Action::Event(Event::SessionCompleted) => {
-                    self.c.outcome.get_or_insert(Outcome::Completed(self.sent.clone()));
+                    let outcome = if self.refused.is_empty() {
+                        Outcome::Completed(self.sent.clone())
+                    } else {
+                        Outcome::Refused { sent: self.sent.clone(), refused: self.refused.clone() }
+                    };
+                    self.c.outcome.get_or_insert(outcome);
                 }
                 Action::Event(Event::Aborted) => self.c.aborted(),
                 Action::Event(_) => {}
@@ -483,7 +619,10 @@ impl Transfer {
     fn pump(&mut self, out: &mut Vec<u8>) {
         match self {
             Transfer::Download(d) => d.pump(out),
-            Transfer::Upload(u) => u.pump(out),
+            Transfer::Upload(u) => {
+                u.pump(out);
+                u.update_progress();
+            }
             Transfer::XyDownload(d) => d.pump(out),
             Transfer::XyUpload(u) => u.pump(out),
             Transfer::Kermit(k) => k.pump(out),
@@ -507,8 +646,44 @@ impl Transfer {
         }
     }
 
+    /// What the line can take: `room` more bytes now, with `unsent` of
+    /// those already given still waiting to go. A sender puts out no more
+    /// than the room (and goes on in [`Transfer::resume`] once there is
+    /// more), so its progress is true and a cancel goes out soon.
+    pub fn set_line(&mut self, room: usize, unsent: usize) {
+        let c = self.parts();
+        c.room = room;
+        c.unsent = unsent as u64;
+        if let Transfer::Upload(u) = self {
+            u.update_progress();
+        }
+    }
+
+    /// Go on sending, as far as the line has room (after
+    /// [`Transfer::set_line`]).
+    pub fn resume(&mut self, out: &mut Vec<u8>) {
+        self.pump(out);
+    }
+
     /// Feed bytes received from the remote; bytes to send are appended to `out`.
     pub fn feed(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        // The BBS's cancel, for ZMODEM (X/YMODEM and Kermit hear it
+        // themselves): the transfer ends, and what follows the CANs and
+        // their backspaces is the BBS's text again.
+        if matches!(self, Transfer::Download(_) | Transfer::Upload(_))
+            && let Some(end) = self.parts().five_cans(data)
+        {
+            let rest = &data[end..];
+            let text = rest.iter().position(|&b| b != 0x18 && b != 0x08).unwrap_or(rest.len());
+            let c = self.parts();
+            c.pending.clear();
+            c.pending.extend_from_slice(&rest[text..]);
+            c.outcome.get_or_insert(Outcome::Failed("cancelled by the BBS".into()));
+            if let Transfer::Download(d) = self {
+                d.close();
+            }
+            return;
+        }
         self.parts().input(data);
         self.pump(out);
     }
@@ -611,16 +786,88 @@ impl Transfer {
 }
 
 /// Reduce a file name from the wire to a safe base name: no directories, no
-/// control characters, never empty, "." or "..".
+/// control characters, never empty, "." or "..", none of the names Windows
+/// keeps for devices (CON, NUL, COM1...), no dot or space at the end, and
+/// not too long for any system. A name that is not UTF-8 is a BBS's own
+/// code page, CP437 (so two names do not fall together as `?`).
 pub fn sanitize_file_name(wire: &[u8]) -> String {
-    let s = String::from_utf8_lossy(wire);
+    let s = match std::str::from_utf8(wire) {
+        Ok(s) => s.to_string(),
+        Err(_) => wire.iter().map(|&b| crate::cp437::to_unicode(b)).collect(),
+    };
     let base = s.rsplit(['/', '\\']).next().unwrap_or("");
     let cleaned: String = base
         .chars()
         .map(|c| if c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .take(200)
         .collect();
-    let cleaned = cleaned.trim().trim_start_matches('.').to_string();
-    if cleaned.is_empty() { "download".to_string() } else { cleaned }
+    let cleaned = cleaned.trim().trim_start_matches('.').trim_end_matches(['.', ' ']).to_string();
+    if cleaned.is_empty() {
+        return "download".to_string();
+    }
+    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0';
+    if device { format!("_{cleaned}") } else { cleaned }
+}
+
+/// A file being downloaded: written as `name.part` until it is whole,
+/// then given its own name (never replacing a file) and the date the BBS
+/// gave it. A download cut off stays a `.part`, so it is never taken for
+/// the whole file.
+pub(crate) struct PartFile {
+    out: BufWriter<File>,
+    part: PathBuf,
+    dir: PathBuf,
+    name: String,
+}
+
+impl PartFile {
+    pub(crate) fn create(dir: &Path, name: &str) -> std::io::Result<PartFile> {
+        fs::create_dir_all(dir)?;
+        let part = unique_path(dir, &format!("{name}{PARTIAL_SUFFIX}"))?;
+        let out = BufWriter::new(File::create(&part)?);
+        Ok(PartFile { out, part, dir: dir.to_path_buf(), name: name.to_string() })
+    }
+
+    pub(crate) fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.out.write_all(data)
+    }
+
+    /// Where it is being written.
+    pub(crate) fn path(&self) -> &Path {
+        &self.part
+    }
+
+    /// The whole file: under its own name, dated `modified` (seconds since
+    /// 1970) when the BBS said.
+    pub(crate) fn finish(mut self, modified: Option<u64>) -> std::io::Result<PathBuf> {
+        self.out.flush()?;
+        drop(self.out);
+        let dest = unique_path(&self.dir, &self.name)?;
+        fs::rename(&self.part, &dest)?;
+        set_date(&dest, modified);
+        Ok(dest)
+    }
+
+    /// Given up (cancelled, failed): gone.
+    pub(crate) fn discard(self) {
+        drop(self.out);
+        let _ = fs::remove_file(&self.part);
+    }
+}
+
+/// Date a downloaded file as the BBS has it (BBS files are dated 1993, and
+/// callers sort by that); nothing for an unknown (0) date.
+pub(crate) fn set_date(path: &Path, modified: Option<u64>) {
+    let Some(secs) = modified.filter(|&s| s > 0) else { return };
+    let when = UNIX_EPOCH + Duration::from_secs(secs);
+    if let Err(e) = File::options().write(true).open(path).and_then(|f| f.set_modified(when)) {
+        log::debug!("dating {}: {e}", path.display());
+    }
 }
 
 /// `dir/name`, or `dir/name (1).ext`, ... if that already exists.
@@ -643,65 +890,108 @@ pub(crate) fn unique_path(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
 }
 
 /// Strips the tail end of a ZMODEM session from data that follows it: the
-/// CR LF (often with the high bit set) and XON closing the last hex header,
-/// and the "OO" ("over and out") that `sz` sends after its final ZFIN. These
-/// can arrive in later packets than the end of the session, so the filter
-/// stays armed across calls until real data shows up or it expires.
+/// line end (CR LF, or CR and LF with the high bit set, and an XON) that
+/// closes the last hex header, and after a download the "OO" ("over and
+/// out") that a sender writes after its final ZFIN, taken only as a pair.
+/// These can arrive in later packets than the end of the session, so the
+/// filter stays armed across calls until real data shows up or it expires.
 #[derive(Debug)]
 pub struct TrailerFilter {
     until: Instant,
-    o_left: u8,
+    /// Look for the sender's "OO" (after a download).
+    oo: bool,
+    phase: Trailer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trailer {
+    LineEnd,
+    /// The line end is over; an XON may follow.
+    AfterLineEnd,
+    /// One 'O' is held: the second makes "OO", anything else gives it back.
+    HeldO,
 }
 
 impl TrailerFilter {
     const WINDOW: Duration = Duration::from_secs(2);
 
+    /// After a ZMODEM download: the line end, then "OO".
     pub fn new() -> TrailerFilter {
-        TrailerFilter { until: Instant::now() + Self::WINDOW, o_left: 2 }
+        TrailerFilter { until: Instant::now() + Self::WINDOW, oo: true, phase: Trailer::LineEnd }
+    }
+
+    /// After a ZMODEM upload: the receiver's last line end only (it sends
+    /// no "OO", so a BBS's "OK" is the BBS's).
+    pub fn line_end() -> TrailerFilter {
+        TrailerFilter { oo: false, ..TrailerFilter::new() }
     }
 
     /// Remove trailer bytes from the start of `data`. Returns false once the
     /// filter is done and can be dropped.
     pub fn strip(&mut self, data: &mut Vec<u8>) -> bool {
         if Instant::now() > self.until {
+            if self.phase == Trailer::HeldO {
+                data.insert(0, b'O');
+            }
             return false;
         }
-        // Where the trailer ends, if it ends within this chunk.
-        let mut end = None;
         for (n, &b) in data.iter().enumerate() {
-            match b {
-                b'\r' | b'\n' | 0x8D | 0x8A | 0x11 | 0x13 => {}
-                b'O' if self.o_left > 0 => {
-                    self.o_left -= 1;
-                    if self.o_left == 0 {
-                        // "OO" is the very last thing a sender writes.
-                        end = Some(n + 1);
-                        break;
-                    }
+            // Where the BBS's own text starts, and an 'O' to give back.
+            let end = match (self.phase, b) {
+                (Trailer::LineEnd, b'\r' | 0x8D | 0x11 | 0x13) => None,
+                (Trailer::LineEnd, b'\n' | 0x8A) => {
+                    self.phase = Trailer::AfterLineEnd;
+                    None
                 }
-                _ => {
-                    end = Some(n);
-                    break;
+                (Trailer::AfterLineEnd, 0x11 | 0x13) => None,
+                (Trailer::LineEnd | Trailer::AfterLineEnd, b'O') if self.oo => {
+                    self.phase = Trailer::HeldO;
+                    None
                 }
-            }
-        }
-        match end {
-            Some(cut) => {
+                (Trailer::LineEnd | Trailer::AfterLineEnd, _) => Some((n, false)),
+                // "OO" is the very last thing a sender writes.
+                (Trailer::HeldO, b'O') => Some((n + 1, false)),
+                (Trailer::HeldO, _) => Some((n, true)),
+            };
+            if let Some((cut, give_back)) = end {
                 data.drain(..cut);
-                false
-            }
-            None => {
-                data.clear();
-                true
+                if give_back {
+                    data.insert(0, b'O');
+                }
+                return false;
             }
         }
+        data.clear();
+        true
     }
 }
-
 impl Default for TrailerFilter {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// `data` without ZMODEM's hex headers (`**`, ZDLE, `B`, fourteen hex
+/// digits, and the CR LF and XON after them): what a waiting receiver
+/// sends between its text.
+pub fn without_hex_headers(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if data[i..].starts_with(b"**\x18B")
+            && data.len() >= i + 18
+            && data[i + 4..i + 18].iter().all(u8::is_ascii_hexdigit)
+        {
+            i += 18;
+            while i < data.len() && matches!(data[i], b'\r' | b'\n' | 0x8A | 0x8D | 0x11) {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(data[i]);
+        i += 1;
+    }
+    out
 }
 
 /// Find the first occurrence of `needle` in `hay`.
@@ -789,6 +1079,18 @@ mod tests {
         let mut c = b"OOOps".to_vec();
         f.strip(&mut c);
         assert_eq!(c, b"Ops");
+        // One O is the BBS's, even split from what follows it.
+        let mut f = TrailerFilter::new();
+        let mut d = b"\r\nO".to_vec();
+        assert!(f.strip(&mut d));
+        let mut e = b"K, thanks".to_vec();
+        assert!(!f.strip(&mut e));
+        assert_eq!(e, b"OK, thanks");
+        // After an upload: the receiver's line end, and nothing of the BBS's.
+        let mut f = TrailerFilter::line_end();
+        let mut g = b"\r\n\r\nOK, thanks for the files!".to_vec();
+        assert!(!f.strip(&mut g));
+        assert_eq!(g, b"\r\nOK, thanks for the files!");
     }
 
     #[test]
@@ -798,5 +1100,89 @@ mod tests {
         assert_eq!(sanitize_file_name(b".."), "download");
         assert_eq!(sanitize_file_name(b".hidden"), "hidden");
         assert_eq!(sanitize_file_name(b"a\x1bb?.txt"), "a_b_.txt");
+        // Windows' device names, and its trailing dots.
+        assert_eq!(sanitize_file_name(b"CON"), "_CON");
+        assert_eq!(sanitize_file_name(b"nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_file_name(b"COM1.ZIP"), "_COM1.ZIP");
+        assert_eq!(sanitize_file_name(b"COM10.ZIP"), "COM10.ZIP");
+        assert_eq!(sanitize_file_name(b"game."), "game");
+        // A CP437 name keeps its letters.
+        assert_eq!(sanitize_file_name(b"caf\x82.zip"), "caf\u{e9}.zip");
+        assert_eq!(sanitize_file_name(&[b'x'; 300]).len(), 200);
+    }
+
+    /// A ZMODEM hex header: its type and four bytes (a position, or flags).
+    fn zhex(kind: u8, arg: u32) -> Vec<u8> {
+        let mut raw = vec![kind];
+        raw.extend(arg.to_le_bytes());
+        let crc = crate::xmodem::crc16(&raw);
+        raw.extend(crc.to_be_bytes());
+        let mut out = b"**\x18B".to_vec();
+        for b in raw {
+            out.extend(format!("{b:02x}").bytes());
+        }
+        out.extend_from_slice(b"\r\x8a\x11");
+        out
+    }
+
+    /// An upload to a receiver that says nothing while it streams (`rz`),
+    /// over a line that keeps taking data: going on past the minute that
+    /// silence is allowed, and never putting out more than the line's room.
+    #[test]
+    fn a_long_upload_to_a_quiet_receiver_goes_on() {
+        let src = temp_dir("quiet");
+        fs::write(src.join("big.bin"), vec![b'x'; 3_000_000]).unwrap();
+        let mut t = Transfer::Upload(Upload::new(vec![src.join("big.bin")]).unwrap());
+        let mut out = Vec::new();
+        t.feed(&[], &mut out);
+        out.clear();
+        // rz's ZRINIT (CANFDX, CANOVIO, CANFC32), then ZRPOS(0).
+        t.feed(&zhex(1, 0x2300_0000), &mut out);
+        out.clear();
+        t.feed(&zhex(9, 0), &mut out);
+        let start = Instant::now();
+        for i in 1..=8u64 {
+            // The line sent what it had and has room for 64K more.
+            out.clear();
+            t.set_line(65_536, 0);
+            t.resume(&mut out);
+            assert!(out.len() < 65_536 + 2 * 1100, "{} bytes put out at once", out.len());
+            t.tick(start + Duration::from_secs(11 * i), &mut out);
+            assert!(!t.is_finished(), "gave up after {} s: {:?}", 11 * i, t.finish().0);
+        }
+        // Progress counts what is still waiting as not sent.
+        t.set_line(0, 30_000);
+        let sent = t.progress().file_bytes;
+        t.set_line(0, 0);
+        assert_eq!(t.progress().file_bytes, sent + 30_000);
+        // A line that takes nothing for a minute is a failure.
+        for i in 9..=16u64 {
+            t.tick(start + Duration::from_secs(11 * i), &mut out);
+        }
+        assert!(t.is_finished());
+    }
+
+    /// A sender that announces a file and then is slow to send it: after
+    /// ten quiet seconds the receiver asks for the file from where it got
+    /// to (ZRPOS), not for the next one (ZRINIT, which `sz` takes as "done").
+    #[test]
+    fn a_slow_sender_is_asked_again_for_the_file() {
+        let src = temp_dir("slowstart-src");
+        fs::write(src.join("a.txt"), vec![b'x'; 3000]).unwrap();
+        let mut up = Transfer::Upload(Upload::new(vec![src.join("a.txt")]).unwrap());
+        let mut down = Transfer::Download(Download::new(temp_dir("slowstart")).unwrap());
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        up.feed(&[], &mut a);
+        down.feed(&a, &mut b);
+        a.clear();
+        up.feed(&b, &mut a);
+        b.clear();
+        // The ZFILE: answered with ZRPOS(0), then nothing comes.
+        down.feed(&a, &mut b);
+        let kind = |v: &[u8]| find(v, b"**\x18B").map(|i| v[i + 4..i + 6].to_vec());
+        assert_eq!(kind(&b).as_deref(), Some(&b"09"[..]));
+        b.clear();
+        down.tick(Instant::now() + Duration::from_secs(11), &mut b);
+        assert_eq!(kind(&b).as_deref(), Some(&b"09"[..]), "{:?}", String::from_utf8_lossy(&b));
     }
 }

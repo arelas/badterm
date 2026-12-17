@@ -3,7 +3,10 @@
 //! NAWS (1073).
 //!
 //! Negotiation follows the spirit of RFC 1143: we only answer requests that
-//! change an option's state, which prevents negotiation loops.
+//! change an option's state, which prevents negotiation loops. As SyncTERM
+//! does, BadTerm also asks first (see [`Telnet::start`]): binary both ways,
+//! no go-aheads, and the BBS's echo. What it asked for counts as agreed
+//! until the BBS refuses, so the answer is not answered again.
 
 pub const IAC: u8 = 255;
 pub const DONT: u8 = 254;
@@ -33,7 +36,8 @@ enum State {
     Negotiate(u8),
     Sb,
     SbIac,
-    /// Saw CR in the data stream; a following NUL is dropped (NVT CR NUL).
+    /// Saw CR in the data stream; a following NUL is dropped (NVT CR NUL)
+    /// unless the BBS sends in binary.
     Cr,
 }
 
@@ -47,6 +51,11 @@ pub struct Telnet {
     pub term_type: String,
     cols: u16,
     rows: u16,
+    /// Whether BINARY may be used at all: off for a BBS that gets it wrong.
+    binary_allowed: bool,
+    /// [`Telnet::start`]'s requests wait for the BBS's first command
+    /// (SyncTERM's "Defer Negotiate", for a mailer in front of the BBS).
+    deferred: bool,
 }
 
 impl Telnet {
@@ -59,7 +68,69 @@ impl Telnet {
             term_type: term_type.to_string(),
             cols,
             rows,
+            binary_allowed: true,
+            deferred: false,
         }
+    }
+
+    /// Never use BINARY with this BBS (an entry's "telnet binary" off).
+    pub fn without_binary(mut self) -> Self {
+        self.binary_allowed = false;
+        self
+    }
+
+    /// The requests BadTerm opens with, as SyncTERM sends them: WILL and DO
+    /// SGA, WILL and DO BINARY, DO ECHO. Each counts as agreed until the BBS
+    /// refuses it. With `wait`, nothing is sent until the BBS sends a telnet
+    /// command of its own; [`Telnet::receive`] then adds them to its reply.
+    pub fn start(&mut self, wait: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        if wait {
+            self.deferred = true;
+        } else {
+            self.ask_first(&mut out);
+        }
+        out
+    }
+
+    fn ask_first(&mut self, out: &mut Vec<u8>) {
+        self.deferred = false;
+        self.ask(WILL, opt::SGA, out);
+        self.ask(DO, opt::SGA, out);
+        if self.binary_allowed {
+            self.binary(true, out);
+        }
+        self.ask(DO, opt::ECHO, out);
+    }
+
+    /// Ask for an option (WILL, DO) or to stop it (WONT, DONT), unless it is
+    /// already so.
+    fn ask(&mut self, cmd: u8, o: u8, out: &mut Vec<u8>) {
+        let (side, on) = match cmd {
+            WILL => (&mut self.local, true),
+            WONT => (&mut self.local, false),
+            DO => (&mut self.remote, true),
+            _ => (&mut self.remote, false),
+        };
+        if side[o as usize] != on {
+            side[o as usize] = on;
+            out.extend_from_slice(&[IAC, cmd, o]);
+        }
+    }
+
+    /// Ask for binary mode both ways (`on`), or to leave it. A file
+    /// transfer asks for it if it is off, as SyncTERM does.
+    pub fn binary(&mut self, on: bool, out: &mut Vec<u8>) {
+        if on && !self.binary_allowed {
+            return;
+        }
+        self.ask(if on { WILL } else { WONT }, opt::BINARY, out);
+        self.ask(if on { DO } else { DONT }, opt::BINARY, out);
+    }
+
+    /// Whether both sides send in binary, as far as is known.
+    pub fn is_binary(&self) -> bool {
+        self.local[opt::BINARY as usize] && self.remote[opt::BINARY as usize]
     }
 
     /// Whether the server has agreed to echo our input.
@@ -71,9 +142,15 @@ impl Telnet {
     /// `data`; protocol replies to send back are appended to `reply`.
     pub fn receive(&mut self, input: &[u8], data: &mut Vec<u8>, reply: &mut Vec<u8>) {
         for &b in input {
+            if self.deferred && self.state == State::Iac && b != IAC {
+                // The BBS's first command ends a deferred start.
+                self.ask_first(reply);
+            }
             self.state = match self.state {
                 State::Data | State::Cr => {
-                    let after_cr = self.state == State::Cr;
+                    // RFC 856: in binary only IAC is special, so a NUL after
+                    // a CR is data (it is in many a ZIP file).
+                    let after_cr = self.state == State::Cr && !self.remote[opt::BINARY as usize];
                     match b {
                         IAC => State::Iac,
                         0 if after_cr => State::Data,
@@ -131,19 +208,19 @@ impl Telnet {
         }
     }
 
-    fn supports_local(o: u8) -> bool {
-        matches!(o, opt::BINARY | opt::SGA | opt::TTYPE | opt::NAWS)
+    fn supports_local(&self, o: u8) -> bool {
+        matches!(o, opt::SGA | opt::TTYPE | opt::NAWS) || o == opt::BINARY && self.binary_allowed
     }
 
-    fn supports_remote(o: u8) -> bool {
-        matches!(o, opt::BINARY | opt::SGA | opt::ECHO)
+    fn supports_remote(&self, o: u8) -> bool {
+        matches!(o, opt::SGA | opt::ECHO) || o == opt::BINARY && self.binary_allowed
     }
 
     fn negotiate(&mut self, cmd: u8, o: u8, reply: &mut Vec<u8>) {
         let i = o as usize;
         match cmd {
             WILL => {
-                if !Self::supports_remote(o) {
+                if !self.supports_remote(o) {
                     reply.extend_from_slice(&[IAC, DONT, o]);
                 } else if !self.remote[i] {
                     self.remote[i] = true;
@@ -155,7 +232,7 @@ impl Telnet {
                 reply.extend_from_slice(&[IAC, DONT, o]);
             }
             DO => {
-                if !Self::supports_local(o) {
+                if !self.supports_local(o) {
                     reply.extend_from_slice(&[IAC, WONT, o]);
                 } else if !self.local[i] {
                     self.local[i] = true;
@@ -293,5 +370,71 @@ mod tests {
         let mut t = Telnet::new("ANSI", 80, 25);
         let (d, _) = run(&mut t, b"a\r\0b");
         assert_eq!(d, b"a\rb");
+    }
+
+    #[test]
+    fn binary_keeps_cr_nul() {
+        let mut t = Telnet::new("ANSI", 80, 25);
+        let (d, r) = run(&mut t, &[IAC, WILL, opt::BINARY, b'A', b'\r', 0, b'B']);
+        assert_eq!(r, [IAC, DO, opt::BINARY]);
+        assert_eq!(d, b"A\r\0B");
+        // Split between reads.
+        let (d, _) = run(&mut t, b"x\r");
+        assert_eq!(d, b"x\r");
+        let (d, _) = run(&mut t, &[0, b'y']);
+        assert_eq!(d, b"\0y");
+        // Out of binary, the NVT's CR NUL is CR again.
+        let (_, r) = run(&mut t, &[IAC, WONT, opt::BINARY]);
+        assert_eq!(r, [IAC, DONT, opt::BINARY]);
+        let (d, _) = run(&mut t, b"A\r\0B");
+        assert_eq!(d, b"A\rB");
+    }
+
+    #[test]
+    fn asks_first_and_does_not_answer_the_answers() {
+        let mut t = Telnet::new("ANSI", 80, 25);
+        let first = t.start(false);
+        assert_eq!(
+            first,
+            [IAC, WILL, opt::SGA, IAC, DO, opt::SGA, IAC, WILL, opt::BINARY, IAC, DO, opt::BINARY, IAC, DO, opt::ECHO]
+        );
+        assert!(t.is_binary());
+        // Enter is a bare CR in binary.
+        assert_eq!(t.encode(b"\r"), b"\r");
+        // The BBS agrees: nothing more to say.
+        let (_, r) = run(&mut t, &[IAC, WILL, opt::BINARY, IAC, DO, opt::BINARY, IAC, WILL, opt::ECHO]);
+        assert!(r.is_empty(), "{r:?}");
+        // It goes back to NVT text: CR NUL again, and acknowledged once.
+        let (_, r) = run(&mut t, &[IAC, DONT, opt::BINARY]);
+        assert_eq!(r, [IAC, WONT, opt::BINARY]);
+        assert_eq!(t.encode(b"\r"), b"\r\0");
+        // Asked again at a transfer.
+        let mut out = Vec::new();
+        t.binary(true, &mut out);
+        assert_eq!(out, [IAC, WILL, opt::BINARY]);
+    }
+
+    #[test]
+    fn a_deferred_start_waits_for_the_bbs() {
+        let mut t = Telnet::new("ANSI", 80, 25);
+        assert!(t.start(true).is_empty());
+        let (d, r) = run(&mut t, b"CONNECT 2400\r\n");
+        assert_eq!(d, b"CONNECT 2400\r\n");
+        assert!(r.is_empty());
+        let (_, r) = run(&mut t, &[IAC, DO, opt::TTYPE]);
+        assert_eq!(&r[..3], [IAC, WILL, opt::SGA]);
+        assert!(r.ends_with(&[IAC, WILL, opt::TTYPE]), "{r:?}");
+    }
+
+    #[test]
+    fn binary_can_be_refused_for_an_entry() {
+        let mut t = Telnet::new("ANSI", 80, 25).without_binary();
+        assert_eq!(t.start(false), [IAC, WILL, opt::SGA, IAC, DO, opt::SGA, IAC, DO, opt::ECHO]);
+        let (d, r) = run(&mut t, &[IAC, WILL, opt::BINARY, IAC, DO, opt::BINARY, b'\r', 0]);
+        assert_eq!(r, [IAC, DONT, opt::BINARY, IAC, WONT, opt::BINARY]);
+        assert_eq!(d, b"\r");
+        let mut out = Vec::new();
+        t.binary(true, &mut out);
+        assert!(out.is_empty());
     }
 }

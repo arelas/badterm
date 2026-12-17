@@ -358,6 +358,10 @@ impl App {
                     self.call_for(t, "is waiting for an upload");
                     self.attention();
                 }
+                SessionEvent::UploadWithdrawn => {
+                    self.tabs[t].upload_prompt = None;
+                    self.notify_from(t, "The BBS stopped waiting for the upload");
+                }
                 SessionEvent::TransferStarted => {
                     if on_screen {
                         self.dialer_open = false;
@@ -401,6 +405,12 @@ impl App {
                 [one] => format!("Uploaded {}", one.file_name().unwrap_or_default().to_string_lossy()),
                 many => format!("Uploaded {} files", many.len()),
             },
+            (Outcome::Refused { sent, refused }, _) => {
+                let names: Vec<String> =
+                    refused.iter().map(|f| f.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+                let also = if sent.is_empty() { String::new() } else { format!("; {} uploaded", sent.len()) };
+                format!("The BBS did not take {} (it may have it already){also}", names.join(", "))
+            }
             (Outcome::Cancelled, _) => "Transfer cancelled".into(),
             (Outcome::Failed(why), _) => format!("Transfer failed: {why}"),
         }

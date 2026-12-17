@@ -10,19 +10,19 @@
 //! Without them the tests are skipped, unless `BADTERM_REQUIRE_LRZSZ` is
 //! set (as in CI), which makes a missing lrzsz a failure.
 
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener};
+use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use badterm_core::dialer::Protocol;
 use badterm_core::session::{NetEvent, Session, SessionEvent};
-use badterm_core::telnet::Telnet;
 use badterm_core::transfer::{Outcome, XyProtocol};
 
 mod common;
+use common::bbs::{Line, listen, noise, relay, serve};
 use common::*;
 
 fn lrzsz(name: &str) -> Option<PathBuf> {
@@ -40,74 +40,17 @@ fn lrzsz(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// A BBS that writes `before`, runs `program` with its stdio bridged to the
-/// telnet connection, then writes `after`. Returns the program's exit status.
+/// A telnet BBS, ENiGMA's kind (BINARY both ways at once), that writes
+/// `before`, runs `program` with its stdio bridged to the call, then writes
+/// `after`. Its telnet side is its own (see `common::bbs`), not BadTerm's.
+/// Returns the program's exit code.
 fn bbs(
     listener: TcpListener,
-    mut program: Command,
+    program: Command,
     before: &'static [u8],
     after: &'static [u8],
-) -> thread::JoinHandle<ExitStatus> {
-    thread::spawn(move || {
-        let (mut sock, _) = listener.accept().unwrap();
-        sock.write_all(before).unwrap();
-        let mut child: Child =
-            program.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
-
-        // Program output -> telnet-encoded -> socket.
-        let mut out = child.stdout.take().unwrap();
-        let mut to_sock = sock.try_clone().unwrap();
-        let down = thread::spawn(move || {
-            let telnet = Telnet::new("ANSI", 80, 25);
-            let mut buf = [0u8; 8192];
-            while let Ok(n) = out.read(&mut buf) {
-                if n == 0 || to_sock.write_all(&telnet.encode(&buf[..n])).is_err() {
-                    break;
-                }
-            }
-        });
-        // Socket -> telnet-decoded -> program input.
-        let mut input = child.stdin.take().unwrap();
-        let mut from_sock = sock.try_clone().unwrap();
-        thread::spawn(move || {
-            let mut telnet = Telnet::new("ANSI", 80, 25);
-            let mut buf = [0u8; 8192];
-            while let Ok(n) = from_sock.read(&mut buf) {
-                let (mut data, mut reply) = (Vec::new(), Vec::new());
-                telnet.receive(&buf[..n], &mut data, &mut reply);
-                if n == 0 || input.write_all(&data).is_err() {
-                    break;
-                }
-            }
-        });
-
-        let status = wait_with_timeout(&mut child, Duration::from_secs(30));
-        down.join().unwrap();
-        let _ = sock.write_all(after);
-        thread::sleep(Duration::from_millis(300));
-        let _ = sock.shutdown(Shutdown::Both);
-        status
-    })
-}
-
-fn wait_with_timeout(child: &mut Child, limit: Duration) -> ExitStatus {
-    let deadline = Instant::now() + limit;
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return status;
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("lrzsz did not exit");
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn listen() -> (TcpListener, u16) {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
-    (l, port)
+) -> thread::JoinHandle<Option<i32>> {
+    serve(listener, program, Line::Binary, before, after, Duration::from_secs(30))
 }
 
 fn finished(events: &[SessionEvent]) -> Option<&Outcome> {
@@ -145,7 +88,7 @@ fn download_batch_from_sz() {
         finished(ev).is_some() && s.transfer().is_none() && (0..6).any(|y| row(s, y).contains("menu"))
     });
 
-    assert!(server.join().unwrap().success(), "sz failed");
+    assert_eq!(server.join().unwrap(), Some(0), "sz failed");
     let saved = [downloads.join("BIGFILE.ZIP"), downloads.join("readme 1st.txt")];
     assert_eq!(finished(&events), Some(&Outcome::Completed(saved.to_vec())));
     assert_eq!(std::fs::read(&saved[0]).unwrap(), big_data);
@@ -180,7 +123,7 @@ fn upload_batch_to_rz() {
     pump_until(&mut session, &rx, &mut events, |_, ev| finished(ev).is_some());
 
     assert_eq!(finished(&events), Some(&Outcome::Completed(vec![a, b])));
-    assert!(server.join().unwrap().success(), "rz failed");
+    assert_eq!(server.join().unwrap(), Some(0), "rz failed");
     assert_eq!(std::fs::read(inbox.join("art.ans")).unwrap(), a_data);
     assert_eq!(std::fs::read(inbox.join("notes.txt")).unwrap(), b_data);
 }
@@ -205,25 +148,35 @@ fn cancelling_a_download_stops_sz() {
     // sz must notice the cancel and give up rather than run to completion.
     let started = Instant::now();
     pump_until(&mut session, &rx, &mut events, |_, _| server.is_finished());
-    assert!(!server.join().unwrap().success(), "sz should exit with an error after a cancel");
+    assert_ne!(server.join().unwrap(), Some(0), "sz should exit with an error after a cancel");
     assert!(started.elapsed() < Duration::from_secs(15));
     let _ = std::fs::remove_dir_all(&src);
 }
 
-#[test]
-fn an_interrupted_download_resumes() {
-    let Some(sz) = lrzsz("sz") else { return };
-    let src = temp_dir("lrz-resume-src");
-    let (file, data) = test_file(&src, "PART2.ZIP", 400_000);
+/// Call a raw BBS on `port` that sends `file` with `sz` and drops the line
+/// after `cut` bytes (None: the whole file); returns the outcome and where
+/// a download resumed.
+fn call_for(
+    bbs_at: &TcpListener,
+    sz: &std::path::Path,
+    file: &std::path::Path,
+    cut: Option<usize>,
+    cfg: badterm_core::SessionConfig,
+) -> (Option<Outcome>, Option<u64>) {
+    let port = bbs_at.local_addr().unwrap().port();
+    let listener = bbs_at.try_clone().unwrap();
     let mut cmd = Command::new(sz);
-    cmd.arg(&file);
-
-    let (listener, port) = listen();
-    let server = bbs(listener, cmd, b"", b"");
-    let (mut session, rx, downloads) = connect(port, "lrz-resume");
-    // The first 150,000 bytes came down before the line dropped.
-    std::fs::create_dir_all(&downloads).unwrap();
-    std::fs::write(downloads.join("PART2.ZIP.part"), &data[..150_000]).unwrap();
+    cmd.arg(file);
+    let server = match cut {
+        Some(n) => common::bbs::serve_cut(listener, cmd, n),
+        None => {
+            let h = serve(listener, cmd, Line::Raw, b"", b"", Duration::from_secs(20));
+            thread::spawn(move || {
+                let _ = h.join();
+            })
+        }
+    };
+    let (mut session, rx) = dial(badterm_core::Entry { protocol: Protocol::Raw, ..telnet_entry(port) }, cfg);
     let mut events = Vec::new();
     let mut resumed = None;
     pump_until(&mut session, &rx, &mut events, |s, ev| {
@@ -232,13 +185,58 @@ fn an_interrupted_download_resumes() {
         }
         finished(ev).is_some()
     });
-    assert!(server.join().unwrap().success(), "sz failed");
+    session.hang_up();
+    server.join().unwrap();
+    (finished(&events).cloned(), resumed)
+}
+
+#[test]
+fn an_interrupted_download_resumes() {
+    let Some(sz) = lrzsz("sz") else { return };
+    let src = temp_dir("lrz-resume-src");
+    let (file, data) = test_file(&src, "PART2.ZIP", 400_000);
+    let cfg = config("lrz-resume");
+    let downloads = cfg.download_dir.clone();
+    let (bbs_at, _) = listen();
+    // The line drops part of the way through.
+    let (outcome, _) = call_for(&bbs_at, &sz, &file, Some(150_000), cfg.clone());
+    assert!(matches!(outcome, Some(Outcome::Failed(_))), "{outcome:?}");
+    let have = std::fs::metadata(downloads.join("PART2.ZIP.part")).unwrap().len();
+    assert!(have > 50_000, "{have}");
+    // Called again, the same BBS sends the same file: it carries on.
+    let (outcome, resumed) = call_for(&bbs_at, &sz, &file, None, cfg);
     let saved = downloads.join("PART2.ZIP");
-    assert_eq!(finished(&events), Some(&Outcome::Completed(vec![saved.clone()])));
-    assert_eq!(resumed, Some(150_000));
+    assert_eq!(outcome, Some(Outcome::Completed(vec![saved.clone()])));
+    assert_eq!(resumed, Some(have));
     assert_eq!(std::fs::read(&saved).unwrap(), data);
     assert!(!downloads.join("PART2.ZIP.part").exists());
-    let _ = std::fs::remove_dir_all(&src);
+    assert!(!downloads.join("PART2.ZIP.part.info").exists());
+}
+
+/// A `.part` left by one BBS's FILE.ZIP is not the start of another BBS's
+/// FILE.ZIP, nor of a newer one: that download starts over.
+#[test]
+fn a_part_of_another_file_is_not_resumed() {
+    let Some(sz) = lrzsz("sz") else { return };
+    let src = temp_dir("lrz-other-src");
+    let cfg = config("lrz-other");
+    let downloads = cfg.download_dir.clone();
+    std::fs::create_dir_all(src.join("one")).unwrap();
+    std::fs::create_dir_all(src.join("two")).unwrap();
+    let first = src.join("one/FILE.ZIP");
+    std::fs::write(&first, vec![b'A'; 100_000]).unwrap();
+    let second = src.join("two/FILE.ZIP");
+    std::fs::write(&second, vec![b'B'; 100_000]).unwrap();
+    // Two BBSes: two ports.
+    let (one, two) = (listen().0, listen().0);
+    let (outcome, _) = call_for(&one, &sz, &first, Some(40_000), cfg.clone());
+    assert!(matches!(outcome, Some(Outcome::Failed(_))), "{outcome:?}");
+    assert!(downloads.join("FILE.ZIP.part").exists());
+    // The other BBS, the same name and size.
+    let (outcome, resumed) = call_for(&two, &sz, &second, None, cfg);
+    assert!(matches!(outcome, Some(Outcome::Completed(_))), "{outcome:?}");
+    assert_eq!(resumed, None);
+    assert_eq!(std::fs::read(downloads.join("FILE.ZIP")).unwrap(), vec![b'B'; 100_000]);
 }
 
 // XMODEM and YMODEM, against lrzsz's sx/sb (send) and rx/rb (receive).
@@ -261,7 +259,7 @@ fn download_ymodem_batch_from_sb() {
 
     let saved = [downloads.join("GAME.ZIP"), downloads.join("file_id.diz")];
     assert_eq!(finished(&events), Some(&Outcome::Completed(saved.to_vec())));
-    assert!(server.join().unwrap().success(), "sb failed");
+    assert_eq!(server.join().unwrap(), Some(0), "sb failed");
     assert_eq!(std::fs::read(&saved[0]).unwrap(), big_data);
     assert_eq!(std::fs::read(&saved[1]).unwrap(), small_data);
 }
@@ -283,7 +281,7 @@ fn download_xmodem_from_sx() {
         pump_until(&mut session, &rx, &mut events, |_, ev| finished(ev).is_some());
         let saved = downloads.join("door.exe");
         assert_eq!(finished(&events), Some(&Outcome::Completed(vec![saved.clone()])), "{}", proto.name());
-        assert!(server.join().unwrap().success(), "sx failed ({})", proto.name());
+        assert_eq!(server.join().unwrap(), Some(0), "sx failed ({})", proto.name());
         // XMODEM pads the last block; BadTerm cuts the padding. This data
         // doesn't end in SUB, so the file comes back exactly.
         assert_eq!(std::fs::read(&saved).unwrap(), data, "{}", proto.name());
@@ -308,7 +306,7 @@ fn upload_ymodem_batch_to_rb() {
     pump_until(&mut session, &rx, &mut events, |_, ev| finished(ev).is_some());
 
     assert_eq!(finished(&events), Some(&Outcome::Completed(vec![a, b])));
-    assert!(server.join().unwrap().success(), "rb failed");
+    assert_eq!(server.join().unwrap(), Some(0), "rb failed");
     assert_eq!(std::fs::read(inbox.join("upload.zip")).unwrap(), a_data);
     assert_eq!(std::fs::read(inbox.join("note.txt")).unwrap(), b_data);
 }
@@ -330,9 +328,205 @@ fn upload_xmodem_to_rx() {
     pump_until(&mut session, &rx, &mut events, |_, ev| finished(ev).is_some());
 
     assert_eq!(finished(&events), Some(&Outcome::Completed(vec![a])));
-    assert!(server.join().unwrap().success(), "rx failed");
+    assert_eq!(server.join().unwrap(), Some(0), "rx failed");
     // XMODEM's receiver keeps the padding of the last block.
     let got = std::fs::read(inbox.join("art.ans")).unwrap();
     assert_eq!(&got[..a_data.len()], &a_data[..]);
     assert!(got[a_data.len()..].iter().all(|&b| b == 0x1A), "{} bytes of padding", got.len() - a_data.len());
+}
+
+// As real BBSes put it on the wire: CR NUL inside files, BINARY agreed or
+// never mentioned, and ZedZap's 8K subpackets.
+
+/// Download `data` as FILE.ZIP from `program` (given the file's path) on a
+/// BBS speaking `line`; returns what was saved, if the download finished.
+fn download_from(
+    label: &str,
+    program: &str,
+    args: &[&str],
+    data: &[u8],
+    line: Line,
+    xy: Option<XyProtocol>,
+) -> Option<Vec<u8>> {
+    let tool = lrzsz(program)?;
+    let src = temp_dir(&format!("{label}-src"));
+    let file = src.join("FILE.ZIP");
+    std::fs::write(&file, data).unwrap();
+    let mut cmd = Command::new(tool);
+    cmd.args(args).arg(&file);
+    let (listener, port) = listen();
+    let server = serve(listener, cmd, line, b"", b"\r\nMain menu:", Duration::from_secs(20));
+    let cfg = config(label);
+    let downloads = cfg.download_dir.clone();
+    let protocol = if line == Line::Raw { Protocol::Raw } else { Protocol::Telnet };
+    let (mut session, rx) = dial(badterm_core::Entry { protocol, ..telnet_entry(port) }, cfg);
+    let mut events = Vec::new();
+    if let Some(p) = xy {
+        session.start_xy_download(p, Some("FILE.ZIP".into())).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && finished(&events).is_none() {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(10)) {
+            session.handle(ev);
+        }
+        session.tick();
+        events.extend(session.take_events());
+    }
+    let outcome = finished(&events).cloned();
+    session.hang_up();
+    let _ = server.join();
+    match outcome {
+        Some(Outcome::Completed(_)) => std::fs::read(downloads.join("FILE.ZIP")).ok(),
+        other => {
+            eprintln!("{label}: {other:?}");
+            None
+        }
+    }
+}
+
+#[test]
+fn telnet_binary_downloads_keep_cr_nul() {
+    if lrzsz("sz").is_none() {
+        return;
+    }
+    let data = noise(300_000, true);
+    assert!(data.windows(2).filter(|w| *w == [b'\r', 0]).count() >= 10);
+    // ENiGMA's kind of BBS (BINARY agreed), and one that negotiates nothing.
+    for line in [Line::Binary, Line::Silent] {
+        let got = download_from(&format!("crnul-{line:?}"), "sz", &["-b"], &data, line, None);
+        assert!(got.as_deref() == Some(&data[..]), "ZMODEM over {line:?} telnet: the file did not come down whole");
+    }
+    // YMODEM too.
+    let got = download_from("crnul-ymodem", "sb", &["-k"], &data, Line::Binary, Some(XyProtocol::Ymodem));
+    assert!(got.as_deref() == Some(&data[..]), "YMODEM over telnet: the file did not come down whole");
+}
+
+#[test]
+fn zedzap_downloads() {
+    if lrzsz("sz").is_none() {
+        return;
+    }
+    let data = noise(400_000, false);
+    // ENiGMA's own `sz --zmodem --try-8k --binary`, and 4K.
+    for (label, try_big) in [("zedzap-8k", "--try-8k"), ("zedzap-4k", "--try-4k")] {
+        let got = download_from(label, "sz", &[try_big, "--binary"], &data, Line::Binary, None);
+        assert!(got.as_deref() == Some(&data[..]), "{label}: the file did not come down whole");
+    }
+}
+
+/// Synchronet's SEXYZ, as ENiGMA runs it by default (`sexyz -telnet -8 sz`),
+/// when it is installed.
+#[test]
+fn sexyz_downloads() {
+    let Some(sexyz) =
+        std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("sexyz")).find(|p| p.is_file()))
+    else {
+        eprintln!("skipping: sexyz not found");
+        return;
+    };
+    let data = noise(300_000, true);
+    for (label, args) in [("sexyz-telnet-8k", &["-telnet", "-8", "sz"][..]), ("sexyz-telnet", &["-telnet", "sz"][..])] {
+        let src = temp_dir(&format!("{label}-src"));
+        std::fs::write(src.join("FILE.ZIP"), &data).unwrap();
+        let mut cmd = Command::new(&sexyz);
+        cmd.args(args).arg(src.join("FILE.ZIP"));
+        let (listener, port) = listen();
+        let server = relay(listener, cmd, true, Duration::from_secs(25));
+        let cfg = config(label);
+        let downloads = cfg.download_dir.clone();
+        let (mut session, rx) = dial(telnet_entry(port), cfg);
+        let mut events = Vec::new();
+        pump_until(&mut session, &rx, &mut events, |_, ev| finished(ev).is_some());
+        assert!(matches!(finished(&events), Some(Outcome::Completed(_))), "{label}: {:?}", finished(&events));
+        assert!(std::fs::read(downloads.join("FILE.ZIP")).ok() == Some(data.clone()), "{label}: not whole");
+        session.hang_up();
+        assert_eq!(server.join().unwrap(), Some(0), "{label}: sexyz failed");
+    }
+}
+
+/// Download `FILE.ZIP`, dated 1994 on the BBS, by `program`; returns the
+/// date of the file saved.
+fn download_dated(label: &str, program: &str, args: &[&str], xy: Option<XyProtocol>) -> Option<std::time::SystemTime> {
+    let tool = lrzsz(program)?;
+    let src = temp_dir(&format!("{label}-src"));
+    let file = src.join("FILE.ZIP");
+    std::fs::write(&file, noise(20_000, false)).unwrap();
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(760_000_000);
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+    let mut cmd = Command::new(tool);
+    cmd.args(args).arg(&file);
+    let (listener, port) = listen();
+    let server = serve(listener, cmd, Line::Raw, b"", b"", Duration::from_secs(20));
+    let cfg = config(label);
+    let downloads = cfg.download_dir.clone();
+    let (mut session, rx) = dial(badterm_core::Entry { protocol: Protocol::Raw, ..telnet_entry(port) }, cfg);
+    if let Some(p) = xy {
+        session.start_xy_download(p, None).unwrap();
+    }
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |_, ev| finished(ev).is_some());
+    assert!(matches!(finished(&events), Some(Outcome::Completed(_))), "{label}: {:?}", finished(&events));
+    session.hang_up();
+    let _ = server.join();
+    std::fs::metadata(downloads.join("FILE.ZIP")).unwrap().modified().ok()
+}
+
+#[test]
+fn downloads_keep_their_dates() {
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(760_000_000);
+    for (label, program, args, xy) in
+        [("date-zmodem", "sz", &["-b"][..], None), ("date-ymodem", "sb", &["-k"][..], Some(XyProtocol::Ymodem))]
+    {
+        if let Some(date) = download_dated(label, program, args, xy) {
+            assert_eq!(date, old, "{label}");
+        }
+    }
+}
+
+/// `rz --protect` keeps a file it has: BadTerm says so, rather than that it
+/// was uploaded.
+#[test]
+fn an_upload_the_bbs_refuses_is_not_reported_as_sent() {
+    let Some(rz) = lrzsz("rz") else { return };
+    let inbox = temp_dir("lrz-refuse-inbox");
+    let local = temp_dir("lrz-refuse-local");
+    let (a, _) = test_file(&local, "a.txt", 20_000);
+    let (b, b_data) = test_file(&local, "b.txt", 3_000);
+    std::fs::write(inbox.join("a.txt"), b"the BBS's own").unwrap();
+    let mut cmd = Command::new(rz);
+    cmd.arg("--protect").current_dir(&inbox);
+    let (listener, port) = listen();
+    let server = bbs(listener, cmd, b"", b"\r\nThanks!");
+    let (mut session, rx, _) = connect(port, "lrz-refuse");
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |_, ev| ev.contains(&SessionEvent::UploadRequested));
+    session.start_upload(vec![a.clone(), b.clone()]).unwrap();
+    pump_until(&mut session, &rx, &mut events, |_, ev| finished(ev).is_some());
+    assert_eq!(finished(&events), Some(&Outcome::Refused { sent: vec![b], refused: vec![a] }));
+    let _ = server.join();
+    assert_eq!(std::fs::read(inbox.join("a.txt")).unwrap(), b"the BBS's own");
+    assert_eq!(std::fs::read(inbox.join("b.txt")).unwrap(), b_data);
+}
+
+/// A YMODEM download whose line drops is not left under the file's own
+/// name, where it would pass for the whole file.
+#[test]
+fn a_dropped_ymodem_download_stays_a_part() {
+    let Some(sb) = lrzsz("sb") else { return };
+    let src = temp_dir("lrz-drop-src");
+    std::fs::write(src.join("GAME.ZIP"), noise(3_000_000, false)).unwrap();
+    let (listener, port) = listen();
+    let mut cmd = Command::new(sb);
+    cmd.arg("-k").arg(src.join("GAME.ZIP"));
+    let server = common::bbs::serve_cut(listener, cmd, 60_000);
+    let cfg = config("lrz-drop");
+    let downloads = cfg.download_dir.clone();
+    let (mut session, rx) = dial(badterm_core::Entry { protocol: Protocol::Raw, ..telnet_entry(port) }, cfg);
+    session.start_xy_download(XyProtocol::Ymodem, None).unwrap();
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |_, ev| finished(ev).is_some());
+    assert!(matches!(finished(&events), Some(Outcome::Failed(_))));
+    server.join().unwrap();
+    assert!(!downloads.join("GAME.ZIP").exists(), "a cut-off download under the file's own name");
+    assert!(downloads.join("GAME.ZIP.part").exists());
 }

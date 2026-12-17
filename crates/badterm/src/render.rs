@@ -1315,7 +1315,7 @@ mod tests {
         let entry = |name: &str, host: &str, calls: u32| Entry {
             name: name.into(),
             host: host.into(),
-            calls: calls.into(),
+            calls,
             ..Entry::default()
         };
         let mut d = Directory::default();

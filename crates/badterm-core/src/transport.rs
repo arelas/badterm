@@ -1,6 +1,8 @@
 //! Network transports. Each connection runs on its own background thread
 //! and reports [`NetEvent`]s through a callback; the caller writes through
-//! the [`Writer`] handed over in [`NetEvent::Connected`].
+//! the [`Writer`] handed over in [`NetEvent::Connected`]. A write never
+//! waits: it is queued for the connection's own writing thread (or task),
+//! so an upload to a slow BBS cannot freeze the window.
 //!
 //! - Telnet, raw and RLogin connections use a plain TCP socket; RLogin
 //!   first sends its login record (see [`rlogin_handshake`]).
@@ -8,18 +10,24 @@
 //! - SSH runs the `russh` client on a single-threaded Tokio runtime, opening
 //!   one interactive shell channel with a PTY. Host keys are trusted on first
 //!   use and pinned in BadTerm's own `known_hosts` file; a changed key
-//!   refuses the connection. Login tries "none", then public keys (the
-//!   entry's key file, the SSH agent, the usual `~/.ssh/id_*` files), then
-//!   keyboard-interactive or password, asking the user through
-//!   [`NetEvent::Prompt`] for anything not stored.
+//!   refuses the connection. Login tries "none", then the entry's own key
+//!   file (and, where the entry asks, at most two keys from the SSH agent
+//!   and `~/.ssh`), then keyboard-interactive or password, asking the user
+//!   through [`NetEvent::Prompt`] for anything not stored. Each refused key
+//!   is a failed login to the BBS, which hangs up after three.
+//!
+//! Every TCP connection is made by [`connect_tcp`]: the addresses of a name
+//! are tried a quarter of a second apart, IPv6 and IPv4 in turn, and the
+//! first to answer is kept (RFC 8305), with keep-alives on.
 
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use russh::MethodKind;
@@ -34,12 +42,26 @@ use tokio::sync::{mpsc, oneshot};
 use crate::dialer::{Entry, Protocol};
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// For SSH's and TLS's own greetings, once connected.
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Between starting on one address of a name and the next (RFC 8305).
+const NEXT_ADDRESS: Duration = Duration::from_millis(250);
+/// How much an upload may have waiting to be sent on a network call: the
+/// most a cancel waits behind, and how far ahead of the line its progress
+/// can be.
+pub(crate) const HIGH_WATER: usize = 256 * 1024;
+/// The same over a modem, where a second is a few kilobytes.
+pub(crate) const HIGH_WATER_MODEM: usize = 8 * 1024;
+/// Sent in pieces this big, so a cancel drops the rest soon.
+const WRITE_PIECE: usize = 16 * 1024;
 /// Rounds of keyboard-interactive prompts answered before giving up.
 const MAX_KBD_INTERACTIVE_ROUNDS: usize = 5;
 /// Times the user is asked for a password (or passphrase) before giving up.
 const MAX_PROMPTED_ATTEMPTS: usize = 3;
 /// Key files tried from the SSH directory, in OpenSSH's order.
 const DEFAULT_KEY_FILES: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
+/// Keys offered at most, before the password (see `Login::public_keys`).
+const MAX_KEYS: usize = 2;
 const LOGIN_CANCELLED: &str = "Login cancelled";
 
 /// Events produced by a connection thread.
@@ -52,6 +74,9 @@ pub enum NetEvent {
     Notice(String),
     /// The login needs an answer from the user.
     Prompt(AuthPrompt),
+    /// What was queued has mostly gone out: an upload waiting for room may
+    /// go on (see [`Writer::room`]).
+    Sent,
     /// The connection ended, with an error message if it failed.
     Closed(Option<String>),
 }
@@ -66,6 +91,8 @@ pub enum PromptKind {
     /// A question from the server's keyboard-interactive login, such as a
     /// one-time code.
     Interactive,
+    /// The user name to log in with, for an entry that has none.
+    User,
 }
 
 /// A question the SSH login needs the user to answer. Answer it with
@@ -108,62 +135,188 @@ pub struct ConnectOptions {
     pub rows: u16,
     /// Where SSH host keys are pinned.
     pub known_hosts: PathBuf,
-    /// Whether to offer the SSH agent's keys.
+    /// Whether the SSH agent's keys may be offered at all (where the entry
+    /// asks for them).
     pub ssh_agent: bool,
     /// Where to look for default SSH keys (usually `~/.ssh`).
     pub ssh_key_dir: Option<PathBuf>,
     /// The modem, for modem entries.
     pub modem: crate::modem::ModemConfig,
+    /// Set when the call is hung up before it connected, so a dial or a
+    /// login can stop.
+    pub cancel: Arc<AtomicBool>,
 }
 
-/// What a [`Writer`] asks a connection task (SSH or TLS) to do.
+/// What a [`Writer`] asks a connection's writing thread or task to do.
 pub(crate) enum Cmd {
-    Data(Vec<u8>),
+    /// Bytes to send, queued in the batch numbered (see [`Writer::discard`]).
+    Data(u64, Vec<u8>),
     Close,
 }
 
-/// The sending side of a connection.
-pub struct Writer(pub(crate) WriterKind);
+/// Shared by a [`Writer`] and the thread or task that sends for it.
+pub(crate) struct Queue {
+    /// Bytes handed over and not yet sent.
+    queued: AtomicUsize,
+    /// Data of an earlier batch than this is dropped unsent.
+    batch: AtomicU64,
+    /// A transfer waits for room: say so when there is some.
+    wanted: AtomicBool,
+    /// When queued, past which [`Writer::room`] is none.
+    high_water: usize,
+    /// Why sending failed, for the reading side to report.
+    error: Mutex<Option<String>>,
+    emitter: Emitter,
+}
+
+impl Queue {
+    pub(crate) fn new(high_water: usize, emitter: Emitter) -> Arc<Queue> {
+        Arc::new(Queue {
+            queued: AtomicUsize::new(0),
+            batch: AtomicU64::new(0),
+            wanted: AtomicBool::new(false),
+            high_water,
+            error: Mutex::new(None),
+            emitter,
+        })
+    }
+
+    /// Whether bytes of `batch` are still to be sent (not discarded).
+    pub(crate) fn current(&self, batch: u64) -> bool {
+        batch == self.batch.load(Ordering::Acquire)
+    }
+
+    /// `n` queued bytes went out, or were dropped. Tells a transfer that
+    /// waits for room once half of it is free.
+    pub(crate) fn done(&self, n: usize) {
+        let left = self.queued.fetch_sub(n, Ordering::AcqRel).saturating_sub(n);
+        if left <= self.high_water / 2 && self.wanted.swap(false, Ordering::AcqRel) {
+            self.emitter.emit(NetEvent::Sent);
+        }
+    }
+
+    /// Sending failed: kept for the reading side, which ends the call.
+    pub(crate) fn failed(&self, why: String) {
+        self.error.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(why);
+    }
+
+    pub(crate) fn take_error(&self) -> Option<String> {
+        self.error.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Send `data` (of `batch`) with `write`, a piece at a time, skipping
+    /// what a cancel discarded meanwhile.
+    pub(crate) fn send_pieces(
+        &self,
+        batch: u64,
+        data: &[u8],
+        piece: usize,
+        mut write: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for chunk in data.chunks(piece) {
+            let result = if self.current(batch) { write(chunk) } else { Ok(()) };
+            self.done(chunk.len());
+            result?;
+        }
+        Ok(())
+    }
+}
+
+/// The sending side of a connection. What is written is queued for the
+/// connection's own writing thread or task, so a write never waits for
+/// the line.
+pub struct Writer {
+    kind: WriterKind,
+    queue: Arc<Queue>,
+}
 
 pub(crate) enum WriterKind {
-    Tcp(TcpStream),
-    /// To a task that owns the connection (SSH, TLS).
-    Channel(mpsc::UnboundedSender<Cmd>),
-    /// A modem: the port, and the flag that tells its thread to hang up.
-    Serial(Mutex<Box<dyn serialport::SerialPort>>, Arc<std::sync::atomic::AtomicBool>),
+    /// A thread that writes (TCP, modem), and how the call is ended.
+    Thread(std::sync::mpsc::Sender<Cmd>, Stop),
+    /// A task that owns the connection (SSH, TLS).
+    Task(mpsc::UnboundedSender<Cmd>),
+}
+
+/// How a call with a writing thread is ended.
+pub(crate) enum Stop {
+    /// Shut the socket: both threads then end.
+    Socket(TcpStream),
+    /// Tell the modem's thread to hang up.
+    Flag(Arc<AtomicBool>),
 }
 
 impl fmt::Debug for Writer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self.0 {
-            WriterKind::Tcp(_) => "Writer(TCP)",
-            WriterKind::Channel(_) => "Writer(channel)",
-            WriterKind::Serial(..) => "Writer(modem)",
+        f.write_str(match self.kind {
+            WriterKind::Thread(_, Stop::Socket(_)) => "Writer(TCP)",
+            WriterKind::Thread(_, Stop::Flag(_)) => "Writer(modem)",
+            WriterKind::Task(_) => "Writer(task)",
         })
     }
 }
 
 impl Writer {
+    pub(crate) fn new(kind: WriterKind, queue: Arc<Queue>) -> Writer {
+        Writer { kind, queue }
+    }
+
+    /// Queue `data` to be sent. Fails only when the connection is gone.
     pub fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        match &mut self.0 {
-            WriterKind::Tcp(s) => s.write_all(data),
-            WriterKind::Channel(tx) => tx
-                .send(Cmd::Data(data.to_vec()))
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "connection closed")),
-            WriterKind::Serial(port, _) => crate::modem::write(port, data),
+        if data.is_empty() {
+            return Ok(());
         }
+        let batch = self.queue.batch.load(Ordering::Acquire);
+        self.queue.queued.fetch_add(data.len(), Ordering::AcqRel);
+        let cmd = Cmd::Data(batch, data.to_vec());
+        let sent = match &self.kind {
+            WriterKind::Thread(tx, _) => tx.send(cmd).is_ok(),
+            WriterKind::Task(tx) => tx.send(cmd).is_ok(),
+        };
+        if !sent {
+            self.queue.queued.fetch_sub(data.len(), Ordering::AcqRel);
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "connection closed"));
+        }
+        Ok(())
+    }
+
+    /// Bytes written and not yet sent.
+    pub fn queued(&self) -> usize {
+        self.queue.queued.load(Ordering::Acquire)
+    }
+
+    /// How much more an upload should queue now. When it is none, a
+    /// [`NetEvent::Sent`] comes once half of what waits has gone.
+    pub fn room(&self) -> usize {
+        let room = self.queue.high_water.saturating_sub(self.queued());
+        if room == 0 {
+            // (Should it all go out before this is seen, the session's
+            // next tick goes on instead.)
+            self.queue.wanted.store(true, Ordering::Release);
+        }
+        room
+    }
+
+    /// Drop what is queued and not yet sent: a cancelled transfer's data,
+    /// so the cancel goes out next.
+    pub fn discard(&self) {
+        self.queue.batch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Close the connection; the reading thread then reports `Closed`.
     pub fn shutdown(&self) {
-        match &self.0 {
-            WriterKind::Tcp(s) => {
-                let _ = s.shutdown(Shutdown::Both);
+        match &self.kind {
+            WriterKind::Thread(tx, stop) => {
+                let _ = tx.send(Cmd::Close);
+                match stop {
+                    Stop::Socket(s) => {
+                        let _ = s.shutdown(Shutdown::Both);
+                    }
+                    Stop::Flag(f) => f.store(true, Ordering::Relaxed),
+                }
             }
-            WriterKind::Channel(tx) => {
+            WriterKind::Task(tx) => {
                 let _ = tx.send(Cmd::Close);
             }
-            WriterKind::Serial(_, stop) => stop.store(true, std::sync::atomic::Ordering::Relaxed),
         }
     }
 }
@@ -189,16 +342,17 @@ where
                 user: entry.username.clone(),
                 password: entry.password.clone(),
                 key_file: (!entry.key_file.trim().is_empty()).then(|| expand_home(entry.key_file.trim())),
-                agent: opts.ssh_agent,
-                key_dir: opts.ssh_key_dir.clone(),
-                term: if entry.term_type.is_empty() { "ansi".into() } else { entry.term_type.clone() },
+                agent: opts.ssh_agent && entry.ssh_agent,
+                key_dir: opts.ssh_key_dir.clone().filter(|_| entry.ssh_agent),
+                term: wire_terminal_name(&terminal_type(entry)),
                 cols: opts.cols,
                 rows: opts.rows,
                 known_hosts: opts.known_hosts.clone(),
+                cancel: opts.cancel.clone(),
             };
             spawn_ssh(params, sink);
         }
-        Protocol::Modem => crate::modem::spawn_modem(entry.host.clone(), opts.modem.clone(), sink),
+        Protocol::Modem => crate::modem::spawn_modem(entry.host.clone(), opts.modem.clone(), opts.cancel.clone(), sink),
     }
 }
 
@@ -207,14 +361,53 @@ pub fn tls_pins_path(known_hosts: &Path) -> PathBuf {
     known_hosts.with_file_name("tls_known_hosts")
 }
 
+/// The terminal names BBSes switch on, as SyncTERM sends them: Synchronet
+/// turns PETSCII on for exactly "PETSCII" (`strcmp`), so these keep their
+/// capitals everywhere.
+const EMULATION_NAMES: [&str; 5] = ["PETSCII", "ATASCII", "Prestel", "Beeb7", "AtariST+VT52"];
+
+/// The terminal type BadTerm gives for `entry` (telnet's TTYPE, RLogin's
+/// record, SSH's TERM): the entry's own, or, when it is empty or the
+/// stock "ANSI", the name for its emulation, as SyncTERM gives it. RIP and
+/// the other ANSI kinds are "ANSI", a name every BBS knows.
+pub fn terminal_type(entry: &Entry) -> String {
+    let own = entry.term_type.trim();
+    if !own.is_empty() && !own.eq_ignore_ascii_case("ANSI") {
+        return own.to_string();
+    }
+    use crate::ansi::Encoding;
+    match entry.encoding {
+        Encoding::Petscii | Encoding::C128 => "PETSCII",
+        Encoding::Atascii => "ATASCII",
+        Encoding::Viewdata => "Prestel",
+        Encoding::Mode7 => "Beeb7",
+        Encoding::Igs => "AtariST+VT52",
+        Encoding::Cp437 | Encoding::Utf8 | Encoding::Avatar | Encoding::Rip | Encoding::Skypix => "ANSI",
+    }
+    .to_string()
+}
+
+/// A terminal name as RLogin and SSH give it: in lower case, as Unix keeps
+/// its terminal descriptions ("ansi", not "ANSI"), except the emulations'
+/// own names.
+pub fn wire_terminal_name(name: &str) -> String {
+    if EMULATION_NAMES.contains(&name) { name.to_string() } else { name.to_ascii_lowercase() }
+}
+
 /// RLogin's opening record (RFC 1282): client user name, server user name
 /// and terminal type/speed, each ending in a NUL, after a NUL. As SyncTERM
 /// does, BBSes get the password as the client user name and the user name
-/// as the server user name, so they can log the caller straight in.
+/// as the server user name, so they can log the caller straight in; an
+/// entry with `rlogin_swap` has them the other way round.
 pub fn rlogin_handshake(entry: &Entry) -> Vec<u8> {
-    let term = if entry.term_type.is_empty() { "ansi-bbs".to_string() } else { entry.term_type.to_ascii_lowercase() };
+    let term = wire_terminal_name(&terminal_type(entry));
+    let (first, second) = if entry.rlogin_swap {
+        (entry.username.as_str(), entry.password.as_str())
+    } else {
+        (entry.password.as_str(), entry.username.as_str())
+    };
     let mut out = vec![0];
-    for field in [entry.password.as_str(), entry.username.as_str(), &format!("{term}/115200")] {
+    for field in [first, second, &format!("{term}/115200")] {
         out.extend_from_slice(field.as_bytes());
         out.push(0);
     }
@@ -228,25 +421,31 @@ where
     F: Fn(NetEvent) + Send + 'static,
 {
     thread::spawn(move || {
+        let emitter = Emitter::new(sink);
         let mut stream = match connect_tcp(&host, port) {
             Ok(s) => s,
-            Err(e) => return sink(NetEvent::Closed(Some(format!("{e:#}")))),
+            Err(e) => return emitter.emit(NetEvent::Closed(Some(format!("{e:#}")))),
         };
         let mut expect_ack = false;
         if let Some(h) = &handshake {
             if let Err(e) = stream.write_all(h) {
-                return sink(NetEvent::Closed(Some(format!("sending the RLogin login: {e}"))));
+                return emitter.emit(NetEvent::Closed(Some(format!("sending the RLogin login: {e}"))));
             }
             expect_ack = true;
         }
-        match stream.try_clone() {
-            Ok(w) => sink(NetEvent::Connected(Writer(WriterKind::Tcp(w)))),
-            Err(e) => return sink(NetEvent::Closed(Some(e.to_string()))),
-        }
+        let queue = Queue::new(HIGH_WATER, emitter.clone());
+        let (writer, stop) = match (stream.try_clone(), stream.try_clone()) {
+            (Ok(w), Ok(s)) => (w, s),
+            (Err(e), _) | (_, Err(e)) => return emitter.emit(NetEvent::Closed(Some(e.to_string()))),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let q = queue.clone();
+        thread::spawn(move || tcp_writer(writer, rx, q));
+        emitter.emit(NetEvent::Connected(Writer::new(WriterKind::Thread(tx, Stop::Socket(stop)), queue.clone())));
         let mut buf = vec![0u8; 16 * 1024];
         loop {
-            match stream.read(&mut buf) {
-                Ok(0) => return sink(NetEvent::Closed(None)),
+            let ended = match stream.read(&mut buf) {
+                Ok(0) => None,
                 Ok(n) => {
                     let mut data = &buf[..n];
                     if expect_ack {
@@ -254,32 +453,161 @@ where
                         data = data.strip_prefix(&[0]).unwrap_or(data);
                     }
                     if !data.is_empty() {
-                        sink(NetEvent::Data(data.to_vec()));
+                        emitter.emit(NetEvent::Data(data.to_vec()));
                     }
+                    continue;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return sink(NetEvent::Closed(Some(e.to_string()))),
-            }
+                Err(e) => Some(e),
+            };
+            let why = queue.take_error().or_else(|| ended.filter(|e| !is_hang_up(e)).map(|e| e.to_string()));
+            return emitter.emit(NetEvent::Closed(why));
         }
     });
 }
 
-fn connect_tcp(host: &str, port: u16) -> Result<TcpStream> {
-    let addrs: Vec<_> = (host, port).to_socket_addrs().with_context(|| format!("resolving {host}"))?.collect();
-    let mut last_err = None;
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-            Ok(s) => {
-                let _ = s.set_nodelay(true);
-                return Ok(s);
+/// Whether a read or write error is only the other end hanging up, as a
+/// BBS that closes with typed keys unread does (a reset, not a close):
+/// a normal end of a call, not a failure.
+pub(crate) fn is_hang_up(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+/// The writing side of a TCP call, on a thread of its own.
+fn tcp_writer(mut stream: TcpStream, rx: std::sync::mpsc::Receiver<Cmd>, queue: Arc<Queue>) {
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            Cmd::Data(batch, data) => {
+                if let Err(e) = queue.send_pieces(batch, &data, WRITE_PIECE, |piece| stream.write_all(piece)) {
+                    if !is_hang_up(&e) {
+                        queue.failed(format!("sending: {e}"));
+                    }
+                    let _ = stream.shutdown(Shutdown::Both);
+                    // What is still queued will not go.
+                    for cmd in rx.try_iter() {
+                        if let Cmd::Data(_, d) = cmd {
+                            queue.done(d.len());
+                        }
+                    }
+                    return;
+                }
             }
-            Err(e) => last_err = Some(e),
+            Cmd::Close => return,
+        }
+    }
+}
+
+/// Connect to `host`, trying its addresses a quarter of a second apart and
+/// keeping the first to answer (RFC 8305's Happy Eyeballs), so a dead IPv6
+/// address costs 250 ms rather than the whole time allowed. Within
+/// [`CONNECT_TIMEOUT`] in all. The socket has Nagle off (a key goes at
+/// once) and keep-alives on (a line a router forgot is noticed, and a
+/// router keeps a quiet line).
+pub fn connect_tcp(host: &str, port: u16) -> Result<TcpStream> {
+    let addrs = interleave(
+        (host, port).to_socket_addrs().with_context(|| format!("connecting to {host}:{port}: no such host"))?.collect(),
+    );
+    if addrs.is_empty() {
+        bail!("connecting to {host}:{port}: {host} has no addresses");
+    }
+    connect_any(&addrs).with_context(|| format!("connecting to {host}:{port}"))
+}
+
+/// The first of `addrs` to answer, each started [`NEXT_ADDRESS`] after the
+/// one before (or at once when that one failed).
+fn connect_any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut started = 0;
+    let mut failed = 0;
+    let mut last_err: Option<io::Error> = None;
+    loop {
+        if started < addrs.len() {
+            let (addr, tx) = (addrs[started], tx.clone());
+            let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+            thread::spawn(move || {
+                let _ = tx.send(TcpStream::connect_timeout(&addr, left));
+            });
+            started += 1;
+        }
+        let wait =
+            if started < addrs.len() { NEXT_ADDRESS } else { deadline.saturating_duration_since(Instant::now()) };
+        let until = Instant::now() + wait;
+        // Results until it is time for the next address.
+        while let Ok(r) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            match r {
+                Ok(s) => {
+                    tune(&s);
+                    return Ok(s);
+                }
+                Err(e) => {
+                    failed += 1;
+                    last_err = Some(e);
+                    // All tried and all failed: no need to wait.
+                    if failed == addrs.len() {
+                        break;
+                    }
+                    // A failure starts the next address at once.
+                    if started < addrs.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        if failed == addrs.len() || Instant::now() >= deadline {
+            break;
         }
     }
     match last_err {
-        Some(e) => Err(e).with_context(|| format!("connecting to {host}:{port}")),
-        None => bail!("{host} has no addresses"),
+        Some(e) if failed == addrs.len() => Err(e),
+        _ => Err(io::Error::new(io::ErrorKind::TimedOut, "no answer: timed out")),
     }
+}
+
+/// IPv6 and IPv4 in turn, starting with the system's first choice.
+fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let first_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    let (mut a, mut b): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv6() == first_v6);
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    a.reverse();
+    b.reverse();
+    while !a.is_empty() || !b.is_empty() {
+        out.extend(a.pop());
+        out.extend(b.pop());
+    }
+    out
+}
+
+/// Nagle off, and keep-alives: after a minute of quiet, then every 15
+/// seconds (as many times as the system tries, eight to ten).
+fn tune(s: &TcpStream) {
+    let _ = s.set_nodelay(true);
+    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "freebsd"
+    ))]
+    let keepalive = keepalive.with_interval(Duration::from_secs(15));
+    if let Err(e) = socket2::SockRef::from(s).set_tcp_keepalive(&keepalive) {
+        log::debug!("keep-alive: {e}");
+    }
+}
+
+/// [`connect_tcp`] for a Tokio task (SSH, TLS).
+pub(crate) async fn connect_tokio(host: &str, port: u16) -> Result<tokio::net::TcpStream> {
+    let (h, p) = (host.to_string(), port);
+    let s = tokio::task::spawn_blocking(move || connect_tcp(&h, p)).await.context("connecting")??;
+    s.set_nonblocking(true)?;
+    Ok(tokio::net::TcpStream::from_std(s)?)
 }
 
 struct SshParams {
@@ -294,6 +622,7 @@ struct SshParams {
     cols: u16,
     rows: u16,
     known_hosts: PathBuf,
+    cancel: Arc<AtomicBool>,
 }
 
 /// A thread-safe wrapper around the caller's sink, so it can be shared with
@@ -328,6 +657,58 @@ where
     });
 }
 
+/// What BadTerm offers after russh's own algorithms, for BBSes that have
+/// nothing newer: Mystic's cryptlib has only CBC ciphers, older servers
+/// SHA-1 key exchanges and MACs. SSH takes the client's first choice that
+/// the server also has, so a modern server still gets a modern one.
+/// (Not diffie-hellman-group1-sha1: 1024 bits is too weak to offer.)
+const OLD_KEX: [russh::kex::Name; 5] = [
+    russh::kex::ECDH_SHA2_NISTP256,
+    russh::kex::ECDH_SHA2_NISTP384,
+    russh::kex::ECDH_SHA2_NISTP521,
+    russh::kex::DH_GEX_SHA1,
+    russh::kex::DH_G14_SHA1,
+];
+const OLD_CIPHERS: [russh::cipher::Name; 3] =
+    [russh::cipher::AES_256_CBC, russh::cipher::AES_192_CBC, russh::cipher::AES_128_CBC];
+const OLD_MACS: [russh::mac::Name; 1] = [russh::mac::HMAC_SHA1];
+
+/// russh's algorithms, then the old ones (see [`OLD_KEX`]).
+fn ssh_algorithms() -> russh::Preferred {
+    let d = russh::Preferred::default();
+    // The real key exchanges go before russh's extension markers.
+    let mut kex: Vec<_> = d
+        .kex
+        .iter()
+        .copied()
+        .filter(|k| !k.as_ref().starts_with("ext-info") && !k.as_ref().starts_with("kex-strict"))
+        .collect();
+    kex.extend(OLD_KEX);
+    kex.extend(
+        d.kex.iter().copied().filter(|k| k.as_ref().starts_with("ext-info") || k.as_ref().starts_with("kex-strict")),
+    );
+    let mut cipher = d.cipher.to_vec();
+    cipher.extend(OLD_CIPHERS);
+    let mut mac = d.mac.to_vec();
+    mac.extend(OLD_MACS);
+    russh::Preferred { kex: kex.into(), cipher: cipher.into(), mac: mac.into(), ..d }
+}
+
+/// The old algorithms in `names`, if any, for a notice.
+fn old_algorithms(names: &russh::Names) -> Vec<&'static str> {
+    let mut old = Vec::new();
+    if let Some(k) = OLD_KEX[3..].iter().find(|k| **k == names.kex) {
+        old.push(k.as_ref());
+    }
+    if let Some(c) = OLD_CIPHERS.iter().find(|c| **c == names.cipher) {
+        old.push(c.as_ref());
+    }
+    if let Some(m) = OLD_MACS.iter().find(|m| **m == names.client_mac || **m == names.server_mac) {
+        old.push(m.as_ref());
+    }
+    old
+}
+
 struct HostKeyCheck {
     host: String,
     port: u16,
@@ -335,6 +716,8 @@ struct HostKeyCheck {
     emitter: Emitter,
     /// Why the key was rejected, reported instead of russh's generic error.
     problem: Arc<Mutex<Option<String>>>,
+    /// The old encryption has been mentioned (a later rekey says nothing).
+    told_old: bool,
 }
 
 impl client::Handler for HostKeyCheck {
@@ -358,6 +741,29 @@ impl client::Handler for HostKeyCheck {
             }
         }
     }
+
+    /// Say so when the BBS could only agree on old encryption.
+    async fn kex_done(
+        &mut self,
+        _: Option<&[u8]>,
+        names: &russh::Names,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let old = old_algorithms(names);
+        if !old.is_empty() && !std::mem::replace(&mut self.told_old, true) {
+            let list = old.join(", ");
+            self.emitter
+                .emit(NetEvent::Notice(format!("Old encryption with {} ({list}): it has nothing newer", self.host)));
+        }
+        Ok(())
+    }
+
+    /// The BBS's login banner ("log in as new"), shown as SyncTERM shows it.
+    async fn auth_banner(&mut self, banner: &str, _: &mut client::Session) -> Result<(), Self::Error> {
+        let text = banner.replace("\r\n", "\n").replace('\n', "\r\n");
+        self.emitter.emit(NetEvent::Data(text.into_bytes()));
+        Ok(())
+    }
 }
 
 /// Trust-on-first-use host key check. Returns a notice when a new key was
@@ -380,11 +786,60 @@ pub fn verify_host_key(host: &str, port: u16, key: &PublicKey, known_hosts: &Pat
     }
 }
 
-async fn run_ssh(p: SshParams, emitter: Emitter) -> Result<()> {
+/// The terminal modes SSH asks for, as SyncTERM does: Backspace is ^H
+/// (BadTerm's), no XON/XOFF (a transfer's bytes), eight bits.
+const PTY_MODES: [(russh::Pty, u32); 11] = [
+    (russh::Pty::VERASE, 8),
+    (russh::Pty::IXON, 0),
+    (russh::Pty::IXOFF, 0),
+    (russh::Pty::ICRNL, 1),
+    (russh::Pty::ISTRIP, 0),
+    (russh::Pty::CS8, 1),
+    (russh::Pty::OPOST, 1),
+    (russh::Pty::ONLCR, 1),
+    (russh::Pty::ECHO, 1),
+    (russh::Pty::TTY_OP_ISPEED, 38400),
+    (russh::Pty::TTY_OP_OSPEED, 38400),
+];
+
+/// Forget the SSH host key pinned for `host` and `port`, so the next call
+/// trusts the one it is shown (the user accepted a changed key).
+pub fn forget_host_key(known_hosts: &Path, host: &str, port: u16) -> io::Result<()> {
+    let text = match std::fs::read_to_string(known_hosts) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let name = if port == 22 { host.to_ascii_lowercase() } else { format!("[{}]:{port}", host.to_ascii_lowercase()) };
+    let kept: String = text
+        .lines()
+        .filter(|l| {
+            let hosts = l.split_whitespace().next().unwrap_or("");
+            !hosts.split(',').any(|h| h.eq_ignore_ascii_case(&name))
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(known_hosts, kept)
+}
+
+async fn run_ssh(mut p: SshParams, emitter: Emitter) -> Result<()> {
     if p.user.is_empty() {
-        bail!("SSH needs a user name: edit the entry and fill in \"User name\"");
+        // As SyncTERM asks for its "SSH User ID", before connecting.
+        let title = format!("SSH login to {}", p.host);
+        let why = "Many BBSes take \"new\" or \"guest\" for a first call.".to_string();
+        let user = ask(&emitter, PromptKind::User, title, why, "User name:".into(), true).await;
+        p.user = user.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).context(LOGIN_CANCELLED)?;
     }
-    let config = Arc::new(client::Config { keepalive_interval: Some(Duration::from_secs(30)), ..Default::default() });
+    let config = Arc::new(client::Config {
+        keepalive_interval: Some(Duration::from_secs(30)),
+        // Keep-alives a BBS busy in a door does not answer do not end the
+        // call; the socket's own keep-alives notice a dead line.
+        keepalive_max: 0,
+        preferred: ssh_algorithms(),
+        // OpenSSH's floor; and no more than older cryptlib takes.
+        gex: client::GexParams::new(2048, 3072, 8192)?,
+        ..Default::default()
+    });
     let problem = Arc::new(Mutex::new(None));
     let handler = HostKeyCheck {
         host: p.host.clone(),
@@ -392,15 +847,20 @@ async fn run_ssh(p: SshParams, emitter: Emitter) -> Result<()> {
         known_hosts: p.known_hosts.clone(),
         emitter: emitter.clone(),
         problem: problem.clone(),
+        told_old: false,
     };
-    let connect = client::connect(config, (p.host.as_str(), p.port), handler);
-    let mut session = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
-        Err(_) => bail!("connecting to {}:{}: timed out", p.host, p.port),
+    let stream = connect_tokio(&p.host, p.port).await?;
+    if p.cancel.load(Ordering::Relaxed) {
+        bail!(LOGIN_CANCELLED);
+    }
+    let connect = client::connect_stream(config, stream, handler);
+    let mut session = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connect).await {
+        Err(_) => bail!("SSH with {}:{}: no answer", p.host, p.port),
         Ok(Err(e)) => {
             if let Some(msg) = problem.lock().unwrap().take() {
                 bail!(msg);
             }
-            return Err(anyhow!(e)).with_context(|| format!("connecting to {}:{}", p.host, p.port));
+            return Err(anyhow!(e)).with_context(|| format!("SSH with {}:{}", p.host, p.port));
         }
         Ok(Ok(s)) => s,
     };
@@ -409,31 +869,69 @@ async fn run_ssh(p: SshParams, emitter: Emitter) -> Result<()> {
 
     let channel = session.channel_open_session().await.context("opening SSH channel")?;
     channel
-        .request_pty(false, &p.term, p.cols.into(), p.rows.into(), 0, 0, &[])
+        .request_pty(false, &p.term, p.cols.into(), p.rows.into(), 0, 0, &PTY_MODES)
         .await
         .context("requesting a terminal")?;
     channel.request_shell(false).await.context("starting the shell")?;
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    emitter.emit(NetEvent::Connected(Writer(WriterKind::Channel(tx))));
+    let (tx, rx) = mpsc::unbounded_channel();
+    let queue = Queue::new(HIGH_WATER, emitter.clone());
+    emitter.emit(NetEvent::Connected(Writer::new(WriterKind::Task(tx), queue.clone())));
 
     let (mut read, write) = channel.split();
-    loop {
+    // Writing in a task of its own: waiting for the BBS to take a large
+    // write must not stop the reading (its answers, its cancel).
+    let mut writing = tokio::spawn(ssh_writer(write, rx, queue));
+    let result = loop {
         tokio::select! {
             msg = read.wait() => match msg {
                 Some(ChannelMsg::Data { data }) => emitter.emit(NetEvent::Data(data.to_vec())),
                 Some(ChannelMsg::ExtendedData { data, .. }) => emitter.emit(NetEvent::Data(data.to_vec())),
-                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
+                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break Ok(()),
                 Some(_) => {}
             },
-            cmd = rx.recv() => match cmd {
-                Some(Cmd::Data(d)) => write.data(&d[..]).await.context("sending data")?,
-                Some(Cmd::Close) | None => break,
-            },
+            done = &mut writing => break done.unwrap_or(Ok(())),
+        }
+    };
+    writing.abort();
+    let _ = session.disconnect(Disconnect::ByApplication, "", "en").await;
+    result
+}
+
+/// The writing side of an SSH call: what the [`Writer`] queued, a piece at
+/// a time, until it closes.
+async fn ssh_writer(
+    write: russh::ChannelWriteHalf<client::Msg>,
+    mut rx: mpsc::UnboundedReceiver<Cmd>,
+    queue: Arc<Queue>,
+) -> Result<()> {
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            Cmd::Data(batch, data) => {
+                for piece in data.chunks(WRITE_PIECE) {
+                    let result = if queue.current(batch) { write.data(piece).await } else { Ok(()) };
+                    queue.done(piece.len());
+                    result.context("sending data")?;
+                }
+            }
+            Cmd::Close => break,
         }
     }
-    let _ = session.disconnect(Disconnect::ByApplication, "", "en").await;
     Ok(())
+}
+
+/// Ask the user through a [`NetEvent::Prompt`]; None if cancelled.
+async fn ask(
+    emitter: &Emitter,
+    kind: PromptKind,
+    title: String,
+    instructions: String,
+    prompt: String,
+    echo: bool,
+) -> Option<String> {
+    let (reply, answer) = oneshot::channel();
+    emitter.emit(NetEvent::Prompt(AuthPrompt { kind, title, instructions, prompt, echo, reply }));
+    answer.await.ok().flatten()
 }
 
 /// Expand a leading `~/` to the home directory.
@@ -468,9 +966,9 @@ struct Login<'a, H: client::Handler> {
 }
 
 impl<H: client::Handler> Login<'_, H> {
-    /// Try "none" (common for BBSes that run their own login), then public
-    /// keys, then keyboard-interactive or password, prompting for whatever
-    /// is not stored.
+    /// Try "none" (common for BBSes that run their own login), then the
+    /// entry's keys, then keyboard-interactive or password, prompting for
+    /// whatever is not stored.
     async fn run(&mut self) -> Result<()> {
         let user = self.p.user.clone();
         let mut methods = match self.session.authenticate_none(&user).await?.into() {
@@ -508,10 +1006,8 @@ impl<H: client::Handler> Login<'_, H> {
     }
 
     async fn ask(&self, kind: PromptKind, instructions: String, prompt: String, echo: bool) -> Option<String> {
-        let (reply, answer) = oneshot::channel();
         let title = format!("SSH login to {}", self.p.host);
-        self.emitter.emit(NetEvent::Prompt(AuthPrompt { kind, title, instructions, prompt, echo, reply }));
-        answer.await.ok().flatten()
+        ask(self.emitter, kind, title, instructions, prompt, echo).await
     }
 
     async fn ask_password(&self, retry: bool) -> Result<String> {
@@ -603,8 +1099,11 @@ impl<H: client::Handler> Login<'_, H> {
         Ok((last, asked))
     }
 
-    /// The entry's key file, then the agent's keys, then the default key
-    /// files. Returns None if no key was offered at all.
+    /// The entry's key file; and where the entry asks for them, the agent's
+    /// keys and the default key files: [`MAX_KEYS`] in all, as each refused
+    /// key is a failed login to the BBS (Synchronet and ENiGMA hang up at
+    /// the third, ENiGMA locks the account at the ninth), and the password
+    /// must still get its turn. Returns None if no key was offered at all.
     async fn public_keys(&mut self) -> Result<Option<Attempt>> {
         let rsa_hash = self.session.best_supported_rsa_hash().await.ok().flatten().flatten();
         let mut offered: Vec<PublicKey> = Vec::new();
@@ -630,6 +1129,9 @@ impl<H: client::Handler> Login<'_, H> {
             });
             for id in identities {
                 let AgentIdentity::PublicKey { key, .. } = id else { continue };
+                if offered.len() >= MAX_KEYS {
+                    return Ok(last);
+                }
                 if offered.contains(&key) {
                     continue;
                 }
@@ -647,6 +1149,9 @@ impl<H: client::Handler> Login<'_, H> {
 
         if let Some(dir) = self.p.key_dir.clone() {
             for name in DEFAULT_KEY_FILES {
+                if offered.len() >= MAX_KEYS {
+                    break;
+                }
                 let path = dir.join(name);
                 if Some(&path) == self.p.key_file.as_ref() || !path.exists() {
                     continue;
@@ -736,4 +1241,69 @@ async fn connect_agent() -> Option<AgentClient<Box<dyn AgentStream + Send + Unpi
     }
     #[cfg(not(any(unix, windows)))]
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interleaves_ipv6_and_ipv4() {
+        let a: Vec<SocketAddr> = ["[::1]:23", "[::2]:23", "127.0.0.1:23", "127.0.0.2:23", "[::3]:23"]
+            .iter()
+            .map(|a| a.parse().unwrap())
+            .collect();
+        let got: Vec<String> = interleave(a).iter().map(ToString::to_string).collect();
+        assert_eq!(got, ["[::1]:23", "127.0.0.1:23", "[::2]:23", "127.0.0.2:23", "[::3]:23"]);
+    }
+
+    /// An address that never answers (here a listener whose queue is
+    /// full, so its SYNs are dropped, as a dead IPv6 route's are) costs a
+    /// quarter of a second, not the 15 s allowed.
+    #[test]
+    fn an_address_that_never_answers_is_passed_over() {
+        use socket2::{Domain, Socket, Type};
+        let dead = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        dead.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into()).unwrap();
+        dead.listen(0).unwrap();
+        let dead_addr = dead.local_addr().unwrap().as_socket().unwrap();
+        // Fill its queue.
+        let _held: Vec<_> =
+            (0..3).filter_map(|_| TcpStream::connect_timeout(&dead_addr, Duration::from_millis(300)).ok()).collect();
+        let good = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let good_addr = good.local_addr().unwrap();
+        let started = Instant::now();
+        let s = connect_any(&[dead_addr, good_addr]).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(s.peer_addr().unwrap(), good_addr);
+        // Nagle off, keep-alives on.
+        assert!(s.nodelay().unwrap());
+        assert!(socket2::SockRef::from(&s).keepalive().unwrap());
+    }
+
+    #[test]
+    fn terminal_names() {
+        use crate::ansi::Encoding;
+        let name =
+            |encoding, term: &str| terminal_type(&Entry { encoding, term_type: term.into(), ..Entry::default() });
+        assert_eq!(name(Encoding::Cp437, "ANSI"), "ANSI");
+        assert_eq!(name(Encoding::Petscii, "ANSI"), "PETSCII");
+        assert_eq!(name(Encoding::Petscii, ""), "PETSCII");
+        assert_eq!(name(Encoding::Atascii, "ansi"), "ATASCII");
+        assert_eq!(name(Encoding::Mode7, ""), "Beeb7");
+        assert_eq!(name(Encoding::Rip, ""), "ANSI");
+        assert_eq!(name(Encoding::Petscii, "xterm"), "xterm");
+        // Over SSH and RLogin: the ANSI kinds in lower case, the emulations
+        // as BBSes compare them.
+        assert_eq!(wire_terminal_name("ANSI"), "ansi");
+        assert_eq!(wire_terminal_name("PETSCII"), "PETSCII");
+    }
+
+    #[test]
+    fn rlogin_records() {
+        let e = Entry { username: "user".into(), password: "pw".into(), ..Entry::default() };
+        assert_eq!(rlogin_handshake(&e), b"\0pw\0user\0ansi/115200\0");
+        let e = Entry { rlogin_swap: true, encoding: crate::ansi::Encoding::Petscii, ..e };
+        assert_eq!(rlogin_handshake(&e), b"\0user\0pw\0PETSCII/115200\0");
+    }
 }
