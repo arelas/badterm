@@ -334,6 +334,102 @@ fn an_upload_that_cannot_start_cancels_the_waiting_receiver() {
     assert_eq!(row(&session, 0), "Upload now");
 }
 
+/// A BBS that sends `total` bytes as fast as the caller takes them, then
+/// `end`, and holds the line until the caller hangs up.
+fn flood(total: usize, end: &'static [u8]) -> (u16, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut sent = 0;
+        while sent < total {
+            if sock.write_all(&chunk).is_err() {
+                return;
+            }
+            sent += chunk.len();
+        }
+        let _ = sock.write_all(end);
+        sock.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let _ = sock.read(&mut [0u8; 64]);
+    });
+    (port, server)
+}
+
+fn data_bytes(events: &[NetEvent]) -> usize {
+    events.iter().map(|e| if let NetEvent::Data(d) = e { d.len() } else { 0 }).sum()
+}
+
+/// A line faster than the window (a board on the LAN, a shell printing a
+/// big file): the call reads no further ahead of what the terminal has
+/// taken than a limit, and TCP holds the BBS back, as SyncTERM's 16 KB ring
+/// does; memory stays bounded and the screen near what is sent now. And
+/// all of it still comes, once taken.
+#[test]
+fn a_fast_line_is_read_no_further_ahead_than_is_taken() {
+    let (port, server) = flood(4_000_000, b"\x1b[2J\x1b[HTHE END");
+    let (mut session, rx) = dial(Entry { protocol: Protocol::Raw, ..telnet_entry(port) }, config("flood"));
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| s.state == State::Connected);
+    // Nothing is taken for a second.
+    thread::sleep(Duration::from_secs(1));
+    let waiting: Vec<NetEvent> = rx.try_iter().collect();
+    let ahead = data_bytes(&waiting);
+    assert!(ahead > 0 && ahead <= 512 * 1024, "{ahead} bytes read and not taken");
+    for ev in waiting {
+        session.handle(ev);
+    }
+    pump_until(&mut session, &rx, &mut events, |s, _| row(s, 0) == "THE END");
+    session.hang_up();
+    server.join().unwrap();
+}
+
+/// Hanging up while the reading waits for the terminal to take what it
+/// read: the reading ends (the call reports it closed), not left waiting,
+/// and the BBS, held back meanwhile, hears of it at once.
+#[test]
+fn hanging_up_ends_a_reading_that_waits() {
+    let (port, server) = flood(4_000_000, b"");
+    let (mut session, rx) = dial(Entry { protocol: Protocol::Raw, ..telnet_entry(port) }, config("flood-hangup"));
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| s.state == State::Connected);
+    thread::sleep(Duration::from_millis(500));
+    let hung_up = Instant::now();
+    session.hang_up();
+    let end = Instant::now() + Duration::from_secs(5);
+    let closed = loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(NetEvent::Closed(_)) => break true,
+            _ if Instant::now() > end => break false,
+            _ => {}
+        }
+    };
+    assert!(closed, "the reading never ended");
+    server.join().unwrap();
+    assert!(hung_up.elapsed() < Duration::from_secs(5), "the BBS heard after {:?}", hung_up.elapsed());
+}
+
+/// A modem's speed emulated: the line is held back to that speed, so what
+/// waits to be shown stays bounded however fast the BBS sends (as a real
+/// modem's line would hold it back).
+#[test]
+fn an_emulated_speed_holds_the_line_back() {
+    let (port, server) = flood(4_000_000, b"");
+    let entry = Entry { protocol: Protocol::Raw, baud: 2400, ..telnet_entry(port) };
+    let (mut session, rx) = dial(entry, config("flood-baud"));
+    let (mut got, end) = (0, Instant::now() + Duration::from_millis(1500));
+    while Instant::now() < end {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(20)) {
+            got += data_bytes(std::slice::from_ref(&ev));
+            session.handle(ev);
+        }
+        session.tick();
+    }
+    assert!(got > 0 && got <= 512 * 1024, "{got} bytes read at 2400 bps in 1.5 s");
+    session.hang_up();
+    server.join().unwrap();
+}
+
 /// A YMODEM-G upload bigger than the line holds at a time goes on as the
 /// line drains, on its events alone (no tick): YMODEM-G streams, and its
 /// receiver says nothing until the end of the file.

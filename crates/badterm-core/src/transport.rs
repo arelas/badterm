@@ -25,7 +25,7 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,13 @@ const NEXT_ADDRESS: Duration = Duration::from_millis(250);
 pub(crate) const HIGH_WATER: usize = 256 * 1024;
 /// The same over a modem, where a second is a few kilobytes.
 pub(crate) const HIGH_WATER_MODEM: usize = 8 * 1024;
+/// How much a call may have read that the terminal has not taken yet:
+/// past it, the reading waits, so a line faster than the window (a board on
+/// the LAN, a shell printing a big file) is slowed by TCP's own flow
+/// control rather than piling up in memory, and the screen stays near what
+/// is being sent now. SyncTERM reads into a 16 KB ring and waits for room
+/// the same way (syncterm/conn.h `BUFFER_SIZE`, `conn_buf_wait_free`).
+pub(crate) const INBOUND_LIMIT: usize = 256 * 1024;
 /// Sent in pieces this big, so a cancel drops the rest soon.
 const WRITE_PIECE: usize = 16 * 1024;
 /// What the system may hold of what is sent on a call (Linux doubles it).
@@ -174,6 +181,92 @@ pub(crate) struct Queue {
     /// Why sending failed, for the reading side to report.
     error: Mutex<Option<String>>,
     emitter: Emitter,
+    /// What has been read and not yet taken (see [`INBOUND_LIMIT`]).
+    pub(crate) inbound: Inbound,
+}
+
+/// Read and not yet taken: the reading side waits while it is too much,
+/// until [`Writer::taken`] says some has been, or the call ends.
+pub(crate) struct Inbound {
+    held: AtomicUsize,
+    limit: usize,
+    closed: AtomicBool,
+    /// A reading thread waits on this...
+    lock: Mutex<()>,
+    room: Condvar,
+    /// ... and a reading task (SSH, TLS) on this.
+    notify: tokio::sync::Notify,
+}
+
+impl Inbound {
+    fn new(limit: usize) -> Inbound {
+        Inbound {
+            held: AtomicUsize::new(0),
+            limit,
+            closed: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            room: Condvar::new(),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// The call is ending: whoever took what is read has gone.
+    pub(crate) fn closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Too much is waiting to be taken: read no more for now.
+    pub(crate) fn full(&self) -> bool {
+        self.held.load(Ordering::Acquire) >= self.limit && !self.closed.load(Ordering::Acquire)
+    }
+
+    /// `n` bytes read, about to be handed over.
+    pub(crate) fn read(&self, n: usize) {
+        self.held.fetch_add(n, Ordering::AcqRel);
+    }
+
+    /// `n` bytes taken: the reading may go on.
+    fn taken(&self, n: usize) {
+        // (Never below none: what came before the count began is taken too.)
+        let mut held = self.held.load(Ordering::Acquire);
+        while let Err(now) =
+            self.held.compare_exchange_weak(held, held.saturating_sub(n), Ordering::AcqRel, Ordering::Acquire)
+        {
+            held = now;
+        }
+        self.wake();
+    }
+
+    /// The call is ending: nobody will take anything more.
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    fn wake(&self) {
+        // (Under the lock, so a thread between its look and its wait
+        // cannot miss it.)
+        drop(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
+        self.room.notify_all();
+        self.notify.notify_one();
+    }
+
+    /// For a reading thread: wait until there is room (or the call ends,
+    /// or `stop` is set).
+    pub(crate) fn wait(&self, stop: Option<&AtomicBool>) {
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.full() && !stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            guard = match self.room.wait_timeout(guard, Duration::from_millis(100)) {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+        }
+    }
+
+    /// For a reading task: wait for some to be taken (look again after).
+    pub(crate) async fn some_taken(&self) {
+        self.notify.notified().await;
+    }
 }
 
 impl Queue {
@@ -185,6 +278,7 @@ impl Queue {
             high_water,
             error: Mutex::new(None),
             emitter,
+            inbound: Inbound::new(INBOUND_LIMIT),
         })
     }
 
@@ -263,6 +357,14 @@ impl fmt::Debug for Writer {
     }
 }
 
+impl Drop for Writer {
+    /// Nobody will take what is read any more: a reading that waits for
+    /// room stops waiting.
+    fn drop(&mut self) {
+        self.queue.inbound.close();
+    }
+}
+
 impl Writer {
     pub(crate) fn new(kind: WriterKind, queue: Arc<Queue>) -> Writer {
         Writer { kind, queue }
@@ -321,8 +423,16 @@ impl Writer {
         self.queue.batch.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// `n` bytes of [`NetEvent::Data`] have been taken (shown, or passed to a
+    /// transfer): the connection reads on. It reads no more than
+    /// [`INBOUND_LIMIT`] ahead of what has been taken.
+    pub fn taken(&self, n: usize) {
+        self.queue.inbound.taken(n);
+    }
+
     /// Close the connection; the reading thread then reports `Closed`.
     pub fn shutdown(&self) {
+        self.queue.inbound.close();
         match &self.kind {
             WriterKind::Thread(tx, stop) => {
                 let _ = tx.send(Cmd::Close);
@@ -472,6 +582,13 @@ where
         emitter.emit(NetEvent::Connected(Writer::new(WriterKind::Thread(tx, Stop::Socket(stop)), queue.clone())));
         let mut buf = vec![0u8; 16 * 1024];
         loop {
+            // No further ahead of the terminal than the limit.
+            queue.inbound.wait(None);
+            // Hung up: what is still coming is nobody's (and closing with it
+            // unread tells the BBS at once).
+            if queue.inbound.closed() {
+                return emitter.emit(NetEvent::Closed(queue.take_error()));
+            }
             let ended = match stream.read(&mut buf) {
                 Ok(0) => None,
                 Ok(n) => {
@@ -481,6 +598,7 @@ where
                         data = data.strip_prefix(&[0]).unwrap_or(data);
                     }
                     if !data.is_empty() {
+                        queue.inbound.read(data.len());
                         emitter.emit(NetEvent::Data(data.to_vec()));
                     }
                     continue;
@@ -917,15 +1035,22 @@ async fn run_ssh(mut p: SshParams, emitter: Emitter) -> Result<()> {
     let (mut read, write) = channel.split();
     // Writing in a task of its own: waiting for the BBS to take a large
     // write must not stop the reading (its answers, its cancel).
-    let mut writing = tokio::spawn(ssh_writer(write, rx, queue));
+    let mut writing = tokio::spawn(ssh_writer(write, rx, queue.clone()));
+    let inbound = &queue.inbound;
     let result = loop {
+        // No further ahead of the terminal than the limit (SSH's own window
+        // then holds the server back).
+        let full = inbound.full();
         tokio::select! {
-            msg = read.wait() => match msg {
-                Some(ChannelMsg::Data { data }) => emitter.emit(NetEvent::Data(data.to_vec())),
-                Some(ChannelMsg::ExtendedData { data, .. }) => emitter.emit(NetEvent::Data(data.to_vec())),
+            msg = read.wait(), if !full => match msg {
+                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                    inbound.read(data.len());
+                    emitter.emit(NetEvent::Data(data.to_vec()));
+                }
                 Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break Ok(()),
                 Some(_) => {}
             },
+            () = inbound.some_taken(), if full => {}
             done = &mut writing => break done.unwrap_or(Ok(())),
         }
     };

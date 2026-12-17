@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use badterm_core::session::SessionEvent;
+use badterm_core::session::{NetEvent, SessionEvent, State};
 use badterm_core::telnet::{DO, IAC, WILL, opt};
 use badterm_core::transport::tls_pins_path;
 use badterm_core::{Entry, Protocol};
@@ -55,6 +55,12 @@ fn rlogin_sends_its_login_and_hides_the_reply() {
 /// A TLS server with a fresh self-signed certificate for "localhost", that
 /// greets each caller and asks for its terminal type.
 fn tls_bbs() -> (u16, thread::JoinHandle<Vec<u8>>) {
+    tls_bbs_sending(0)
+}
+
+/// The same, sending `flood` bytes as fast as the caller takes them after
+/// its greeting, then "THE END" at the top of the screen.
+fn tls_bbs_sending(flood: usize) -> (u16, thread::JoinHandle<Vec<u8>>) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let chain = vec![CertificateDer::from(cert.cert.der().to_vec())];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
@@ -78,6 +84,16 @@ fn tls_bbs() -> (u16, thread::JoinHandle<Vec<u8>>) {
             return got;
         }
         let _ = tls.flush();
+        if flood > 0 {
+            let chunk = vec![b'x'; 16 * 1024];
+            for _ in 0..flood.div_ceil(chunk.len()) {
+                if tls.write_all(&chunk).is_err() {
+                    return got;
+                }
+            }
+            let _ = tls.write_all(b"\x1b[2J\x1b[HTHE END");
+            let _ = tls.flush();
+        }
         let mut buf = [0u8; 256];
         while !got.windows(3).any(|w| w == [IAC, WILL, opt::TTYPE]) {
             match tls.read(&mut buf) {
@@ -121,6 +137,28 @@ fn telnet_over_tls_trusts_a_self_signed_certificate_once() {
     let mut events = Vec::new();
     pump_until(&mut session, &rx, &mut events, |s, _| s.error.is_some());
     assert!(session.error.as_deref().unwrap().contains("CHANGED"), "{:?}", session.error);
+    let _ = server.join();
+}
+
+/// A fast line over TLS: the call reads no further ahead of what the
+/// terminal has taken than a limit, and all of it still comes, once taken.
+#[test]
+fn a_fast_tls_line_is_read_no_further_ahead_than_is_taken() {
+    let (port, server) = tls_bbs_sending(4_000_000);
+    let entry = Entry { host: "localhost".into(), port, protocol: Protocol::TelnetS, ..Entry::default() };
+    let (mut session, rx) = dial(entry, config("tls-flood"));
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |s, _| s.state == State::Connected);
+    // Nothing is taken for a second.
+    thread::sleep(Duration::from_secs(1));
+    let waiting: Vec<NetEvent> = rx.try_iter().collect();
+    let ahead: usize = waiting.iter().map(|e| if let NetEvent::Data(d) = e { d.len() } else { 0 }).sum();
+    assert!(ahead > 0 && ahead <= 512 * 1024, "{ahead} bytes read and not taken");
+    for ev in waiting {
+        session.handle(ev);
+    }
+    pump_until(&mut session, &rx, &mut events, |s, _| row(s, 0) == "THE END");
+    session.hang_up();
     let _ = server.join();
 }
 

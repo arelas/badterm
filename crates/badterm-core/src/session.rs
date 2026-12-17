@@ -126,6 +126,9 @@ pub struct Session {
     /// Baud rate emulation: received data waiting to be shown, how many
     /// bytes may go now, and when that was worked out.
     paced: VecDeque<u8>,
+    /// Bytes read for what waits in `paced`, not yet said to be taken (see
+    /// [`Writer::taken`]): the line is held back to the emulated rate.
+    paced_owed: usize,
     pace_credit: f64,
     pace_at: Instant,
     /// The end of the last data chunk, so a ZMODEM header split across two
@@ -189,6 +192,7 @@ impl Session {
             login,
             quiet_since: None,
             paced: VecDeque::new(),
+            paced_owed: 0,
             pace_credit: 0.0,
             pace_at: Instant::now(),
             scan_tail: Vec::new(),
@@ -253,6 +257,7 @@ impl Session {
     }
 
     fn receive(&mut self, bytes: &[u8]) {
+        let read = bytes.len();
         let data = match &mut self.telnet {
             Some(t) => {
                 let (mut data, mut reply) = (Vec::with_capacity(bytes.len()), Vec::new());
@@ -268,12 +273,23 @@ impl Session {
         if self.entry.baud == 0 || self.transfer.is_some() && self.paced.is_empty() {
             self.process(data);
             self.quiet_since = Some(Instant::now());
+            self.taken(read);
         } else {
             if self.paced.is_empty() {
                 self.pace_at = Instant::now();
             }
             self.paced.extend(data);
+            self.paced_owed += read;
             self.pump();
+        }
+    }
+
+    /// `n` bytes read have been taken: the connection reads on (it reads no
+    /// further ahead than a limit, so a fast line is held back rather than
+    /// piling up here).
+    fn taken(&self, n: usize) {
+        if let Some(w) = &self.writer {
+            w.taken(n);
         }
     }
 
@@ -304,6 +320,10 @@ impl Session {
             let rest: Vec<u8> = self.paced.drain(..).collect();
             self.process(rest);
         }
+        // The line goes on at the emulated rate.
+        let owed = if self.paced.is_empty() { self.paced_owed } else { n.min(self.paced_owed) };
+        self.paced_owed -= owed;
+        self.taken(owed);
         if self.paced.is_empty() {
             self.pace_credit = 0.0;
         }
