@@ -163,14 +163,18 @@ impl Paths {
         let exe = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf()));
         let portable = exe.filter(|dir| dir.join("portable").is_file()).map(|dir| dir.join("data"));
         let proj = directories::ProjectDirs::from("dev", "Bad Cluster", "BadTerm");
-        let (config, data, cache) = match (own.or(portable), &proj) {
+        let own = own.or(portable);
+        let (config, data, cache) = match (&own, &proj) {
             (Some(dir), _) => (dir.clone(), dir.clone(), dir.join("cache")),
             (None, Some(p)) => (p.config_dir().to_path_buf(), p.data_dir().to_path_buf(), p.cache_dir().to_path_buf()),
             (None, None) => (PathBuf::from("."), PathBuf::from("."), PathBuf::from(".")),
         };
-        // (Linux has a folder for such things; the others keep them with the data.)
-        let state =
-            proj.as_ref().and_then(|p| p.state_dir()).map_or_else(|| data.clone(), std::path::Path::to_path_buf);
+        // The log: Linux has a folder for such things; the others keep it
+        // with the data, and so does a folder of BadTerm's own.
+        let state = match proj.as_ref().and_then(|p| p.state_dir()) {
+            Some(dir) if own.is_none() => dir.to_path_buf(),
+            _ => data.clone(),
+        };
         let files = directories::UserDirs::new()
             .map(|u| u.download_dir().unwrap_or(u.home_dir()).to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
@@ -1196,7 +1200,10 @@ mod cli_tests {
     fn a_folder_of_ones_own() {
         let dir = std::path::Path::new("/x/bt");
         let p = Paths::new(Some(dir.to_path_buf()));
-        for kept in [&p.directory, &p.settings, &p.known_hosts, &p.captures, &p.bbs_cache, &p.update, &p.fonts] {
+        let kept = [&p.directory, &p.settings, &p.known_hosts, &p.captures, &p.bbs_cache, &p.update, &p.fonts];
+        // The log too, on Linux as well, where it is otherwise in the
+        // system's state folder.
+        for kept in kept.into_iter().chain([&p.logs, &p.themes, &p.bezels, &p.scripts]) {
             assert!(kept.starts_with(dir), "{}", kept.display());
         }
         assert_eq!(p.directory, dir.join("dialer.toml"));
