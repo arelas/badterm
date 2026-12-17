@@ -318,6 +318,7 @@ impl Skypix {
                     self.line_feed();
                 }
             }
+            0x0B => self.y = (self.y - ch).max(0),
             0x0C => self.clear(),
             0x0D => {
                 self.x = 0;
@@ -450,8 +451,73 @@ impl Skypix {
                 self.replies.extend_from_slice(reply.as_bytes());
             }
             b'h' | b'l' if self.params.first() == Some(&25) => self.cursor_on = f == b'h',
+            // Lines down or up, to the first column; a column.
+            b'E' => (self.x, self.y) = (0, (self.y + n * ch).min(HEIGHT as i32 - ch)),
+            b'F' => (self.x, self.y) = (0, (self.y - n * ch).max(0)),
+            b'G' => self.x = ((n - 1) * cw).min(WIDTH as i32 - cw),
+            // Characters in or out of the line: the rest of it moves.
+            b'@' => self.shift_line(n * cw),
+            b'P' => self.shift_line(-n * cw),
+            // Lines in or out at the cursor's: the ones below move.
+            b'L' => self.shift_rows(self.y, ch),
+            b'M' => self.shift_rows(self.y, -ch),
+            // The whole screen up or down.
+            b'S' => self.shift_rows(0, -n * ch),
+            b'T' => self.shift_rows(0, n * ch),
             _ => {}
         }
+    }
+
+    /// Move the rest of the cursor's text line `by` pixels right (left, if
+    /// negative), filling what opens with pen B.
+    fn shift_line(&mut self, by: i32) {
+        let ch = self.cell().1;
+        let x = self.x.clamp(0, WIDTH as i32) as usize;
+        let n = (by.unsigned_abs() as usize).min(WIDTH - x);
+        if n == 0 {
+            return;
+        }
+        let bg = self.pen_b;
+        for y in self.y.max(0)..(self.y + ch).min(HEIGHT as i32) {
+            let row = &mut self.pixels[y as usize * WIDTH..(y as usize + 1) * WIDTH];
+            if by > 0 {
+                row.copy_within(x..WIDTH - n, x + n);
+                row[x..x + n].fill(bg);
+            } else {
+                row.copy_within(x + n..WIDTH, x);
+                row[WIDTH - n..].fill(bg);
+            }
+        }
+    }
+
+    /// Move the screen's pixel rows from `top` on down `by` (up, if
+    /// negative), filling what opens with pen B.
+    fn shift_rows(&mut self, top: i32, by: i32) {
+        let top = top.clamp(0, HEIGHT as i32) as usize;
+        let n = (by.unsigned_abs() as usize).min(HEIGHT - top);
+        if n == 0 {
+            return;
+        }
+        let bg = self.pen_b;
+        let rows = HEIGHT - top;
+        let area = &mut self.pixels[top * WIDTH..];
+        if by > 0 {
+            area.copy_within(0..(rows - n) * WIDTH, n * WIDTH);
+            area[..n * WIDTH].fill(bg);
+        } else {
+            area.copy_within(n * WIDTH.., 0);
+            area[(rows - n) * WIDTH..].fill(bg);
+        }
+    }
+
+    /// Back to Topaz 8, the text staying on its baseline.
+    fn topaz(&mut self) {
+        if self.font.is_some() {
+            let was = self.cell().1;
+            self.y = (self.y + was - 8).clamp(0, HEIGHT as i32 - 8);
+        }
+        self.font = None;
+        self.disk = None;
     }
 
     fn sgr(&mut self) {
@@ -464,6 +530,9 @@ impl Skypix {
                     self.pen_a = 2;
                     self.pen_b = 0;
                     self.reverse = false;
+                    // In SkyPix, also back to Topaz 8 (the text stays on
+                    // its baseline).
+                    self.topaz();
                 }
                 7 => self.reverse = true,
                 27 => self.reverse = false,
@@ -673,7 +742,7 @@ impl Skypix {
             // The end of SkyPix: back to plain ANSI's look.
             99 => {
                 self.palette = PALETTE;
-                self.font = None;
+                self.topaz();
                 self.pen_a = 2;
                 self.pen_b = 0;
             }
@@ -812,6 +881,35 @@ mod tests {
         // The palette: 0xRGB, red highest.
         let s = sky(b"\x1b[11;3840;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0!");
         assert_eq!(s.palette()[0], 0xFF0000);
+    }
+
+    #[test]
+    fn ansi_resets_the_font_and_edits_lines() {
+        // A heading in a big font, then ESC [ 0 m: back to Topaz 8.
+        let s = sky(b"\x1b[10;24!diamond.font!\x1b[0mA");
+        assert_eq!(s.cursor().0, 1);
+        // A column; a line down or up to its start; Ctrl-K up a line.
+        assert_eq!(sky(b"abcdef\x1b[3G").cursor(), (2, 0));
+        assert_eq!(sky(b"abc\x1b[2E").cursor(), (0, 2));
+        assert_eq!(sky(b"\x1b[5;5H\x1b[2F").cursor(), (0, 2));
+        assert_eq!(sky(b"\x1b[5;5H\x0b").cursor(), (4, 3));
+        // A block in the first cell, then a character inserted before it,
+        // then deleted again.
+        let block = b"\x1b[15;3!\x1b[4;0;0;7;7!\x1b[H";
+        let mut s = sky(block);
+        s.feed(b"\x1b[@");
+        assert_eq!((at(&s, 0, 0), at(&s, 8, 0)), (0, 3));
+        s.feed(b"\x1b[P");
+        assert_eq!((at(&s, 0, 0), at(&s, 8, 0)), (3, 0));
+        // A line inserted above it, then deleted; the screen scrolled.
+        s.feed(b"\x1b[L");
+        assert_eq!((at(&s, 0, 0), at(&s, 0, 8)), (0, 3));
+        s.feed(b"\x1b[M");
+        assert_eq!((at(&s, 0, 0), at(&s, 0, 8)), (3, 0));
+        s.feed(b"\x1b[2T");
+        assert_eq!(at(&s, 0, 16), 3);
+        s.feed(b"\x1b[2S");
+        assert_eq!((at(&s, 0, 0), at(&s, 0, 16)), (3, 0));
     }
 
     #[test]

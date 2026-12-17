@@ -18,6 +18,12 @@ use crate::sixel::{Image, solid};
 
 /// Larger pictures are refused.
 const MAX_SIDE: usize = 4096;
+/// A JPEG XL picture's limits: no screen is wider than 2048 pixels, and a
+/// small file can describe a picture that takes far more memory to decode.
+const MAX_JXL_SIDE: usize = 2048;
+const MAX_JXL_MEMORY: usize = 256 << 20;
+/// More extra channels (alpha, depth...) than a picture for a screen needs.
+const MAX_JXL_EXTRA_CHANNELS: usize = 4;
 /// The most the cache for one BBS may hold.
 const MAX_CACHE: u64 = 256 << 20;
 /// Where `C;Append` keeps a file until its last piece: a folder in the
@@ -227,14 +233,36 @@ fn decode_pbm(data: &[u8]) -> Option<Mask> {
     Some(Mask { width, height, bits })
 }
 
-/// A JPEG XL picture, in sRGB.
+/// A JPEG XL picture, in sRGB. Its header is read first, and a picture too
+/// big for any screen is refused before any of it is decoded; the decoder
+/// may take only so much memory.
 fn decode_jxl(data: &[u8]) -> Option<Image> {
-    use jxl_oxide::{EnumColourEncoding, JxlImage, RenderingIntent};
-    let mut image = JxlImage::builder().read(std::io::Cursor::new(data)).ok()?;
+    use jxl_oxide::{AllocTracker, EnumColourEncoding, InitializeResult, JxlImage, RenderingIntent};
+    let mut uninit = JxlImage::builder().alloc_tracker(AllocTracker::with_limit(MAX_JXL_MEMORY)).build_uninit();
+    let mut rest = data;
+    let mut image = loop {
+        let used = uninit.feed_bytes(rest).ok()?;
+        rest = &rest[used..];
+        match uninit.try_init().ok()? {
+            InitializeResult::Initialized(image) => break image,
+            InitializeResult::NeedMoreData(more) if used > 0 => uninit = more,
+            InitializeResult::NeedMoreData(_) => return None,
+        }
+    };
     let (width, height) = (image.width() as usize, image.height() as usize);
-    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+    let extra = image.image_header().metadata.ec_info.len();
+    if width == 0 || height == 0 || width > MAX_JXL_SIDE || height > MAX_JXL_SIDE || extra > MAX_JXL_EXTRA_CHANNELS {
+        log::warn!("not drawing a {width}x{height} JPEG XL picture with {extra} extra channels");
         return None;
     }
+    while !rest.is_empty() && !image.is_loading_done() {
+        let used = image.feed_bytes(rest).ok()?;
+        if used == 0 {
+            break;
+        }
+        rest = &rest[used..];
+    }
+    image.finalize().ok()?;
     image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Relative));
     let render = image.render_frame(0).ok()?;
     let mut stream = render.stream_no_alpha();
@@ -308,6 +336,11 @@ impl SyncTerm {
             }
             // JPEG XL is always there.
             ("Q", "JXL") => replies.extend_from_slice(b"\x1b[=1;1-n"),
+            // The version, in SyncTERM's form with BadTerm's own name.
+            ("VER", "") => {
+                let reply = concat!("\x1b_SyncTERM:VER;BadTerm ", env!("CARGO_PKG_VERSION"), "\x1b\\");
+                replies.extend_from_slice(reply.as_bytes());
+            }
             // C;Append is here (feature 102 of CTerm's feature query; 100 and
             // 101 are libsndfile's). A terminal without it says nothing, so a
             // BBS asks just before a query that is always answered.
@@ -642,6 +675,35 @@ mod tests {
     fn globbing() {
         assert!(glob(b"*", b"a.ppm") && glob(b"*.ppm", b"a.ppm") && glob(b"a?ppm", b"a.ppm"));
         assert!(!glob(b"*.jxl", b"a.ppm") && !glob(b"a", b"ab"));
+    }
+
+    #[test]
+    fn jxl_pictures_and_their_limits() {
+        // Made with libjxl 0.11 (through ffmpeg): 4x2 green.
+        let img = decode_jxl(include_bytes!("../tests/data/green4x2.jxl")).expect("decodes");
+        assert_eq!((img.width, img.height), (4, 2));
+        // Coded lossily, so near enough.
+        let near = |p: u32, rgb: u32| {
+            p.to_be_bytes()[1..].iter().zip(&rgb.to_be_bytes()[1..]).all(|(a, b)| a.abs_diff(*b) < 8)
+        };
+        assert!(near(img.pixels[0], 0x00FF00), "{:08X}", img.pixels[0]);
+        // 2,185 bytes of plain red at 4096x4096, half a gigabyte to decode:
+        // refused at its header, at once.
+        let start = std::time::Instant::now();
+        assert!(decode_jxl(include_bytes!("../tests/data/red4096.jxl")).is_none());
+        assert!(start.elapsed() < std::time::Duration::from_millis(500), "{:?}", start.elapsed());
+        // 2048 square is the most there is a screen for.
+        let img = decode_jxl(include_bytes!("../tests/data/red2048.jxl")).expect("decodes");
+        assert_eq!((img.width, img.height), (2048, 2048));
+        assert!(near(img.pixels[2048 * 2048 - 1], 0xFF0000));
+    }
+
+    #[test]
+    fn answers_the_version_query() {
+        let mut st = SyncTerm::default();
+        let mut s = Screen::new(80, 25, 0);
+        let reply = String::from_utf8(apc(&mut st, &mut s, "SyncTERM:VER")).unwrap();
+        assert_eq!(reply, format!("\x1b_SyncTERM:VER;BadTerm {}\x1b\\", env!("CARGO_PKG_VERSION")));
     }
 
     /// A JPEG XL file: `BADTERM_JXL=pic.jxl cargo test -p badterm-core jxl -- --ignored`

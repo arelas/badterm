@@ -979,10 +979,19 @@ impl Terminal {
                     self.private = b;
                 }
             }
-            // `ESC [ !` asks whether this is a RIPscrip terminal.
-            b'!' if self.encoding == Encoding::Rip && self.params.is_empty() && self.private == 0 => {
+            // `ESC [ !` or `ESC [ 0 !` asks whether this is a RIPscrip
+            // terminal; `ESC [ 1 !` turns RIP off, `ESC [ 2 !` on again.
+            b'!' if self.encoding == Encoding::Rip && self.params.len() <= 1 && self.private == 0 => {
                 self.state = State::Ground;
-                self.replies.extend_from_slice(crate::rip::VERSION_REPLY);
+                match self.params.first().copied().unwrap_or(0) {
+                    0 => self.replies.extend_from_slice(crate::rip::VERSION_REPLY),
+                    n @ (1 | 2) => {
+                        if let Some(rip) = self.rip.as_mut() {
+                            rip.enabled = n == 2;
+                        }
+                    }
+                    _ => {}
+                }
             }
             0x20..=0x2F => self.intermediate = b,
             0x40..=0x7E => {

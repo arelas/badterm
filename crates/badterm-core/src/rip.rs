@@ -180,7 +180,30 @@ pub struct MouseRegion {
     pub y1: usize,
     /// Show the area inverted while it is clicked.
     pub invert: bool,
+    /// Clicked, it first makes the text window full-screen and clear.
+    pub clear: bool,
     pub text: Vec<u8>,
+}
+
+/// The most mouse areas there are at once (RIPscrip 1.54's limit).
+const MAX_REGIONS: usize = 128;
+
+/// The most the BBS's folder in the file cache may hold, RIP's icons
+/// and SkyPix's files included: BadTerm's README promises 256 MB.
+const MAX_FOLDER: u64 = 256 << 20;
+
+/// The bytes in `dir` and the folders below it (links are not followed).
+fn folder_size(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => folder_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -250,6 +273,11 @@ pub struct Rip {
     pending: Option<Pending>,
     /// `$BEEP$` and the other sounds: ring the bell.
     pub bell: bool,
+    /// `ESC [ 1 !` turns RIP off (lines are text), `ESC [ 2 !` back on.
+    pub enabled: bool,
+    /// The byte before this one: a Ctrl-A or Ctrl-B after a backslash is
+    /// not a RIP line's start.
+    last: u8,
     /// A file transfer the BBS started, for the session.
     pub block: Option<BlockTransfer>,
     /// The text window, in text cells (x0, y0, x1, y1).
@@ -345,6 +373,8 @@ impl Default for Rip {
             question: None,
             pending: None,
             bell: false,
+            enabled: true,
+            last: 0,
             block: None,
             text_window: (0, 0, COLS - 1, ROWS - 1),
             line: None,
@@ -377,6 +407,12 @@ impl Rip {
     /// the user must answer a question first (see [`Rip::take_question`]).
     pub fn press(&mut self, s: &mut Screen, x: usize, y: usize, io: &mut Io) -> Option<Vec<u8>> {
         self.mouse = Some((x, y));
+        if self.region_at(x, y).is_some_and(|r| r.clear) {
+            // The area asks for a full, clear text window before it sends.
+            self.text_window = (0, 0, COLS - 1, ROWS - 1);
+            s.set_scroll_region(0, s.rows() - 1);
+            self.action(s, "ETW");
+        }
         let text = self.click(x, y).or_else(|| self.deferred.clone())?;
         self.expand_or_ask(s, text, io)
     }
@@ -517,21 +553,25 @@ impl Rip {
     /// What clicking the canvas at (x, y) sends, if it is in a mouse region
     /// (the last defined wins, as they are drawn over each other).
     pub fn click(&self, x: usize, y: usize) -> Option<Vec<u8>> {
-        self.regions
-            .iter()
-            .rev()
-            .find(|r| (r.x0..=r.x1).contains(&x) && (r.y0..=r.y1).contains(&y))
-            .map(|r| r.text.clone())
+        self.region_at(x, y).map(|r| r.text.clone())
+    }
+
+    fn region_at(&self, x: usize, y: usize) -> Option<&MouseRegion> {
+        self.regions.iter().rev().find(|r| (r.x0..=r.x1).contains(&x) && (r.y0..=r.y1).contains(&y))
     }
 
     /// Take a byte at the text level: `at_line_start` says whether it
     /// begins a line, where a RIP line may start.
     pub fn byte(&mut self, s: &mut Screen, b: u8, at_line_start: bool, io: &mut Io) -> Feed {
+        let prev = std::mem::replace(&mut self.last, b);
         if std::mem::take(&mut self.eat_lf) && b == b'\n' {
             return Feed::Done;
         }
         let Some(line) = self.line.as_mut() else {
-            if at_line_start && b == b'!' {
+            // `!` at the start of a line; Ctrl-A or Ctrl-B anywhere, but
+            // not after a backslash (RIPscrip's rule 12).
+            let starts = at_line_start && b == b'!' || matches!(b, 0x01 | 0x02) && prev != b'\\';
+            if self.enabled && starts {
                 self.line = Some(vec![b]);
                 return Feed::Done;
             }
@@ -760,10 +800,12 @@ impl Rip {
             }
             (0, b'#') => {}
             (1, b'M') => {
-                let (_num, x0, y0, x1, y1, clk, _clr) = (a.n2(), a.n2(), a.n2(), a.n2(), a.n2(), a.n1(), a.n1());
+                let (_num, x0, y0, x1, y1, clk, clr) = (a.n2(), a.n2(), a.n2(), a.n2(), a.n2(), a.n1(), a.n1());
                 a.skip(5);
                 let text = host_command(a.rest());
-                self.region(x0, y0, x1, y1, clk == 1, text);
+                // In the viewport's coordinates, as buttons are.
+                let v = self.view;
+                self.region((x0 + v.x0, y0 + v.y0, x1 + v.x0, y1 + v.y0), clk == 1, clr == 1, text);
             }
             (1, b'K') => self.regions.clear(),
             (1, b'T') => {
@@ -835,8 +877,14 @@ impl Rip {
                 if let (Some(name), Some((w, h, px))) = (file_name(a.rest()), &self.clipboard) {
                     let data = encode_icon(*w, *h, px);
                     let saved = io.rip_dir().ok_or_else(|| anyhow::anyhow!("no file cache")).and_then(|dir| {
+                        // The BBS's whole folder counts, less the file this
+                        // one replaces.
+                        let path = dir.join(&name);
+                        let replacing = std::fs::metadata(&path).map_or(0, |m| m.len());
+                        let used = io.cache.map_or(0, folder_size).saturating_sub(replacing);
+                        anyhow::ensure!(used + data.len() as u64 <= MAX_FOLDER, "the folder for this BBS is full");
                         std::fs::create_dir_all(&dir)?;
-                        Ok(std::fs::write(dir.join(&name), data)?)
+                        Ok(std::fs::write(path, data)?)
                     });
                     if let Err(e) = saved {
                         log::warn!("RIP icon {name}: {e:#}");
@@ -1069,9 +1117,13 @@ impl Rip {
         self.pos = if self.vertical { (x0 + total, y0) } else { (at, y0) };
     }
 
-    fn region(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, invert: bool, text: Vec<u8>) {
+    /// A mouse area at (x0, y0, x1, y1) on the screen.
+    fn region(&mut self, (x0, y0, x1, y1): (usize, usize, usize, usize), invert: bool, clear: bool, text: Vec<u8>) {
+        if self.regions.len() >= MAX_REGIONS {
+            return log::debug!("RIP: more than {MAX_REGIONS} mouse areas");
+        }
         let (x1, y1) = (x1.max(x0).min(WIDTH - 1), y1.max(y0).min(HEIGHT - 1));
-        self.regions.push(MouseRegion { x0, y0, x1, y1, invert, text });
+        self.regions.push(MouseRegion { x0, y0, x1, y1, invert, clear, text });
     }
 
     fn copy_to_clipboard(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
@@ -1199,7 +1251,8 @@ impl Rip {
         if !command.is_empty() {
             let v = self.view;
             let at = |p: i32, o: usize| (p + o as i32).max(0) as usize;
-            self.region(at(x0, v.x0), at(y0, v.y0), at(x1, v.x0), at(y1, v.y0), true, host_command(command));
+            let area = (at(x0, v.x0), at(y0, v.y0), at(x1, v.x0), at(y1, v.y0));
+            self.region(area, true, false, host_command(command));
         }
     }
 }
@@ -1496,6 +1549,57 @@ mod tests {
             let (x, y) = t.screen.cursor();
             assert!(x < COLS && y < ROWS, "{:?}", String::from_utf8_lossy(w));
         }
+    }
+
+    #[test]
+    fn rip_lines_start_with_ctrl_a_and_rip_turns_off() {
+        // ESC [ 0 ! asks, and takes no character with it.
+        let mut t = term(b"\x1b[0!Hello");
+        assert_eq!(t.take_replies(), VERSION_REPLY);
+        assert_eq!(Screen::row_text(t.screen.row(0)), "Hello");
+        // Ctrl-A starts a RIP line anywhere, but not after a backslash.
+        let t = term(b"abc\x01|c0F|B00001010\r\n");
+        assert_eq!((px(&t, 20, 20), Screen::row_text(t.screen.row(0)).as_str()), (15, "abc"));
+        let t = term(b"a\\\x02|c0F|B00001010\r\n");
+        assert_eq!(px(&t, 20, 20), 0);
+        // Off, a RIP line is text; on again, it draws.
+        let t = term(b"\x1b[1!!|c0F|B00001010\r\n");
+        assert_eq!((px(&t, 20, 20), Screen::row_text(t.screen.row(0)).as_str()), (0, "!|c0F|B00001010"));
+        let t = term(b"\x1b[1!\x1b[2!!|c0F|B00001010\r\n");
+        assert_eq!(px(&t, 20, 20), 15);
+    }
+
+    #[test]
+    fn mouse_areas_are_in_the_viewport() {
+        // A viewport from (100, 100); an area at its (0, 0)-(36, 36).
+        let mut t = term(b"!|v2S2S4G4G|1M00000010101000000abc^M\r\n");
+        assert_eq!((t.rip().unwrap().click(5, 5), t.rip().unwrap().click(105, 105)), (None, Some(b"abc\r".to_vec())));
+        // Back to the whole screen: one that asks for a clear text window
+        // clears it when clicked.
+        t.feed(b"!|v0000HR9P|1M00000010101100000go\r\nsome text");
+        assert_eq!(t.rip_press(5, 5), Some(b"go".to_vec()));
+        assert_eq!(Screen::row_text(t.screen.row(1)), "");
+        // No more than 128 at once.
+        let many: Vec<u8> = (0..200).flat_map(|_| b"!|1M00000010100000000x\r\n".iter().copied()).collect();
+        assert_eq!(term(&many).rip().unwrap().regions().len(), MAX_REGIONS);
+    }
+
+    #[test]
+    fn a_full_folder_takes_no_more_icons() {
+        let dir = std::env::temp_dir().join(format!("badterm-rip-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("music")).unwrap();
+        let mut t = Terminal::new(COLS, ROWS, 0);
+        t.encoding = Encoding::Rip;
+        t.start_emulation();
+        t.syncterm.cache_dir = Some(dir.clone());
+        t.feed(b"!|S0109|B00000902|1C00000902|1W0ONE.ICN\r\n");
+        assert!(dir.join("RIP/ONE.ICN").exists());
+        // The BBS's folder full (a sparse file, in a folder of its own).
+        std::fs::File::create(dir.join("music/big")).unwrap().set_len(MAX_FOLDER).unwrap();
+        t.feed(b"!|1W0TWO.ICN\r\n");
+        assert!(!dir.join("RIP/TWO.ICN").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
