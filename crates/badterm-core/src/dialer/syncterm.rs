@@ -200,7 +200,10 @@ fn apply(e: &mut Entry, key: &str, value: &str) {
         "bpsrate" => e.baud = value.trim().parse().unwrap_or(0),
         "ansimusic" => {
             e.music = match value.trim() {
-                "0" => Some(Music::On),
+                // "ESC [ | only": SyncTERM's own music, and no other. The
+                // nearest of BadTerm's is Off (On would add the ESC [ N
+                // music the user turned off), and Off goes out as 0 again.
+                "0" => Some(Music::Off),
                 "2" => Some(Music::All),
                 // SyncTERM's usual, and so BadTerm's.
                 _ => None,
@@ -669,7 +672,7 @@ mod tests {
         }
         assert_eq!([1, 2, 3, 4].map(|i| named(&format!("Font {i}")).font), [25, 40, 0, 0]);
         let music = [0, 1, 2].map(|i| named(&format!("Music {i}")).music);
-        assert_eq!(music, [Some(Music::On), None, Some(Music::All)]);
+        assert_eq!(music, [Some(Music::Off), None, Some(Music::All)]);
 
         let login = |name: &str| {
             let e = named(name);
@@ -756,6 +759,18 @@ mod tests {
             "ForceLCF       =true",
         ] {
             assert!(out.contains(line), "{line}: {out}");
+        }
+    }
+
+    /// Each of BadTerm's music settings goes to SyncTERM's list and comes
+    /// back as it went: a board the user silenced stays silent.
+    #[test]
+    fn music_there_and_back() {
+        for music in [None, Some(Music::Off), Some(Music::On), Some(Music::All)] {
+            let e = Entry { name: "A".into(), host: "a.example".into(), music, ..Entry::default() };
+            let back = from_syncterm(&to_syncterm(&[e])).remove(0);
+            assert_eq!(back.music, music.filter(|&m| m != Music::On), "{music:?}");
+            assert!(back.syncterm.is_empty(), "{music:?}: {:?}", back.syncterm);
         }
     }
 
