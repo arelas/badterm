@@ -278,6 +278,62 @@ fn zmodem_upload_requested_by_bbs() {
     assert_eq!(row(&session, 0), "Begin your upload");
 }
 
+/// What a raw BBS gets back in `secs` after writing `first`.
+fn answer_to(first: &'static [u8], secs: f64) -> (u16, thread::JoinHandle<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.write_all(first).unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+        let end = Instant::now() + Duration::from_secs_f64(secs);
+        while Instant::now() < end {
+            match sock.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(_) => {}
+            }
+        }
+        got
+    });
+    (port, server)
+}
+
+/// The BBS's `sz` asks once (its ZRQINIT) and is answered once (a ZRINIT),
+/// as `rz` and SyncTERM answer it. A second ZRINIT makes `sz`, after its
+/// ZFILE, throw away what comes up to the next `*`: a cancel or a skip,
+/// for one, and the BBS is left stuck in `sz`.
+#[test]
+fn a_zmodem_download_is_answered_with_one_zrinit() {
+    let (port, server) = answer_to(b"rz\r**\x18B00000000000000\r\x8a\x11", 1.5);
+    let (mut session, rx) = dial(Entry { protocol: Protocol::Raw, ..telnet_entry(port) }, config("one-zrinit"));
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |_, _| server.is_finished());
+    session.hang_up();
+    let got = server.join().unwrap();
+    let zrinits = got.windows(6).filter(|w| w == b"**\x18B01").count();
+    assert_eq!(zrinits, 1, "{:?}", String::from_utf8_lossy(&got));
+}
+
+/// The BBS's `rz` is waiting, and none of the files chosen can be sent:
+/// it is told (a cancel), not left waiting for a file that never comes.
+#[test]
+fn an_upload_that_cannot_start_cancels_the_waiting_receiver() {
+    let (port, server) = answer_to(b"Upload now\r\n**\x18B0100000023be50\r\x8a\x11", 2.0);
+    let (mut session, rx) = dial(Entry { protocol: Protocol::Raw, ..telnet_entry(port) }, config("ul-gone"));
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |_, ev| ev.contains(&SessionEvent::UploadRequested));
+    let gone = temp_dir("ul-gone-local").join("gone.txt");
+    let e = session.start_upload(vec![gone]).expect_err("nothing to send");
+    assert!(e.to_string().starts_with("No such file") || cfg!(windows), "{e}");
+    assert!(!session.upload_requested());
+    pump_until(&mut session, &rx, &mut events, |_, _| server.is_finished());
+    let got = server.join().unwrap();
+    assert!(got.windows(5).any(|w| w == [0x18; 5]), "no cancel: {got:?}");
+    assert_eq!(row(&session, 0), "Upload now");
+}
+
 /// A YMODEM-G upload bigger than the line holds at a time goes on as the
 /// line drains, on its events alone (no tick): YMODEM-G streams, and its
 /// receiver says nothing until the end of the file.

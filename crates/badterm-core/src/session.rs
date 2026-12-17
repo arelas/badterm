@@ -430,7 +430,9 @@ impl Session {
         scan.extend_from_slice(&data);
         if let Some(i) = transfer::find(&scan, transfer::ZRQINIT) {
             self.show(&scan[already_shown.min(i)..i]);
-            match Download::new(self.config.download_dir.clone()).map(|d| d.with_origin(&self.entry.system_id())) {
+            let started = Download::new(self.config.download_dir.clone())
+                .map(|d| d.with_origin(&self.entry.system_id()).answering_sender());
+            match started {
                 Ok(d) => {
                     self.transfer = Some(Transfer::Download(d));
                     self.began_transfer();
@@ -616,8 +618,8 @@ impl Session {
             sky.load(mode, &data);
         }
         let trailer = match (zmodem_download, &outcome) {
-            (Some(true), Outcome::Completed(_)) => Some(TrailerFilter::new()),
-            (Some(false), Outcome::Completed(_)) => Some(TrailerFilter::line_end()),
+            (Some(true), Outcome::Completed(_) | Outcome::Skipped { .. }) => Some(TrailerFilter::new()),
+            (Some(false), Outcome::Completed(_) | Outcome::Skipped { .. }) => Some(TrailerFilter::line_end()),
             _ => None,
         };
         self.events.push(SessionEvent::TransferFinished(outcome));
@@ -674,7 +676,15 @@ impl Session {
             }
             return Ok(());
         }
-        let up = Upload::new(paths)?;
+        let up = match Upload::new(paths) {
+            Ok(up) => up,
+            Err(e) => {
+                // Nothing can be sent: the BBS's receiver, if it is
+                // waiting, is told so, not left to wait.
+                self.decline_upload();
+                return Err(e);
+            }
+        };
         // Replay what the BBS sent while waiting (its ZRINIT), if anything;
         // if nothing on the BBS asked, start its receiver.
         let (up, waiting) = match self.upload_wait.take() {

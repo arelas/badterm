@@ -274,6 +274,23 @@ fn the_status_bar_ends_at_whole_words() {
     assert!(line.contains('\u{2502}') && line.ends_with("\u{2502} https://example.org/"), "{line}");
 }
 
+/// A transfer that passed files over says why first, then which (a notice
+/// is read a page at a time), and what did go.
+#[test]
+fn files_passed_over_are_told_why_first() {
+    let mut s = Seat::new("skipped");
+    let denied = |name: &str| (name.to_string(), "Permission denied".to_string());
+    s.app.tabs[0].transfer_direction = Some(Direction::Download);
+    let none_saved = Outcome::Skipped { done: vec![], skipped: vec![denied("mid.bin"), denied("small.txt")] };
+    assert_eq!(s.app.describe_outcome(0, &none_saved), "Permission denied: could not save mid.bin, small.txt");
+    s.app.tabs[0].transfer_direction = Some(Direction::Upload);
+    let five = Outcome::Skipped {
+        done: vec![PathBuf::from("a.txt"), PathBuf::from("c.txt")],
+        skipped: ["b", "d", "e", "f", "g"].iter().map(|n| denied(n)).collect(),
+    };
+    assert_eq!(s.app.describe_outcome(0, &five), "Permission denied: could not send b, d, e and 2 more; 2 uploaded");
+}
+
 #[test]
 fn a_key_held_as_the_window_came_up_is_not_typed() {
     let mut held = keys::HeldBefore::default();

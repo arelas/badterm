@@ -815,7 +815,7 @@ impl Kermit {
                         self.ack(p.seq, &data, out);
                         self.state = State::Data;
                     }
-                    Err(e) => self.fail(format!("saving {name}: {e}"), out),
+                    Err(e) => self.fail(transfer::failed_on(&e, "saving", std::path::Path::new(&name)), out),
                 }
             }
             // A text header (`X`), to show rather than save: not shown.
@@ -839,7 +839,7 @@ impl Kermit {
                 if let Role::Receive { file: Some(f), .. } = &mut self.role
                     && let Err(e) = f.write_all(&data)
                 {
-                    let msg = format!("writing {}: {e}", f.path().display());
+                    let msg = transfer::failed_on(&e, "writing", f.name());
                     return self.fail(msg, out);
                 }
                 self.c.progress.file_bytes += data.len() as u64;
@@ -854,13 +854,13 @@ impl Kermit {
                     if discard {
                         f.discard();
                     } else {
-                        let shown = f.path().display().to_string();
+                        let shown = f.name().to_path_buf();
                         match f.finish(modified.take()) {
                             Ok(path) => {
                                 saved.push(path);
                                 self.c.progress.files_done += 1;
                             }
-                            Err(e) => return self.fail(format!("writing {shown}: {e}"), out),
+                            Err(e) => return self.fail(transfer::failed_on(&e, "writing", &shown), out),
                         }
                     }
                 }
@@ -994,9 +994,10 @@ impl Kermit {
         };
         let f = match File::open(&path) {
             Ok(f) => f,
-            Err(e) => return self.fail(format!("reading {}: {e}", path.display()), out),
+            Err(e) => return self.fail(transfer::failed_on(&e, "reading", &path), out),
         };
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+        let wire = transfer::wire_name(&path);
+        let name = String::from_utf8_lossy(&wire).into_owned();
         let size = f.metadata().map(|m| m.len()).ok();
         *file = Some((f, path));
         *eof = false;
@@ -1007,7 +1008,7 @@ impl Kermit {
         p.file_bytes = 0;
         p.file_started = Instant::now();
         p.files_queued = queue.len();
-        let data = self.link.encode(name.as_bytes(), self.link.room()).0;
+        let data = self.link.encode(&wire, self.link.room()).0;
         self.state = State::Header;
         self.put(b'F', &data, out);
     }
@@ -1108,7 +1109,7 @@ impl Kermit {
                     Ok(0) => *eof = true,
                     Ok(n) => self.pending_data.extend_from_slice(&buf[..n]),
                     Err(e) => {
-                        let msg = format!("reading {}: {e}", path.display());
+                        let msg = transfer::failed_on(&e, "reading", path);
                         self.fail(msg, out);
                         return None;
                     }
