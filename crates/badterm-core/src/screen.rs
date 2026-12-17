@@ -568,6 +568,17 @@ impl Screen {
         }
     }
 
+    /// Where the glyph just written is, the cursor having moved on from it
+    /// (to the next row, if it was the last of one).
+    pub fn last_written(&self) -> Option<(usize, usize)> {
+        match (self.x, self.y) {
+            _ if self.pending_wrap => Some((self.x, self.y)),
+            (0, 0) => None,
+            (0, y) => Some((self.cols - 1, y - 1)),
+            (x, y) => Some((x - 1, y)),
+        }
+    }
+
     /// Something other than a glyph, CR or LF, while a wrap is held: in a
     /// document the wrap is done first; in VT mode it is dropped.
     fn settle(&mut self) {

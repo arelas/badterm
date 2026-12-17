@@ -3,10 +3,14 @@
 //! Synchronet counts them for its UTF-8 callers (`xpdev/unicode.c`), so the
 //! board's rows and BadTerm's stay the same length.
 
-/// How many cells a character takes: none for the marks that show nothing,
-/// two for the wide ones (Chinese, Japanese and Korean, emoji), one for the
-/// rest.
+/// How many cells a character takes: none for the marks that show nothing
+/// and the accents that combine with the letter before them (as wcwidth
+/// counts them), two for the wide ones (Chinese, Japanese and Korean,
+/// emoji), one for the rest.
 pub fn width(c: char) -> usize {
+    if combining(c) {
+        return 0;
+    }
     match c as u32 {
         0x200B..=0x200D | 0x2060 | 0xFE00..=0xFE0F | 0xFEFF => 0,
         0x1100..=0x115F
@@ -29,6 +33,50 @@ pub fn width(c: char) -> usize {
         | 0x30000..=0x3FFFD => 2,
         _ => 1,
     }
+}
+
+/// An accent or other mark that combines with the character before it:
+/// the combining blocks, and Hebrew's, Arabic's and Thai's marks.
+pub fn combining(c: char) -> bool {
+    matches!(c as u32,
+        0x0300..=0x036F
+        | 0x0483..=0x0489
+        | 0x0591..=0x05BD
+        | 0x05BF
+        | 0x05C1..=0x05C2
+        | 0x05C4..=0x05C5
+        | 0x05C7
+        | 0x0610..=0x061A
+        | 0x064B..=0x065F
+        | 0x0670
+        | 0x06D6..=0x06DC
+        | 0x06DF..=0x06E4
+        | 0x06E7..=0x06E8
+        | 0x06EA..=0x06ED
+        | 0x0E31
+        | 0x0E34..=0x0E3A
+        | 0x0E47..=0x0E4E
+        | 0x1AB0..=0x1AFF
+        | 0x1DC0..=0x1DFF
+        | 0x20D0..=0x20FF
+        | 0xFE20..=0xFE2F)
+}
+
+/// A letter and a combining accent as the one letter they make (`e` and
+/// U+0301 are `é`), for the accents the PC's letters have.
+pub fn compose(base: char, mark: char) -> Option<char> {
+    let pairs = match mark {
+        '\u{300}' => "AÀaàEÈeèIÌiìOÒoòUÙuù",
+        '\u{301}' => "AÁaáEÉeéIÍiíOÓoóUÚuúYÝyý",
+        '\u{302}' => "AÂaâEÊeêIÎiîOÔoôUÛuû",
+        '\u{303}' => "AÃaãNÑnñOÕoõ",
+        '\u{308}' => "AÄaäEËeëIÏiïOÖoöUÜuüYŸyÿ",
+        '\u{30A}' => "AÅaå",
+        '\u{327}' => "CÇcç",
+        _ => return None,
+    };
+    let pairs: Vec<char> = pairs.chars().collect();
+    pairs.chunks(2).find(|p| p[0] == base).map(|p| p[1])
 }
 
 /// The CP437 glyph nearest a character CP437 has not got, in one cell:

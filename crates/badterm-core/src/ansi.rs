@@ -936,6 +936,18 @@ impl Terminal {
     fn put_unicode(&mut self, c: char) {
         let width = crate::unicode::width(c);
         if width == 0 {
+            // An accent after a letter: the accented letter, if the PC has
+            // it; otherwise the letter as it is.
+            if crate::unicode::combining(c)
+                && let Some((glyph, false)) = self.last_glyph
+                && let Some((x, y)) = self.screen.last_written()
+                && let Some(cell) = self.screen.cell_mut(x, y).filter(|cell| cell.ch == glyph)
+                && let Some(both) = crate::unicode::compose(cp437::to_unicode(glyph), c)
+                && let Some(g) = cp437::from_unicode(both).or_else(|| crate::unicode::nearest(both))
+            {
+                cell.ch = g;
+                self.last_glyph = Some((g, false));
+            }
             return;
         }
         let glyph = cp437::from_unicode(c).or_else(|| crate::unicode::nearest(c)).unwrap_or(b'?');
@@ -2582,6 +2594,21 @@ mod tests {
         c64.feed(b"A");
         c64.screen.look.fonts[0] = 33;
         assert_eq!(c64.screen.look.font_for(&c64.screen.row(0)[0]), 33);
+    }
+
+    /// An accent sent after its letter (decomposed text) takes no cell: the
+    /// letter shows accented where the PC has the letter, plain where not,
+    /// and the rest of the row stays in its columns.
+    #[test]
+    fn accents_combine_with_their_letter() {
+        let mut t = term();
+        t.encoding = Encoding::Utf8;
+        t.feed("e\u{301}Xa\u{308}n\u{303}q\u{301}\u{302}|".as_bytes());
+        assert_eq!(line(&t, 0), "\u{e9}X\u{e4}\u{f1}q|");
+        assert_eq!(t.screen.cursor(), (6, 0));
+        // At the end of a row too, and after a wide character nothing moves.
+        t.feed(format!("\x1b[1;80He\u{301}\u{4e2d}\u{301}*").as_bytes());
+        assert_eq!((t.screen.row(0)[79].ch, line(&t, 1)), (0x82, "? *".to_string()));
     }
 
     #[test]
