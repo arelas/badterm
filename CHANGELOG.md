@@ -3,6 +3,12 @@
 What changed in each release, for the people who use BadTerm. The newest is
 first. Each release's section is also its release notes.
 
+## 1.2.1
+
+- The start screen offers the four things to begin with: the dialing
+  directory, settings, help and exit. The ANSI art viewer (Alt-F) is on the
+  help screen with BadTerm's other keys, and works as before.
+
 ## 1.2.0
 
 The second and last round of the grand review: every fix of 1.1 used again

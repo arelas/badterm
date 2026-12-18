@@ -67,9 +67,9 @@ fn logo() -> &'static [Cell] {
 }
 
 /// The keys to go on with: the row each is on, its usual letter and what it
-/// does.
-const KEYS: [(usize, &str, &str); 5] =
-    [(15, "D", "Directory"), (17, "O", "Settings"), (18, "F", "ANSI art"), (19, "Z", "Help"), (21, "X", "Exit")];
+/// does. (The ANSI art viewer, Alt-F, is on the help screen with the rest.)
+const KEYS: [(usize, &str, &str); 4] =
+    [(15, "D", "Directory"), (17, "O", "Settings"), (18, "Z", "Help"), (20, "X", "Exit")];
 
 /// The key the start screen has at (x, y), by its usual letter.
 pub fn key_at(x: usize, y: usize) -> Option<&'static str> {
@@ -163,5 +163,24 @@ mod tests {
                 assert_eq!(cell, cells[y * COLS + x], "a word spilled out of the corner at {x},{y}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    /// The start screen offers the directory, settings, help and exit, and
+    /// a click on each row is its key; the ANSI art viewer is on the help
+    /// screen instead.
+    #[test]
+    fn the_start_screen_keys() {
+        let letters: Vec<&str> = KEYS.iter().map(|k| k.1).collect();
+        assert_eq!(letters, ["D", "O", "Z", "X"]);
+        assert_eq!(
+            (key_at(0, 15), key_at(0, 17), key_at(0, 18), key_at(0, 20)),
+            (Some("D"), Some("O"), Some("Z"), Some("X"))
+        );
+        assert_eq!((key_at(0, 16), key_at(0, 19), key_at(0, 21)), (None, None, None));
     }
 }
