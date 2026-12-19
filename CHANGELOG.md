@@ -5,6 +5,16 @@ first. Each release's section is also its release notes.
 
 ## 1.2.2
 
+- **Much faster on a Mac.** Measured on an M3 Pro with its Retina XDR
+  display: BadTerm took 20 to 40 ms to hand each frame to macOS, which
+  converted every pixel to the display's colors on the CPU, so animations
+  such as a BBS's front door fell to 8 to 16 frames a second while BadTerm
+  used a third of a core or more. It now hands macOS two GPU-shared surfaces
+  in turn, tagged sRGB, writing only the rows that changed: about 2 ms a
+  frame, the colors matched on the GPU, and a fraction of the CPU. Linux and
+  Windows are unchanged.
+- `BADTERM_STATS=1` makes BadTerm log, once a second, how many frames it
+  drew and what drawing and showing them cost.
 - BadTerm tells a BBS that it takes sounds in pieces (SyncTERM's `C;Append`)
   with feature number 9001 instead of 102, which CTerm gives to MIDI, so a
   BBS asking both questions is never told BadTerm plays MIDI. The Vortex
