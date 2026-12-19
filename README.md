@@ -139,10 +139,11 @@ fonts and colors of a host terminal.
   the frames of an animation instead of holding the screen while it is
   sent. The file appears in the cache only with its last byte; a piece out
   of order drops what was kept, and offset 0 starts it again. Send it only
-  to a terminal that says it takes it: from 0.4.15 BadTerm answers CTerm's
-  feature query `ESC _ SyncTERM:Q;CacheAppend ESC \` with `ESC [ = 7 ; 102 ;
-  1 n` (0.4.14 takes the pieces but says nothing; a BBS can tell it by its
-  XTVERSION). Other terminals ignore both.
+  to a terminal that says it takes it: BadTerm answers CTerm's feature query
+  `ESC _ SyncTERM:Q;CacheAppend ESC \` with `ESC [ = 7 ; 9001 ; 1 n`
+  (0.4.15 to 1.2.1 said 102, which CTerm gives to MIDI, so a BBS should take
+  both; 0.4.14 takes the pieces but says nothing, and a BBS can tell it by
+  its XTVERSION). Other terminals ignore both.
 - **Held keys, for games**: a BBS can ask to be told when a key goes down
   and when it comes up, so holding an arrow steers for as long as it's held
   instead of at the keyboard's repeat rate. A game turns this on as it

@@ -3,6 +3,13 @@
 What changed in each release, for the people who use BadTerm. The newest is
 first. Each release's section is also its release notes.
 
+## 1.2.2
+
+- BadTerm tells a BBS that it takes sounds in pieces (SyncTERM's `C;Append`)
+  with feature number 9001 instead of 102, which CTerm gives to MIDI, so a
+  BBS asking both questions is never told BadTerm plays MIDI. The Vortex
+  takes both numbers.
+
 ## 1.2.1
 
 - The start screen offers the four things to begin with: the dialing

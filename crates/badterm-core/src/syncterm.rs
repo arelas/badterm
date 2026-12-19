@@ -538,10 +538,12 @@ impl SyncTerm {
             }
             // JPEG XL is always there.
             ("Q", "JXL") => replies.extend_from_slice(b"\x1b[=1;1-n"),
-            // C;Append is here (feature 102 of CTerm's feature query; 100 and
-            // 101 are libsndfile's). A terminal without it says nothing, so a
-            // BBS asks just before a query that is always answered.
-            ("Q", "CacheAppend") => replies.extend_from_slice(b"\x1b[=7;102;1n"),
+            // C;Append is here (feature 9001 of CTerm's feature query: far
+            // from CTerm's own numbers, as 102 is its MIDI and 103 its
+            // modules; BadTerm 0.4.15 to 1.2.1 said 102). A terminal without
+            // it says nothing, so a BBS asks just before a query that is
+            // always answered.
+            ("Q", "CacheAppend") => replies.extend_from_slice(b"\x1b[=7;9001;1n"),
             ("A", _) => {
                 // A sound from the cache is a use of it.
                 if verb == "Load"
@@ -1030,7 +1032,7 @@ mod tests {
         apc(&mut st, &mut s, &format!("SyncTERM:C;Append;one.wav;0;3;{}", BASE64.encode(b"abc")));
         assert_eq!(std::fs::read(dir.join("one.wav")).unwrap(), b"abc");
         // Asked, it says it takes pieces.
-        assert_eq!(apc(&mut st, &mut s, "SyncTERM:Q;CacheAppend"), b"\x1b[=7;102;1n");
+        assert_eq!(apc(&mut st, &mut s, "SyncTERM:Q;CacheAppend"), b"\x1b[=7;9001;1n");
         // A finished file plays from the cache.
         let mut s2 = Screen::new(80, 25, 0);
         apc(&mut st, &mut s2, "SyncTERM:A;Load;S=1;song.opus");
