@@ -43,6 +43,8 @@ use crate::updater;
 mod call;
 mod draw;
 mod keys;
+#[cfg(target_os = "macos")]
+mod mac_surface;
 mod mouse;
 mod pace;
 mod prefs;
@@ -216,8 +218,13 @@ fn downloads_folder(system: Option<&std::path::Path>, home: &std::path::Path) ->
 
 struct Gfx {
     window: Rc<Window>,
+    #[cfg(not(target_os = "macos"))]
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
+    #[cfg(not(target_os = "macos"))]
     _context: softbuffer::Context<Rc<Window>>,
+    /// macOS's own: see mac_surface.rs for why not softbuffer's.
+    #[cfg(target_os = "macos")]
+    surface: mac_surface::MacSurface,
 }
 
 pub struct App {
@@ -545,9 +552,15 @@ impl App {
         #[cfg(target_os = "macos")]
         crate::macos_app::quit_asks_first();
         self.shape.min = (nw, nh);
-        let context = softbuffer::Context::new(window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
-        self.gfx = Some(Gfx { window, surface, _context: context });
+        #[cfg(not(target_os = "macos"))]
+        let gfx = {
+            let context = softbuffer::Context::new(window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
+            Gfx { window, surface, _context: context }
+        };
+        #[cfg(target_os = "macos")]
+        let gfx = Gfx { surface: mac_surface::MacSurface::new(&window)?, window };
+        self.gfx = Some(gfx);
         self.note_monitor();
         self.request_redraw();
         Ok(())
