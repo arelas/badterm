@@ -33,6 +33,7 @@ mod secrets;
 mod selection;
 mod settings;
 mod sound;
+mod stats;
 mod ui;
 mod updater;
 mod viewer;

@@ -409,6 +409,7 @@ impl App {
             scanlines: self.settings.scanlines,
             curvature: self.settings.curvature,
         };
+        let drawing = std::time::Instant::now();
         let shown = match self.bezel_frame.as_ref().filter(|_| self.bezel.is_some()) {
             Some((_, frame)) => {
                 // The picture fills the monitor's screen, as on a
@@ -420,8 +421,10 @@ impl App {
             None => self.renderer.show(ww, wh, (0, 0, ww, wh), &display, None),
         };
         self.view_rect = shown.rect;
+        let drawn = drawing.elapsed();
         // The same picture as before: the window has it already.
         if shown.changed.is_empty() && !self.present_all {
+            crate::stats::skipped();
             return;
         }
         // Should this fail, the next frame is presented whole.
@@ -429,6 +432,7 @@ impl App {
         if let Err(e) = gfx.surface.resize(w, h) {
             return log::error!("resizing surface: {e}");
         }
+        let copying = std::time::Instant::now();
         let mut buf = match gfx.surface.buffer_mut() {
             Ok(buf) => buf,
             Err(e) => return log::error!("getting frame buffer: {e}"),
@@ -447,10 +451,14 @@ impl App {
                 Some(softbuffer::Rect { x: 0, y: r.start as u32, width: w, height })
             })
             .collect();
+        let copied = copying.elapsed();
+        let presenting = std::time::Instant::now();
         match buf.present_with_damage(&damage) {
             Ok(()) => self.present_all = false,
             Err(e) => log::error!("presenting frame: {e}"),
         }
+        let rows_copied = rows.iter().map(|r| r.len()).sum();
+        crate::stats::frame(drawn, copied, presenting.elapsed(), (rows_copied, wh), (ww, wh));
     }
 }
 
