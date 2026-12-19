@@ -429,42 +429,62 @@ impl App {
         }
         // Should this fail, the next frame is presented whole.
         let all = std::mem::replace(&mut self.present_all, true);
-        if let Err(e) = gfx.surface.resize(w, h) {
-            return log::error!("resizing surface: {e}");
+        // macOS: the surface is written straight from the picture, only the
+        // rows that changed (see mac_surface.rs).
+        #[cfg(target_os = "macos")]
+        {
+            let presenting = std::time::Instant::now();
+            if let Err(e) = gfx.surface.resize(w, h) {
+                return log::error!("resizing surface: {e}");
+            }
+            let changed: Vec<Range<usize>> = if all { std::iter::once(0..wh).collect() } else { shown.changed };
+            let rows = changed.iter().map(|r| r.len()).sum();
+            match gfx.surface.show(self.renderer.picture(), &changed) {
+                Ok(()) => self.present_all = false,
+                Err(e) => log::error!("presenting frame: {e}"),
+            }
+            crate::stats::frame(drawn, std::time::Duration::ZERO, presenting.elapsed(), (rows, wh), (ww, wh));
         }
-        let copying = std::time::Instant::now();
-        let mut buf = match gfx.surface.buffer_mut() {
-            Ok(buf) => buf,
-            Err(e) => return log::error!("getting frame buffer: {e}"),
-        };
-        let before = std::mem::replace(&mut self.last_changed, shown.changed);
-        let rows = rows_to_copy(buf.age(), all, wh, &self.last_changed, &before);
-        let picture = self.renderer.picture();
-        for r in &rows {
-            let at = r.start * ww..r.end * ww;
-            buf[at.clone()].copy_from_slice(&picture[at]);
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Err(e) = gfx.surface.resize(w, h) {
+                return log::error!("resizing surface: {e}");
+            }
+            let copying = std::time::Instant::now();
+            let mut buf = match gfx.surface.buffer_mut() {
+                Ok(buf) => buf,
+                Err(e) => return log::error!("getting frame buffer: {e}"),
+            };
+            let before = std::mem::replace(&mut self.last_changed, shown.changed);
+            let rows = rows_to_copy(buf.age(), all, wh, &self.last_changed, &before);
+            let picture = self.renderer.picture();
+            for r in &rows {
+                let at = r.start * ww..r.end * ww;
+                buf[at.clone()].copy_from_slice(&picture[at]);
+            }
+            let damage: Vec<softbuffer::Rect> = rows
+                .iter()
+                .filter_map(|r| {
+                    let height = NonZeroU32::new(r.len() as u32)?;
+                    Some(softbuffer::Rect { x: 0, y: r.start as u32, width: w, height })
+                })
+                .collect();
+            let copied = copying.elapsed();
+            let presenting = std::time::Instant::now();
+            match buf.present_with_damage(&damage) {
+                Ok(()) => self.present_all = false,
+                Err(e) => log::error!("presenting frame: {e}"),
+            }
+            let rows_copied = rows.iter().map(|r| r.len()).sum();
+            crate::stats::frame(drawn, copied, presenting.elapsed(), (rows_copied, wh), (ww, wh));
         }
-        let damage: Vec<softbuffer::Rect> = rows
-            .iter()
-            .filter_map(|r| {
-                let height = NonZeroU32::new(r.len() as u32)?;
-                Some(softbuffer::Rect { x: 0, y: r.start as u32, width: w, height })
-            })
-            .collect();
-        let copied = copying.elapsed();
-        let presenting = std::time::Instant::now();
-        match buf.present_with_damage(&damage) {
-            Ok(()) => self.present_all = false,
-            Err(e) => log::error!("presenting frame: {e}"),
-        }
-        let rows_copied = rows.iter().map(|r| r.len()).sum();
-        crate::stats::frame(drawn, copied, presenting.elapsed(), (rows_copied, wh), (ww, wh));
     }
 }
 
 /// The rows a window's buffer lacks. `age` is how many frames ago it was
 /// shown (0 when it holds nothing), `changed` the rows that changed since
 /// the last frame, and `before` those that changed in it.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn rows_to_copy(
     age: u8,
     all: bool,

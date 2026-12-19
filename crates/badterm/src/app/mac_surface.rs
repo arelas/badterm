@@ -10,16 +10,15 @@
 //!
 //! Here the picture goes into two IOSurfaces, used in turn, tagged sRGB:
 //! the window server matches their colors on the GPU, nothing is allocated
-//! a frame, and only the rows that changed are written (each surface is
-//! brought up to date with what changed since it was last shown). BadTerm's
-//! own copy of the picture stays whole between frames, so its draw code
-//! copies into it only the rows that changed, as on Linux.
+//! a frame, and only the rows that changed are written, straight from the
+//! renderer's picture (each surface is brought up to date with what changed
+//! since it was last shown).
 //!
 //! The layer handling (a sublayer of the view's, top-left, flipped, its
 //! bounds and scale following the view's) is softbuffer's (MIT/Apache).
 
 use std::num::NonZeroU32;
-use std::ops::{Deref, DerefMut, Range};
+use std::ops::Range;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject};
@@ -55,8 +54,7 @@ pub struct MacSurface {
     layer: Retained<CALayer>,
     width: usize,
     height: usize,
-    pixels: Vec<u32>,
-    /// The picture holds nothing yet (a new size).
+    /// The surfaces hold nothing yet (a new size).
     fresh: bool,
     planes: Vec<Plane>,
     next: usize,
@@ -92,7 +90,6 @@ impl MacSurface {
             layer,
             width: 0,
             height: 0,
-            pixels: Vec::new(),
             fresh: true,
             planes: Vec::new(),
             next: 0,
@@ -109,7 +106,6 @@ impl MacSurface {
             let planes = (0..2).map(|_| self.plane(w, h)).collect::<anyhow::Result<Vec<Plane>>>()?;
             self.planes = planes;
             (self.width, self.height) = (w, h);
-            self.pixels = vec![0; w * h];
             self.fresh = true;
         }
         let geometry = (self.root.bounds(), self.root.contentsScale());
@@ -141,17 +137,17 @@ impl MacSurface {
         Ok(Plane { surface, stale: std::iter::once(0..h).collect() })
     }
 
-    pub fn buffer_mut(&mut self) -> anyhow::Result<MacBuffer<'_>> {
-        Ok(MacBuffer { s: self })
-    }
-
-    /// Bring the next surface up to date and show it.
-    fn present(&mut self, damage: &[softbuffer::Rect]) -> anyhow::Result<()> {
+    /// Bring the next surface up to date from `picture` (the whole frame,
+    /// `width` x `height`), whose `changed` rows are new, and show it.
+    pub fn show(&mut self, picture: &[u32], changed: &[Range<usize>]) -> anyhow::Result<()> {
         let height = self.height;
+        if picture.len() < self.width * height {
+            anyhow::bail!("a picture of {} pixels for a surface of {} x {height}", picture.len(), self.width);
+        }
         let rows: Vec<Range<usize>> = if std::mem::replace(&mut self.fresh, false) {
             std::iter::once(0..height).collect()
         } else {
-            damage.iter().map(|r| r.y as usize..(r.y as usize + r.height.get() as usize).min(height)).collect()
+            changed.iter().map(|r| r.start.min(height)..r.end.min(height)).collect()
         };
         for plane in &mut self.planes {
             plane.stale.extend(rows.iter().cloned());
@@ -174,7 +170,7 @@ impl MacSurface {
             let w = self.width;
             for r in &stale {
                 for y in r.clone() {
-                    let src = &self.pixels[y * w..(y + 1) * w];
+                    let src = &picture[y * w..(y + 1) * w];
                     let dst = std::slice::from_raw_parts_mut(base.add(y * stride).cast::<u32>(), w);
                     // (Opaque: the window server reads the fourth byte.)
                     for (d, s) in dst.iter_mut().zip(src) {
@@ -192,35 +188,5 @@ impl MacSurface {
         CATransaction::commit();
         self.next = (self.next + 1) % self.planes.len();
         Ok(())
-    }
-}
-
-/// The picture, to copy changed rows into, and present.
-pub struct MacBuffer<'a> {
-    s: &'a mut MacSurface,
-}
-
-impl MacBuffer<'_> {
-    /// 0 when the picture is new (copy all of it), else 1: it holds the
-    /// last frame.
-    pub fn age(&self) -> u8 {
-        u8::from(!self.s.fresh)
-    }
-
-    pub fn present_with_damage(self, damage: &[softbuffer::Rect]) -> anyhow::Result<()> {
-        self.s.present(damage)
-    }
-}
-
-impl Deref for MacBuffer<'_> {
-    type Target = [u32];
-    fn deref(&self) -> &[u32] {
-        &self.s.pixels
-    }
-}
-
-impl DerefMut for MacBuffer<'_> {
-    fn deref_mut(&mut self) -> &mut [u32] {
-        &mut self.s.pixels
     }
 }

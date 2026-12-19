@@ -19,7 +19,6 @@ log.workspace = true
 env_logger.workspace = true
 directories.workspace = true
 winit.workspace = true
-softbuffer.workspace = true
 arboard.workspace = true
 keyring.workspace = true
 serde.workspace = true
@@ -45,10 +44,14 @@ cpal = { version = "0.18.2", default-features = false }
 smithay-clipboard.workspace = true
 
 # Receiving telnet:// links (an Apple Event).
+# The window's pixels, everywhere but macOS (app/mac_surface.rs there).
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+softbuffer.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.3"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSAppleEventManager", "NSAppleEventDescriptor", "NSString"] }
-# The window's pixels as IOSurfaces (app/mac_surface.rs): the crates softbuffer already brings, nothing new.
+# The window's pixels as IOSurfaces (app/mac_surface.rs), in place of softbuffer: the crates softbuffer already brings, nothing new.
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CFDictionary", "CFNumber", "CFString", "CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CGColorSpace"] }
 objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes"] }

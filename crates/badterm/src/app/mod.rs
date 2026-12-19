@@ -333,6 +333,7 @@ pub struct App {
     present_all: bool,
     /// The rows that changed in the last frame: a window with two buffers
     /// has the frame before it in the other one.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     last_changed: Vec<std::ops::Range<usize>>,
     secrets: Rc<dyn Store>,
     /// Whether there is a keychain, once that is known (it has been asked,
