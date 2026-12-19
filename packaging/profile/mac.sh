@@ -13,6 +13,10 @@ python3 "$HERE/play.py" "$PORT" "$D/board.rec" 0 > "$D/play.log" 2>&1 & PLAY=$!
 sleep 0.5
 BADTERM_STATS=1 RUST_LOG=info "$BIN" --config "$D/conf" "raw://127.0.0.1:$PORT" > "$D/app.log" 2>&1 & APP=$!
 sleep 6
+echo "== $LABEL: the display: $(pmset -g 2>/dev/null | grep -E 'displaysleep|sleep ' | tr -s ' ' | tr '\n' ' ')"
+echo "== $LABEL: the screen, 6 s in, in letters"
+screencapture -x "$D/screen.png" 2>&1 | head -2
+[ -s "$D/screen.png" ] && sips -s format bmp -z 50 160 "$D/screen.png" --out "$D/small.bmp" >/dev/null 2>&1 && python3 "$HERE/screen.py" "$D/small.bmp"
 echo "== $LABEL: CPU % each second (ps), 24 s"
 for i in $(seq 1 24); do ps -o %cpu= -p $APP 2>/dev/null | tr -d ' ' | tr '\n' ' '; sleep 1; done; echo
 echo "== $LABEL: sample, 10 s"
