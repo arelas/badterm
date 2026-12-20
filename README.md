@@ -748,9 +748,9 @@ crates/badterm-core   front-end independent library: CP437, screen model,
                        Avatar, PETSCII, ATASCII, Viewdata, IGS, SkyPix),
                        sixel and SyncTERM's pictures and sound, telnet, SSH
                        and modems, transfers, dialing directory, sessions
-crates/badterm        the windowed client (winit + softbuffer): renderer,
-                       phosphor mode, the sound mixer, text-mode dialer and
-                       settings
+crates/badterm        the windowed client (winit, and softbuffer, or on
+                       macOS Metal): renderer, phosphor mode, the sound
+                       mixer, text-mode dialer and settings
 extras/               themes and bezels offered for download
 site/                 the website
 packaging/            installers and packages (Windows, macOS, Linux)
@@ -772,6 +772,15 @@ otherwise. CI sets `BADTERM_REQUIRE_LRZSZ=1` and `BADTERM_REQUIRE_KERMIT=1`
 so they can't be skipped there. On Linux, a fake modem on a
 pseudo-terminal tests dialing. In CI on Windows and macOS, saving passwords in the
 OS keychain is tested too.
+
+On macOS the GPU draws the window's picture from the renderer's frame; a
+test draws it both ways, on the GPU and on the CPU, at many sizes and in
+every look, and they must agree to the bit. When running BadTerm,
+`BADTERM_STATS=1` logs once a second what the frames cost (and keeps a
+measured Mac out of App Nap), `BADTERM_GPU=0` draws on the CPU instead, and
+`BADTERM_GPU_CHECK=1` draws every frame both ways and logs how many pixels
+differ. `packaging/profile/mac.sh` measures a Mac this way (pushing a branch
+named `profile/...` runs it on the Mac runner).
 
 To render sample frames to images for visual inspection:
 

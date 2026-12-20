@@ -5,6 +5,7 @@
 # Nap), and eight seconds of macOS's `sample` profile.
 # $1 = the badterm binary; $2 = a label; the window in points: $3 x $4; $5 = 1 to start maximized; $6 = settings lines (TOML);
 # $7 = more of BadTerm's environment, as NAME=value words (BADTERM_GPU=0: the CPU draws; BADTERM_GPU_CHECK=1: both, compared).
+# The board: PLAYFROM (s, default 20: what comes before goes at once), PLAYSPEED (default 1), PLAYHOLD (s, the line held after).
 set -u
 BIN=$1; LABEL=$2; W=${3:-1440}; H=${4:-900}; MAX=${5:-0}; EXTRA=${6:-}; ENVS=${7:-}
 HERE=$(cd "$(dirname "$0")" && pwd); D=$(mktemp -d); PORT=$((47000 + RANDOM % 1000))
@@ -15,7 +16,7 @@ printf 'version = 1\nsplash = false\ncheck_updates = false\n%s\n\n[window]\nwidt
 printf 'version = 1\ndefaults_offered = ["telnet://vortexbbs.com:23"]\n' > "$D/conf/dialer.toml"
 gunzip -c "$HERE/board.rec.gz" > "$D/board.rec"
 # From 20 s in: what comes before is sent at once, then ~37 s at the board's own 120 frames a second.
-python3 "$HERE/play.py" "$PORT" "$D/board.rec" 20 > "$D/play.log" 2>&1 & PLAY=$!
+python3 "$HERE/play.py" "$PORT" "$D/board.rec" "${PLAYFROM:-20}" "${PLAYSPEED:-1}" "${PLAYHOLD:-15}" > "$D/play.log" 2>&1 & PLAY=$!
 sleep 0.5
 # Started as the owner starts it, as an app by LaunchServices (`open`): an app's own scheduling and its window in front, not
 # a child of the runner's background service. Its log is the --config folder's; LSEnvironment sets BADTERM_STATS.
@@ -41,6 +42,7 @@ WS=$(pgrep -x WindowServer | head -1)
 cputime() { ps -o time= -p "$1" 2>/dev/null | awk -F: '{ s = 0; for (i = 1; i <= NF; i++) s = s * 60 + $i; printf "%.2f", s }'; }
 sleep 4
 echo "== $LABEL"
+[ -n "${PLAYSPEED:-}${PLAYFROM:-}" ] && echo "the board: from ${PLAYFROM:-20} s at ${PLAYSPEED:-1}x speed"
 echo "settings: $(tr '\n' ' ' < "$D/conf/settings.toml") ${ENVS:+ environment: $ENVS}"
 echo "process: $(ps -o pid=,pri=,ni=,stat= -p $APP)  (priority, nice, state)"
 # CPU % each second: the CPU seconds used in that second (Activity Monitor's measure), BadTerm then the window server.
