@@ -40,8 +40,50 @@ unsafe extern "C" {
     fn IOSurfaceUnlock(buffer: &IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
 }
 
+/// Lock `surface` (`options`: 1 to read only), as IOSurfaceLock.
+///
+/// # Safety
+/// As IOSurfaceLock: unlocked again with the same options.
+pub(super) unsafe fn lock(surface: &IOSurfaceRef, options: u32) -> i32 {
+    // SAFETY: as the caller promises.
+    unsafe { IOSurfaceLock(surface, options, std::ptr::null_mut()) }
+}
+
+/// Unlock what [`lock`] locked.
+///
+/// # Safety
+/// As IOSurfaceUnlock.
+pub(super) unsafe fn unlock(surface: &IOSurfaceRef, options: u32) {
+    // SAFETY: as the caller promises.
+    unsafe { IOSurfaceUnlock(surface, options, std::ptr::null_mut()) };
+}
+
 /// 'BGRA': a little-endian u32 of 0x00RRGGBB, as the picture is.
 const BGRA: i64 = 0x4247_5241;
+
+/// An IOSurface of `w` x `h` in the picture's pixels, tagged with `colors`.
+fn new_surface(w: usize, h: usize, colors: Option<&CFType>) -> anyhow::Result<CFRetained<IOSurfaceRef>> {
+    let n = |v: i64| CFNumber::new_i64(v);
+    let (width, height, bytes, format) = (n(w as i64), n(h as i64), n(4), n(BGRA));
+    let keys: [&CFString; 4] =
+        unsafe { [kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat] };
+    let values: [&CFNumber; 4] = [&width, &height, &bytes, &format];
+    let properties = CFDictionary::<CFString, CFNumber>::from_slices(&keys, &values);
+    // SAFETY: the keys and values are IOSurface's own, of their types.
+    let surface = unsafe { IOSurfaceRef::new(properties.as_opaque()) }
+        .ok_or_else(|| anyhow::anyhow!("no IOSurface of {w} x {h}"))?;
+    if let Some(colors) = colors {
+        // SAFETY: a color space's property list is what the key takes.
+        unsafe { surface.set_value(kIOSurfaceColorSpace, colors) };
+    }
+    Ok(surface)
+}
+
+/// An IOSurface as the window's are, for the GPU's tests.
+#[cfg(test)]
+pub(super) fn test_surface(w: usize, h: usize) -> anyhow::Result<CFRetained<IOSurfaceRef>> {
+    new_surface(w, h, None)
+}
 
 /// An IOSurface and the rows it lacks of the picture.
 struct Plane {
@@ -121,19 +163,7 @@ impl MacSurface {
     }
 
     fn plane(&self, w: usize, h: usize) -> anyhow::Result<Plane> {
-        let n = |v: i64| CFNumber::new_i64(v);
-        let (width, height, bytes, format) = (n(w as i64), n(h as i64), n(4), n(BGRA));
-        let keys: [&CFString; 4] =
-            unsafe { [kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat] };
-        let values: [&CFNumber; 4] = [&width, &height, &bytes, &format];
-        let properties = CFDictionary::<CFString, CFNumber>::from_slices(&keys, &values);
-        // SAFETY: the keys and values are IOSurface's own, of their types.
-        let surface = unsafe { IOSurfaceRef::new(properties.as_opaque()) }
-            .ok_or_else(|| anyhow::anyhow!("no IOSurface of {w} x {h}"))?;
-        if let Some(srgb) = &self.srgb {
-            // SAFETY: a color space's property list is what the key takes.
-            unsafe { surface.set_value(kIOSurfaceColorSpace, srgb) };
-        }
+        let surface = new_surface(w, h, self.srgb.as_deref())?;
         Ok(Plane { surface, stale: std::iter::once(0..h).collect() })
     }
 
@@ -180,13 +210,45 @@ impl MacSurface {
             }
             IOSurfaceUnlock(surface, 0, std::ptr::null_mut());
         }
+        self.hand_over(self.next);
+        Ok(())
+    }
+
+    /// Show the next surface, which `draw` fills whole (the GPU's way, see
+    /// mac_metal.rs) and has finished filling when it returns. A surface the
+    /// window server still holds is passed over; should all be held, one
+    /// more is made (three at most).
+    pub fn show_whole(&mut self, draw: impl FnOnce(&IOSurfaceRef) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let n = self.planes.len();
+        let free = (0..n).map(|i| (self.next + i) % n).find(|&i| !self.planes[i].surface.is_in_use());
+        let at = match free {
+            Some(i) => i,
+            None if (1..3).contains(&n) => {
+                let plane = self.plane(self.width, self.height)?;
+                self.planes.push(plane);
+                n
+            }
+            None => self.next % n.max(1),
+        };
+        let Some(plane) = self.planes.get(at) else {
+            anyhow::bail!("no surface to show");
+        };
+        draw(&plane.surface)?;
+        // The CPU's way, should it be taken again, starts from nothing.
+        self.fresh = true;
+        self.hand_over(at);
+        Ok(())
+    }
+
+    /// Give surface `at` to the window server.
+    fn hand_over(&mut self, at: usize) {
+        let surface = &self.planes[at].surface;
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         // SAFETY: an IOSurface is one of the things a layer's contents may be.
         let object: &AnyObject = surface.as_ref();
         unsafe { self.layer.setContents(Some(object)) };
         CATransaction::commit();
-        self.next = (self.next + 1) % self.planes.len();
-        Ok(())
+        self.next = (at + 1) % self.planes.len();
     }
 }

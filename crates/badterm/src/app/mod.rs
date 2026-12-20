@@ -44,6 +44,8 @@ mod call;
 mod draw;
 mod keys;
 #[cfg(target_os = "macos")]
+mod mac_metal;
+#[cfg(target_os = "macos")]
 mod mac_surface;
 mod mouse;
 mod pace;
@@ -225,6 +227,10 @@ struct Gfx {
     /// macOS's own: see mac_surface.rs for why not softbuffer's.
     #[cfg(target_os = "macos")]
     surface: mac_surface::MacSurface,
+    /// What draws the window's picture into it on macOS: the GPU
+    /// (mac_metal.rs), or with none, the CPU.
+    #[cfg(target_os = "macos")]
+    gpu: Option<mac_metal::Gpu>,
 }
 
 pub struct App {
@@ -560,7 +566,7 @@ impl App {
             Gfx { window, surface, _context: context }
         };
         #[cfg(target_os = "macos")]
-        let gfx = Gfx { surface: mac_surface::MacSurface::new(&window)?, window };
+        let gfx = Gfx { surface: mac_surface::MacSurface::new(&window)?, gpu: mac_metal::Gpu::wanted(), window };
         self.gfx = Some(gfx);
         self.note_monitor();
         self.request_redraw();

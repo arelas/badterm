@@ -14,6 +14,9 @@ struct Tally {
     parts: [(Duration, Duration); 3],
     rows: (u64, u64),
     size: (usize, usize),
+    /// The GPU's pictures against the CPU's: pixels that differ, of how
+    /// many, and the most a channel did.
+    checked: Option<(u64, u64, u32)>,
 }
 
 static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
@@ -36,6 +39,16 @@ pub fn frame(draw: Duration, copy: Duration, present: Duration, rows: (usize, us
         t.rows.0 += rows.0 as u64;
         t.rows.1 += rows.1 as u64;
         t.size = size;
+    });
+}
+
+/// A frame the GPU drew, compared with the CPU's: `differ` pixels of
+/// `pixels` differ, by `worst` at most in a channel.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn checked(differ: usize, worst: u32, pixels: usize) {
+    note(|t| {
+        let c = t.checked.get_or_insert((0, 0, 0));
+        (c.0, c.1, c.2) = (c.0 + differ as u64, c.1 + pixels as u64, c.2.max(worst));
     });
 }
 
@@ -72,6 +85,11 @@ fn note(f: impl FnOnce(&mut Tally)) {
             ms(p.1),
             100.0 * t.rows.0 as f64 / t.rows.1.max(1) as f64
         );
+        if let Some((differ, pixels, worst)) = t.checked {
+            log::info!(
+                "stats: the GPU's pictures against the CPU's: {differ} of {pixels} pixels differ, by {worst} at most"
+            );
+        }
         *t = Tally { since: Some(now), ..Tally::default() };
     }
 }

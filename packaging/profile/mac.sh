@@ -3,9 +3,10 @@
 # second from 20 s in) played at its own times from a local server, BadTerm in a throwaway --config folder, its CPU and the
 # window server's each second (from `ps` CPU times), BadTerm's own frame costs (BADTERM_STATS, which also keeps it out of App
 # Nap), and eight seconds of macOS's `sample` profile.
-# $1 = the badterm binary; $2 = a label; the window in points: $3 x $4; $5 = 1 to start maximized; $6 = settings lines (TOML).
+# $1 = the badterm binary; $2 = a label; the window in points: $3 x $4; $5 = 1 to start maximized; $6 = settings lines (TOML);
+# $7 = more of BadTerm's environment, as NAME=value words (BADTERM_GPU=0: the CPU draws; BADTERM_GPU_CHECK=1: both, compared).
 set -u
-BIN=$1; LABEL=$2; W=${3:-1440}; H=${4:-900}; MAX=${5:-0}; EXTRA=${6:-}
+BIN=$1; LABEL=$2; W=${3:-1440}; H=${4:-900}; MAX=${5:-0}; EXTRA=${6:-}; ENVS=${7:-}
 HERE=$(cd "$(dirname "$0")" && pwd); D=$(mktemp -d); PORT=$((47000 + RANDOM % 1000))
 mkdir -p "$D/conf"
 MAXIMIZED=false; [ "$MAX" = 1 ] && MAXIMIZED=true
@@ -19,6 +20,7 @@ sleep 0.5
 # Started as the owner starts it, as an app by LaunchServices (`open`): an app's own scheduling and its window in front, not
 # a child of the runner's background service. Its log is the --config folder's; LSEnvironment sets BADTERM_STATS.
 A="$D/BadTerm.app"; mkdir -p "$A/Contents/MacOS"; cp "$BIN" "$A/Contents/MacOS/badterm"
+MORE=""; for e in $ENVS; do MORE="$MORE<key>${e%%=*}</key><string>${e#*=}</string>"; done
 cat > "$A/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -28,7 +30,7 @@ cat > "$A/Contents/Info.plist" <<PLIST
 <key>CFBundleName</key><string>BadTerm</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>LSEnvironment</key><dict><key>BADTERM_STATS</key><string>1</string><key>RUST_LOG</key><string>info</string></dict>
+<key>LSEnvironment</key><dict><key>BADTERM_STATS</key><string>1</string><key>RUST_LOG</key><string>info</string>$MORE</dict>
 </dict></plist>
 PLIST
 codesign -s - --force "$A" >/dev/null 2>&1
@@ -39,7 +41,7 @@ WS=$(pgrep -x WindowServer | head -1)
 cputime() { ps -o time= -p "$1" 2>/dev/null | awk -F: '{ s = 0; for (i = 1; i <= NF; i++) s = s * 60 + $i; printf "%.2f", s }'; }
 sleep 4
 echo "== $LABEL"
-echo "settings: $(tr '\n' ' ' < "$D/conf/settings.toml")"
+echo "settings: $(tr '\n' ' ' < "$D/conf/settings.toml") ${ENVS:+ environment: $ENVS}"
 echo "process: $(ps -o pid=,pri=,ni=,stat= -p $APP)  (priority, nice, state)"
 # CPU % each second: the CPU seconds used in that second (Activity Monitor's measure), BadTerm then the window server.
 : > "$D/cpu.txt"
@@ -56,7 +58,8 @@ kill $APP $PLAY 2>/dev/null; wait 2>/dev/null
 sleep 0.5
 LOG="$D/conf/logs/badterm.log"
 python3 "$HERE/sum.py" "$D/cpu.txt" "$LOG"
-grep -E "measuring:|window:|ERROR|WARN|panick" "$LOG" | sed -E "s/^[0-9-]+ [0-9:]+ +//" | head -12
+grep "pictures against" "$LOG" | sed -E "s/^[0-9-]+ [0-9:]+ +//" | tail -4
+grep -E "measuring:|window:|drawn on the|GPU|ERROR|WARN|panick" "$LOG" | grep -v "pictures against" | sed -E "s/^[0-9-]+ [0-9:]+ +//" | head -12
 python3 "$HERE/sample.py" "$D/sample.txt" 8
 grep "^play:" "$D/play.log" | head -6
 rm -rf "$D"

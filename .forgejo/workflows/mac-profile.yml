@@ -34,3 +34,11 @@ jobs:
           $P "$B" "maximized, CRT color (light glow, medium scanlines, flat)" 1440 900 1 'crt = "color"'
           $P "$B" "maximized, CRT color, slight curvature" 1440 900 1 'crt = "color"
           curvature = "slight"'
+          $P "$B" "maximized, CRT off, drawn by the CPU as in 1.2.2" 1440 900 1 "" "BADTERM_GPU=0"
+          $P "$B" "maximized, CRT off, the GPU's pictures checked against the CPU's" 1440 900 1 "" "BADTERM_GPU_CHECK=1"
+          $P "$B" "maximized, CRT curved, checked" 1440 900 1 'crt = "color"
+          curvature = "slight"' "BADTERM_GPU_CHECK=1"
+      - name: The GPU's picture against the CPU's (cargo test)
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+        run: cargo test --release --locked -p badterm mac_metal -- --nocapture 2>&1 | tail -25

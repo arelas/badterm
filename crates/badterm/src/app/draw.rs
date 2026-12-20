@@ -409,17 +409,65 @@ impl App {
             scanlines: self.settings.scanlines,
             curvature: self.settings.curvature,
         };
-        let drawing = std::time::Instant::now();
-        let shown = match self.bezel_frame.as_ref().filter(|_| self.bezel.is_some()) {
+        let (area, display, bezel) = match self.bezel_frame.as_ref().filter(|_| self.bezel.is_some()) {
             Some((_, frame)) => {
                 // The picture fills the monitor's screen, as on a
                 // real one, whatever the pixel shape.
                 let (sw, sh) = (frame.screen.2.max(1) as f64, frame.screen.3.max(1) as f64);
                 let display = Display { scaling: Scaling::Fill, pixel_aspect: sh / sw * nw / nh, ..display };
-                self.renderer.show(ww, wh, frame.screen, &display, Some((&frame.pixels, self.bezel_no)))
+                (frame.screen, display, Some((&frame.pixels[..], self.bezel_no)))
             }
-            None => self.renderer.show(ww, wh, (0, 0, ww, wh), &display, None),
+            None => ((0, 0, ww, wh), display, None),
         };
+        let drawing = std::time::Instant::now();
+        // macOS: the GPU scales the frame into the window, as the web build's
+        // does (mac_metal.rs).
+        #[cfg(target_os = "macos")]
+        if let Some(gpu) = gfx.gpu.as_mut() {
+            // Measuring the two against each other: the CPU's picture too.
+            let want = mac_metal::checking().then(|| {
+                self.renderer.show(ww, wh, area, &display, bezel);
+                self.renderer.picture().to_vec()
+            });
+            let shown = self.renderer.show_by_gpu(ww, wh, area, &display, bezel.map(|(_, n)| n));
+            self.view_rect = shown.rect;
+            let drawn = drawing.elapsed();
+            if !shown.changed && !self.present_all {
+                crate::stats::skipped();
+                return;
+            }
+            let presenting = std::time::Instant::now();
+            if let Err(e) = gfx.surface.resize(w, h) {
+                return log::error!("resizing surface: {e}");
+            }
+            let native = (self.renderer.native_width(), self.renderer.native_height());
+            let view = mac_metal::View::new(shown.rect, native, &display, bezel.is_some());
+            let frame = self.renderer.gpu_frame(&display);
+            let (mut uploaded, mut check) = (std::time::Duration::ZERO, None);
+            let result = gfx.surface.show_whole(|target| {
+                uploaded = gpu.draw(target, frame, native, &shown.dirty, &view, bezel)?;
+                if let Some(want) = &want {
+                    check = Some(mac_metal::compare(target, want)?);
+                }
+                Ok(())
+            });
+            match result {
+                Ok(()) => self.present_all = false,
+                Err(e) => {
+                    log::error!("drawing on the GPU: {e:#}; the CPU draws the window from now on");
+                    gfx.gpu = None;
+                    self.present_all = true;
+                }
+            }
+            let rows = shown.dirty.iter().map(|r| r.len()).sum();
+            let present = presenting.elapsed().saturating_sub(uploaded);
+            crate::stats::frame(drawn, uploaded, present, (rows, native.1), (ww, wh));
+            if let Some((differ, worst)) = check {
+                crate::stats::checked(differ, worst, ww * wh);
+            }
+            return;
+        }
+        let shown = self.renderer.show(ww, wh, area, &display, bezel);
         self.view_rect = shown.rect;
         let drawn = drawing.elapsed();
         // The same picture as before: the window has it already.

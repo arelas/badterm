@@ -363,6 +363,8 @@ struct Layout {
     native: (usize, usize),
     display: Display,
     bezel: Option<u64>,
+    /// Drawn by a GPU ([`Renderer::show_by_gpu`]), not here.
+    by_gpu: bool,
 }
 
 /// What [`Renderer::show`] did.
@@ -371,6 +373,19 @@ pub struct Shown {
     pub rect: (usize, usize, usize, usize),
     /// The window's rows that differ from the last time, in order.
     pub changed: Vec<Range<usize>>,
+}
+
+/// What [`Renderer::show_by_gpu`] did.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct ByGpu {
+    /// Where the picture is in the window: (x, y, w, h).
+    pub rect: (usize, usize, usize, usize),
+    /// The rows of [`Renderer::gpu_frame`] that differ from the last time
+    /// (all of them for a new layout), in order.
+    pub dirty: Vec<Range<usize>>,
+    /// Whether the window looks any different: new rows, or a new size or
+    /// setting, which draws it again whole.
+    pub changed: bool,
 }
 
 impl Renderer {
@@ -674,6 +689,7 @@ impl Renderer {
             native: (nw, nh),
             display: *display,
             bezel: bezel.map(|(_, id)| id),
+            by_gpu: false,
         };
         let fresh = self.shown_for != Some(layout) || self.shown.len() != self.native.len();
         let (dirty, changed): (Vec<_>, Vec<_>) = if fresh {
@@ -708,6 +724,47 @@ impl Renderer {
     /// The window's picture, as [`Renderer::show`] left it.
     pub fn picture(&self) -> &[u32] {
         &self.picture
+    }
+
+    /// [`Renderer::show`] for a GPU that scales the frame into the window
+    /// itself, as the web build's does: nothing is drawn at the window's size
+    /// here. The frame is readied at its own size ([`Renderer::gpu_frame`]:
+    /// with phosphor mode on, tinted and glowing) and the picture placed;
+    /// what is new is said. `bezel` is the number of the bezel's pixels.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn show_by_gpu(
+        &mut self,
+        width: usize,
+        height: usize,
+        area: (usize, usize, usize, usize),
+        display: &Display,
+        bezel: Option<u64>,
+    ) -> ByGpu {
+        let rect = self.place(width, height, area, display);
+        let (nw, nh) = (self.native_width(), self.native_height());
+        let layout = Layout { window: (width, height), area, native: (nw, nh), display: *display, bezel, by_gpu: true };
+        let fresh = self.shown_for != Some(layout) || self.shown.len() != self.native.len();
+        let dirty = if fresh { once(0..nh).collect() } else { changed_rows(&self.shown, &self.native, nw) };
+        if dirty.is_empty() {
+            return ByGpu { rect, dirty, changed: false };
+        }
+        self.shown_for = Some(layout);
+        self.shown.clone_from(&self.native);
+        let dirty = if display.crt == CrtMode::Off {
+            dirty
+        } else {
+            // The light of a row falls on its neighbours.
+            self.crt.light(display, &self.native, nw, nh, &dirty);
+            grow(&dirty, crate::crt::spread(display.glow), nh)
+        };
+        ByGpu { rect, dirty, changed: true }
+    }
+
+    /// The frame a GPU scales into the window ([`Renderer::show_by_gpu`]),
+    /// `native_width()` x `native_height()`: with phosphor mode on, its light.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn gpu_frame(&self, display: &Display) -> &[u32] {
+        if display.crt == CrtMode::Off { &self.native } else { self.crt.lit() }
     }
 }
 

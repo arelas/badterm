@@ -143,6 +143,15 @@ pub fn spread(glow: Glow) -> usize {
 /// Two box blurs of radius 2 approximate a Gaussian.
 const BLURS: usize = 2;
 
+/// How dark the scanlines get (`depth`, [`Scanlines::depth`]) on a picture
+/// `nh` frame pixels high shown `dh` pixels high. They need about two pixels
+/// a frame pixel to read as lines rather than as moire: full depth from
+/// twice the size, none below 1.2 times.
+pub fn scan_depth(depth: f64, nh: usize, dh: usize) -> f64 {
+    let scale_y = dh as f64 / nh as f64;
+    ((scale_y - 1.2) / 0.8).clamp(0.0, 1.0) * depth
+}
+
 #[derive(Default)]
 pub struct Crt {
     /// What `map` and `shade` were built for.
@@ -274,10 +283,8 @@ impl Crt {
         self.map = vec![0; if curved { dw * dh } else { 0 }];
         self.shade.resize(dw * dh, 0);
         self.shows = vec![0..0; if curved { dh } else { 0 }];
-        // Scanlines need about two output pixels per frame pixel to read as
-        // lines rather than as moiré: full depth from twice the size.
         let scale_y = dh as f64 / nh as f64;
-        let depth = ((scale_y - 1.2) / 0.8).clamp(0.0, 1.0) * depth;
+        let depth = scan_depth(depth, nh, dh);
         // Edges fade out over a couple of pixels, for a smooth curve.
         let fade_px = 2.0;
         // Brightest mid-row, darkest between rows.
