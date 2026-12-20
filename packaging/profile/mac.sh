@@ -16,12 +16,31 @@ gunzip -c "$HERE/board.rec.gz" > "$D/board.rec"
 # From 20 s in: what comes before is sent at once, then ~37 s at the board's own 120 frames a second.
 python3 "$HERE/play.py" "$PORT" "$D/board.rec" 20 > "$D/play.log" 2>&1 & PLAY=$!
 sleep 0.5
-BADTERM_STATS=1 RUST_LOG=info "$BIN" --config "$D/conf" "raw://127.0.0.1:$PORT" > "$D/app.log" 2>&1 & APP=$!
+# Started as the owner starts it, as an app by LaunchServices (`open`): an app's own scheduling and its window in front, not
+# a child of the runner's background service. Its log is the --config folder's; LSEnvironment sets BADTERM_STATS.
+A="$D/BadTerm.app"; mkdir -p "$A/Contents/MacOS"; cp "$BIN" "$A/Contents/MacOS/badterm"
+cat > "$A/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>badterm</string>
+<key>CFBundleIdentifier</key><string>dev.badcluster.badterm.profile</string>
+<key>CFBundleName</key><string>BadTerm</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>LSEnvironment</key><dict><key>BADTERM_STATS</key><string>1</string><key>RUST_LOG</key><string>info</string></dict>
+</dict></plist>
+PLIST
+codesign -s - --force "$A" >/dev/null 2>&1
+open -n -F -a "$A" --args --config "$D/conf" "raw://127.0.0.1:$PORT"
+for i in $(seq 1 20); do APP=$(pgrep -n -f "$A/Contents/MacOS/badterm"); [ -n "$APP" ] && break; sleep 0.25; done
+[ -z "$APP" ] && { echo "== $LABEL: BadTerm did not start"; kill $PLAY; exit 0; }
 WS=$(pgrep -x WindowServer | head -1)
 cputime() { ps -o time= -p "$1" 2>/dev/null | awk -F: '{ s = 0; for (i = 1; i <= NF; i++) s = s * 60 + $i; printf "%.2f", s }'; }
 sleep 4
 echo "== $LABEL"
 echo "settings: $(tr '\n' ' ' < "$D/conf/settings.toml")"
+echo "process: $(ps -o pid=,pri=,ni=,stat= -p $APP)  (priority, nice, state)"
 # CPU % each second: the CPU seconds used in that second (Activity Monitor's measure), BadTerm then the window server.
 : > "$D/cpu.txt"
 a0=$(cputime $APP); w0=$(cputime "$WS"); t0=$(python3 -c 'import time; print(time.time())')
@@ -34,7 +53,9 @@ for i in $(seq 1 20); do
 done
 sample $APP 8 -file "$D/sample.txt" >/dev/null 2>&1
 kill $APP $PLAY 2>/dev/null; wait 2>/dev/null
-python3 "$HERE/sum.py" "$D/cpu.txt" "$D/app.log"
-grep -E "measuring:|window:|ERROR|WARN|panick" "$D/app.log" | sed 's/^\[[^]]*\] *//' | head -12
+sleep 0.5
+LOG="$D/conf/logs/badterm.log"
+python3 "$HERE/sum.py" "$D/cpu.txt" "$LOG"
+grep -E "measuring:|window:|ERROR|WARN|panick" "$LOG" | sed -E "s/^[0-9-]+ [0-9:]+ +//" | head -12
 python3 "$HERE/sample.py" "$D/sample.txt" 8
 rm -rf "$D"
