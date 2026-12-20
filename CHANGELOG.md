@@ -3,6 +3,26 @@
 What changed in each release, for the people who use BadTerm. The newest is
 first. Each release's section is also its release notes.
 
+## 1.2.3
+
+- **A Mac draws its window on the GPU, as BadTerm's web version does.**
+  1.2.2 still scaled every frame to the window's full Retina size on the
+  CPU (7 million pixels in a maximized window) and copied it to macOS, up to
+  the monitor's 120 times a second while a BBS animates. Measured on an M3
+  Pro with the Vortex's front door in a maximized window: 63% of a core at
+  95 frames a second, and in phosphor mode 77 to 93% at only 59. Now the
+  frame goes to the GPU at its own size (640 x 416 pixels for 80 x 25), only
+  the rows that changed, and the GPU makes the window's picture from it:
+  31 to 32% of a core at the board's full 115 frames a second, phosphor mode
+  included, whatever the window's size; 17% at 60 frames a second, the rate
+  Safari draws the web version at; 2% with the screen still. The picture is
+  the same to the bit, its sharp scaling, bezels and phosphor mode with it:
+  a test draws it both ways and compares every pixel. `BADTERM_GPU=0` draws
+  on the CPU as before. Linux and Windows are unchanged.
+- `BADTERM_STATS=1` also logs the GPU's own time for each frame, and keeps
+  a measured Mac out of App Nap. `BADTERM_GPU_CHECK=1` draws every frame
+  both ways and logs how many pixels differ.
+
 ## 1.2.2
 
 - **Much faster on a Mac.** Measured on an M3 Pro with its Retina XDR
