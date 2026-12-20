@@ -836,6 +836,19 @@ impl Scaler {
         }
     }
 
+    /// For each output column, the first source pixel it shows and that
+    /// pixel's share of it, in 256ths (256: it alone); for a GPU's shader.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn columns(&self) -> &[(usize, u32)] {
+        &self.xs
+    }
+
+    /// The same for each output row.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn rows(&self) -> &[(usize, u32)] {
+        &self.ys
+    }
+
     /// Row `y` of the output.
     pub fn row(&self, src: &[u32], nw: usize, y: usize, wide: &mut Wide, dst: &mut [u32]) {
         let (sy, wy) = self.ys[y];
@@ -2132,6 +2145,65 @@ mod tests {
             }
         }
         assert_eq!(partial, 5 * 7, "one cell is a small part of the window");
+    }
+
+    /// For a GPU that scales the frame itself (macOS): it is given the frame
+    /// the CPU's own way would scale (in phosphor mode, the light), and the
+    /// rows said to be new are all it lacks; nothing new, nothing is said; a
+    /// new size, or the CPU's way in between, gives it all again.
+    #[test]
+    fn a_gpu_is_given_the_frame_and_all_that_is_new_in_it() {
+        let mut rng = Show(11);
+        let (cols, rows, w, h) = (80, 26, 1500, 1000);
+        for crt in [CrtMode::Off, CrtMode::Color, CrtMode::Amber] {
+            for glow in [Glow::Off, Glow::Strong] {
+                if crt == CrtMode::Off && glow != Glow::Off {
+                    continue;
+                }
+                let display = Display { scaling: Scaling::Fill, pixel_aspect: 1.2, crt, glow, ..Display::default() };
+                let (mut r, mut cpu) =
+                    (Renderer::new(Font::vga_8x16(), cols, rows), Renderer::new(Font::vga_8x16(), cols, rows));
+                let mut grid = vec![vec![Cell::default(); cols]; rows];
+                grid.iter_mut().flatten().for_each(|c| *c = rng.cell());
+                let mut had: Vec<u32> = Vec::new();
+                for step in 0..7 {
+                    // Nothing, a cell, two rows, or a lot.
+                    for _ in 0..[0, 0, 1, 2, 1, 40, 400][step] {
+                        let (x, y) = (rng.rnd(cols), rng.rnd(rows));
+                        grid[y][x] = rng.cell();
+                    }
+                    let frame = || Frame::plain(grid.iter().map(|r| &r[..]).collect(), None, true);
+                    r.draw(&frame(), true, true);
+                    cpu.draw(&frame(), true, true);
+                    let s = r.show_by_gpu(w, h, (0, 0, w, h), &display, None);
+                    let shown = cpu.show(w, h, (0, 0, w, h), &display, None);
+                    let what = format!("{crt:?} {glow:?} step {step}");
+                    assert_eq!(s.rect, shown.rect, "{what}: the same place");
+                    let given = r.gpu_frame(&display);
+                    let want = if crt == CrtMode::Off { &cpu.native[..] } else { cpu.crt.lit() };
+                    assert!(given == want, "{what}: the frame the CPU would scale");
+                    let nw = r.native_width();
+                    if step == 0 {
+                        let all: Vec<Range<usize>> = once(0..r.native_height()).collect();
+                        assert!(s.changed && s.dirty == all, "{what}: all of it, at first");
+                        had = given.to_vec();
+                    }
+                    for rows in &s.dirty {
+                        had[rows.start * nw..rows.end * nw].copy_from_slice(&given[rows.start * nw..rows.end * nw]);
+                    }
+                    assert!(had == given, "{what}: a row unsaid");
+                    if step == 1 {
+                        assert!(!s.changed && s.dirty.is_empty(), "{what}: nothing new, nothing said");
+                    }
+                }
+                let all: Vec<Range<usize>> = once(0..r.native_height()).collect();
+                let s = r.show_by_gpu(w + 1, h, (0, 0, w + 1, h), &display, None);
+                assert!(s.changed && s.dirty == all, "{crt:?}: a new size, all again");
+                r.show(w + 1, h, (0, 0, w + 1, h), &display, None);
+                let s = r.show_by_gpu(w + 1, h, (0, 0, w + 1, h), &display, None);
+                assert!(s.changed && s.dirty == all, "{crt:?}: after the CPU's way, all again");
+            }
+        }
     }
 
     /// A setting changed with nothing new on screen: all of it is drawn

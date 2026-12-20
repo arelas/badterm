@@ -47,6 +47,10 @@ if rows:
         f"present {mean(9):.2f}/{worst(10):.2f} ms; rows copied {mean(11):.0f}%"
     )
     busy = frames / secs * (mean(5) + mean(7) + mean(9))
-    print(f"main thread drawing : {busy / 10:.1f}% of a core (frames/s x the frame's three parts)")
+    print(f"main thread drawing : {busy / 10:.1f}% of a core (frames/s x the frame's three parts, the GPU's wait in it)")
+    gpu = [m.groups() for m in map(re.compile(r"GPU ([\d.]+)/([\d.]+) ms").search, open(sys.argv[2], errors="replace")) if m]
+    if gpu:
+        gpu = gpu[3:24] or gpu
+        print(f"the GPU's own time  : {sum(float(g[0]) for g in gpu) / len(gpu):.2f} ms a frame, worst {max(float(g[1]) for g in gpu):.2f}")
 else:
     print("frames              : no stats lines")

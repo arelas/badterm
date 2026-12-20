@@ -6,23 +6,24 @@
 //! pixel of the window that changed, and a copy of them into the window's
 //! surface: on a Retina screen 5 to 8 million pixels, at up to the monitor's
 //! 120 frames a second. Measured on an M3 Pro (2026-12-20, the board's front
-//! door, a maximized window of 3600 x 2040): 35% of a core at 39 frames a
-//! second with phosphor mode off, 57 to 79% with it on, rising with the frame
-//! rate; the owner saw 130% at his monitor's 120. The web build, which does
-//! this on the GPU, costs him 23 to 35%.
+//! door at its 120 frames a second, a maximized window of 3600 x 2040): 63%
+//! of a core with phosphor mode off and 77 to 93% with it on, at 57 to 96
+//! frames a second; the owner saw 130%. The web build, which scales on the
+//! GPU, costs him 23 to 35%.
 //!
-//! The shader is the CPU's arithmetic, integer for integer: the same taps
-//! (which frame pixel each of the window's shows, and its share of a seam),
-//! the same blends, the bezel over it the same; so the picture is the same to
-//! the bit. Phosphor mode's tint and glow stay on the CPU, at the frame's own
-//! size; its glass (scanlines, vignette, the curve) is worked out here for
-//! each pixel, in single precision where the CPU has double: now and then a
-//! brightness a 256th apart, or on curved glass a pixel's neighbour.
+//! The shader is the CPU's arithmetic on the CPU's numbers: the scaler's own
+//! taps (which frame pixel each of the window's shows, and its share of a
+//! seam) and phosphor mode's own glass (crt.rs's map and shading, built once
+//! a size as the CPU's), with render.rs's blends on whole 0RGB pixels; so
+//! the picture is the CPU's to the bit. The tint and glow of phosphor mode
+//! stay on the CPU, at the frame's own size.
 //!
 //! The picture goes into [`MacSurface`]'s IOSurfaces, which the window server
 //! is handed as before: the same layer, the same sRGB. `BADTERM_GPU=0` keeps
 //! the CPU's way; `BADTERM_GPU_CHECK=1` draws both and says, in the frame
 //! costs' log (`BADTERM_STATS`), how many pixels differ.
+//!
+//! [`MacSurface`]: super::mac_surface::MacSurface
 
 use std::ops::Range;
 use std::ptr::NonNull;
@@ -34,16 +35,17 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{
-    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
+    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType,
     MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLResourceOptions, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 
-use crate::crt::{self, CrtMode};
-use crate::render::Display;
+use crate::crt::{Crt, CrtMode, Curvature, Scanlines};
+use crate::render::{Display, Scaler};
 
-/// The shader: render.rs's `Renderer::show` and crt.rs's glass, per pixel.
+/// The shader: render.rs's `Renderer::show`, per pixel, from the CPU's own
+/// numbers. A pixel is 0RGB in a uint, as the CPU's are.
 const SHADER: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -52,10 +54,7 @@ using namespace metal;
 struct View {
     uint rx, ry, rw, rh;
     uint nw, nh;
-    uint taps;
-    uint crt;
-    float curve, depth, vignette;
-    uint bezel;
+    uint crt, curved, bezel;
 };
 
 struct Corner {
@@ -69,149 +68,105 @@ vertex Corner corner(uint id [[vertex_id]]) {
     return c;
 }
 
-// A pixel of the frame, 0 to 255 a channel.
-static uint3 pixel(texture2d<float, access::read> t, uint x, uint y) {
-    return uint3(round(t.read(uint2(x, y)).rgb * 255.0));
+// render.rs's mix: w/256 of a, the rest b.
+static uint mixed(uint a, uint b, uint w) {
+    uint rb = ((a & 0xFF00FFu) * w + (b & 0xFF00FFu) * (256u - w)) >> 8;
+    uint g = (((a >> 8) & 0xFFu) * w + ((b >> 8) & 0xFFu) * (256u - w)) & 0xFF00u;
+    return (rb & 0xFF00FFu) | g;
 }
 
-// w/256 of a, the rest b (render.rs's mix).
-static uint3 mixed(uint3 a, uint3 b, uint w) {
-    return (a * w + b * (256 - w)) >> 8;
+// crt.rs's brighten: s/256 of the pixel.
+static uint brighten(uint p, uint s) {
+    return ((((p & 0xFF00FFu) * s) >> 8) & 0xFF00FFu) | ((((p >> 8) & 0xFFu) * s) & 0xFF00u);
 }
 
-// Output pixel d of dst covering src frame pixels: the first it covers, and
-// that one's share of it in 256ths (render.rs's taps).
-static uint2 tap(uint d, uint src, uint dst) {
-    uint start = d * src;
-    uint first = start / dst;
-    uint boundary = (first + 1) * dst;
-    return (d + 1) * src <= boundary ? uint2(first, 256) : uint2(first, (boundary - start) * 256 / src);
-}
-
-// Row sy of the frame at the output's width, at the column tx (Scaler::widen).
-static uint3 wide(texture2d<float, access::read> f, constant View &v, uint2 tx, uint sy) {
-    uint3 a = pixel(f, tx.x, sy);
-    return tx.y == 256 ? a : mixed(a, pixel(f, min(tx.x + 1, v.nw - 1), sy), tx.y);
-}
-
-// Pixel (x, y) of the frame scaled to the picture's size (Scaler::row):
-// magnified, only the seams blended; shrunk, the nearest.
-static uint3 scaled(texture2d<float, access::read> f, constant View &v, uint x, uint y) {
-    if (v.taps == 0) {
-        return pixel(f, x * v.nw / v.rw, y * v.nh / v.rh);
+// render.rs's blend_over: the bezel's 0xAARRGGBB over the pixel.
+static uint over(uint p, uint b) {
+    uint a = b >> 24;
+    if (a == 0u) {
+        return p;
     }
-    uint2 tx = tap(x, v.nw, v.rw);
-    uint2 ty = tap(y, v.nh, v.rh);
-    uint3 a = wide(f, v, tx, ty.x);
-    if (ty.y == 256) {
-        return a;
+    if (a == 255u) {
+        return b & 0xFFFFFFu;
     }
-    return mixed(a, wide(f, v, tx, min(ty.x + 1, v.nh - 1)), ty.y);
+    uint r = (((b >> 16) & 0xFFu) * a + ((p >> 16) & 0xFFu) * (255u - a)) / 255u;
+    uint g = (((b >> 8) & 0xFFu) * a + ((p >> 8) & 0xFFu) * (255u - a)) / 255u;
+    uint bl = ((b & 0xFFu) * a + (p & 0xFFu) * (255u - a)) / 255u;
+    return (r << 16) | (g << 8) | bl;
 }
 
-// Phosphor mode's glass at pixel (x, y) of the picture (crt.rs's Crt::build):
-// where on the scaled picture it shows from (.xy), its brightness in 256ths
-// (.z), and whether it shows at all (.w: not beyond the curved edge).
-static uint4 glass(constant View &v, uint x, uint y) {
-    float dw = float(v.rw), dh = float(v.rh);
-    float scale_y = dh / float(v.nh);
-    float gv = (float(y) + 0.5) / dh * 2.0 - 1.0;
-    float u = (float(x) + 0.5) / dw * 2.0 - 1.0;
-    // Barrel distortion: points move outward more toward the corners.
-    float su = u * (1.0 + v.curve * gv * gv);
-    float sv = gv * (1.0 + v.curve * u * u);
-    float edge = min((1.0 - abs(su)) * dw / 2.0, (1.0 - abs(sv)) * dh / 2.0);
-    if (edge <= 0.0) {
-        return uint4(0);
-    }
-    float fy = clamp((gv + 1.0) / 2.0 * dh, 0.0, dh - 1.0);
-    uint2 from = uint2(x, y);
-    if (v.curve != 0.0) {
-        float fx = clamp((su + 1.0) / 2.0 * dw, 0.0, dw - 1.0);
-        fy = clamp((sv + 1.0) / 2.0 * dh, 0.0, dh - 1.0);
-        from = uint2(uint(fx), uint(fy));
-    }
-    // Brightest mid-row, darkest between rows; dark at the edges, fading out
-    // over the last two pixels.
-    float c = precise::cos(M_PI_F * ((fy + 0.5) / scale_y));
-    float scan = 1.0 - v.depth * (c * c);
-    float vignette = 1.0 - v.vignette * (su * su + sv * sv) / 2.0;
-    float fade = min(edge / 2.0, 1.0);
-    uint shade = uint(clamp(round(scan * vignette * fade * 256.0), 0.0, 256.0));
-    return uint4(from, shade, 1);
+// Row sy of the frame at the picture's width, at a column's tap
+// (Scaler::widen).
+static uint wide(texture2d<uint, access::read> f, uint2 tx, uint sy, uint nw) {
+    uint a = f.read(uint2(tx.x, sy)).r;
+    return tx.y == 256u ? a : mixed(a, f.read(uint2(min(tx.x + 1u, nw - 1u), sy)).r, tx.y);
 }
 
-// A pixel of the window: black, the picture, the bezel over them.
+// Pixel (x, y) of the frame scaled to the picture (Scaler::row): the first
+// frame pixel each column and row shows, and its share of it.
+static uint scaled(texture2d<uint, access::read> f, device const uint2 *xs, device const uint2 *ys,
+                   constant View &v, uint x, uint y) {
+    uint2 tx = xs[x];
+    uint2 ty = ys[y];
+    uint a = wide(f, tx, ty.x, v.nw);
+    return ty.y == 256u ? a : mixed(a, wide(f, tx, min(ty.x + 1u, v.nh - 1u), v.nw), ty.y);
+}
+
+// A pixel of the window: black, the picture, phosphor mode's glass, the
+// bezel over them.
 fragment float4 picture(Corner in [[stage_in]],
-                        texture2d<float, access::read> frame [[texture(0)]],
-                        texture2d<float, access::read> bezel [[texture(1)]],
-                        constant View &v [[buffer(0)]]) {
+                        texture2d<uint, access::read> frame [[texture(0)]],
+                        texture2d<uint, access::read> bezel [[texture(1)]],
+                        texture2d<uint, access::read> shade [[texture(2)]],
+                        texture2d<uint, access::read> map [[texture(3)]],
+                        constant View &v [[buffer(0)]],
+                        device const uint2 *xs [[buffer(1)]],
+                        device const uint2 *ys [[buffer(2)]]) {
     uint2 p = uint2(in.at.xy);
-    uint3 out = uint3(0);
+    uint out = 0u;
     if (p.x >= v.rx && p.y >= v.ry && p.x - v.rx < v.rw && p.y - v.ry < v.rh) {
-        uint x = p.x - v.rx, y = p.y - v.ry;
-        if (v.crt == 0) {
-            out = scaled(frame, v, x, y);
+        uint2 at = p - uint2(v.rx, v.ry);
+        if (v.crt == 0u) {
+            out = scaled(frame, xs, ys, v, at.x, at.y);
         } else {
-            uint4 g = glass(v, x, y);
-            if (g.w != 0) {
-                out = (scaled(frame, v, g.x, g.y) * g.z) >> 8;
+            // On curved glass, where it shows from: none beyond the edge.
+            uint2 from = v.curved != 0u ? map.read(at).rg : at;
+            if (from.x != 0xFFFFu) {
+                out = brighten(scaled(frame, xs, ys, v, from.x, from.y), shade.read(at).r);
             }
         }
     }
-    if (v.bezel != 0) {
-        uint4 b = uint4(round(bezel.read(p) * 255.0));
-        if (b.a == 255) {
-            out = b.rgb;
-        } else if (b.a != 0) {
-            out = (b.rgb * b.a + out * (255 - b.a)) / 255;
-        }
+    if (v.bezel != 0u) {
+        out = over(out, bezel.read(p).r);
     }
-    return float4(float3(out) / 255.0, 1.0);
+    return float4(float((out >> 16) & 0xFFu), float((out >> 8) & 0xFFu), float(out & 0xFFu), 255.0) / 255.0;
 }
 "#;
 
-/// How the frame goes into the window: the shader's `View`, field for field
-/// (all 32 bits wide, so Rust and Metal lay it out alike).
+/// How the frame goes into the window: the shader's `View`, field for field.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct View {
+struct View {
     /// The picture in the window: x, y, width, height.
     rect: [u32; 4],
     /// The frame's size.
     native: [u32; 2],
-    /// 1: magnified, by the scaler's taps; 0: shrunk, to the nearest.
-    taps: u32,
-    /// 1: phosphor mode's glass over it.
+    /// 1: phosphor mode's glass; 1: curved; 1: a bezel over it all.
     crt: u32,
-    /// The glass's bulge, the scanlines' depth, how dark its edges get.
-    curve: f32,
-    depth: f32,
-    vignette: f32,
-    /// 1: the bezel over it all.
+    curved: u32,
     bezel: u32,
 }
 
-impl View {
-    /// The frame (`native`: its width and height) shown at `rect` of the
-    /// window, as `display` says; with a bezel over it, or not.
-    pub fn new(rect: (usize, usize, usize, usize), native: (usize, usize), display: &Display, bezel: bool) -> View {
-        let (x, y, w, h) = rect;
-        let crt_on = display.crt != CrtMode::Off;
-        View {
-            rect: [x, y, w, h].map(|v| v as u32),
-            native: [native.0 as u32, native.1 as u32],
-            taps: u32::from(w >= native.0 && h >= native.1),
-            crt: u32::from(crt_on),
-            curve: if crt_on { display.curvature.amount() as f32 } else { 0.0 },
-            depth: if crt_on { crt::scan_depth(display.scanlines.depth(), native.1, h) as f32 } else { 0.0 },
-            vignette: crt::VIGNETTE as f32,
-            bezel: u32::from(bezel),
-        }
-    }
-}
-
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
+type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+
+/// The frame's and the picture's sizes: (frame w, h, picture w, h).
+type Sizes = (usize, usize, usize, usize);
+
+/// What a texture of phosphor mode's glass was built for: the frame's size,
+/// the picture's, and the settings.
+#[derive(Clone, Copy, PartialEq)]
+struct GlassFor((usize, usize), (usize, usize), Scanlines, Curvature);
 
 pub struct Gpu {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -221,6 +176,14 @@ pub struct Gpu {
     frame: Option<(Texture, (usize, usize))>,
     /// The bezel at the window's size: its texture, its number and size.
     bezel: Option<(Texture, u64, (usize, usize))>,
+    /// The scaler's taps for each column and row of the picture, as the
+    /// shader reads them, and the frame's and picture's sizes they are for.
+    scaler: Scaler,
+    taps: Option<(Sizes, Buffer, Buffer)>,
+    /// Phosphor mode's glass, built as the CPU's is: its shading, and on
+    /// curved glass where each pixel shows from.
+    crt: Crt,
+    glass: Option<(GlassFor, Texture, Option<Texture>)>,
     /// A texture of each IOSurface drawn into, by its address (the texture
     /// keeps the surface, so the address is not another's while it is here).
     targets: Vec<(usize, Texture)>,
@@ -236,6 +199,24 @@ fn wanted() -> bool {
 pub fn checking() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("BADTERM_GPU_CHECK").is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// One frame for the GPU to draw: the frame (`native`: its width and
+/// height), of which the rows `dirty` are new, shown at `rect` of the window
+/// as `display` says, with the bezel and its number over it.
+pub struct Picture<'a> {
+    pub frame: &'a [u32],
+    pub native: (usize, usize),
+    pub dirty: &'a [Range<usize>],
+    pub rect: (usize, usize, usize, usize),
+    pub display: &'a Display,
+    pub bezel: Option<(&'a [u32], u64)>,
+}
+
+/// What a frame on the GPU cost: going up, and the GPU's own time.
+pub struct Cost {
+    pub upload: Duration,
+    pub gpu: Duration,
 }
 
 impl Gpu {
@@ -260,12 +241,8 @@ impl Gpu {
     pub fn new() -> anyhow::Result<Gpu> {
         let device = MTLCreateSystemDefaultDevice().ok_or_else(|| anyhow!("no Metal device"))?;
         let queue = device.newCommandQueue().ok_or_else(|| anyhow!("no command queue"))?;
-        let options = MTLCompileOptions::new();
-        // IEEE arithmetic, as the CPU's (setMathMode is macOS 15's).
-        #[allow(deprecated)]
-        options.setFastMathEnabled(false);
         let library = device
-            .newLibraryWithSource_options_error(&NSString::from_str(SHADER), Some(&options))
+            .newLibraryWithSource_options_error(&NSString::from_str(SHADER), Some(&MTLCompileOptions::new()))
             .map_err(|e| anyhow!("the shader: {}", e.localizedDescription()))?;
         let function = |name: &str| {
             library.newFunctionWithName(&NSString::from_str(name)).ok_or_else(|| anyhow!("no {name} in the shader"))
@@ -279,27 +256,52 @@ impl Gpu {
         let pipeline = device
             .newRenderPipelineStateWithDescriptor_error(&described)
             .map_err(|e| anyhow!("the pipeline: {}", e.localizedDescription()))?;
-        Ok(Gpu { device, queue, pipeline, frame: None, bezel: None, targets: Vec::new() })
+        Ok(Gpu {
+            device,
+            queue,
+            pipeline,
+            frame: None,
+            bezel: None,
+            scaler: Scaler::default(),
+            taps: None,
+            crt: Crt::default(),
+            glass: None,
+            targets: Vec::new(),
+        })
     }
 
-    /// Textures the CPU writes or reads: shared on Apple silicon.
+    /// Textures the CPU writes: shared on Apple silicon.
     fn storage(&self) -> MTLStorageMode {
         if self.device.hasUnifiedMemory() { MTLStorageMode::Shared } else { MTLStorageMode::Managed }
     }
 
-    fn texture(&self, (w, h): (usize, usize), usage: MTLTextureUsage) -> anyhow::Result<Texture> {
+    fn texture(
+        &self,
+        format: MTLPixelFormat,
+        (w, h): (usize, usize),
+        usage: MTLTextureUsage,
+    ) -> anyhow::Result<Texture> {
         // SAFETY: a 2D texture of a size Metal checks.
         let described = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                MTLPixelFormat::BGRA8Unorm,
-                w,
-                h,
-                false,
-            )
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(format, w, h, false)
         };
         described.setUsage(usage);
         described.setStorageMode(self.storage());
         self.device.newTextureWithDescriptor(&described).ok_or_else(|| anyhow!("no texture of {w} x {h}"))
+    }
+
+    /// A buffer the shader reads, of `items`.
+    fn buffer<T: Copy>(&self, items: &[T]) -> anyhow::Result<Buffer> {
+        let length = size_of_val(items).max(1);
+        // SAFETY: `items` is `length` bytes (an empty one is never read).
+        unsafe {
+            self.device.newBufferWithBytes_length_options(
+                NonNull::from(items).cast(),
+                length,
+                MTLResourceOptions::StorageModeShared,
+            )
+        }
+        .ok_or_else(|| anyhow!("no buffer of {length} bytes"))
     }
 
     /// The texture over an IOSurface, to draw into.
@@ -334,43 +336,73 @@ impl Gpu {
     }
 
     /// Draw the window's picture into `target` (an IOSurface of the window's
-    /// size) from `frame` (`native`: its width and height), of which the rows
-    /// `dirty` are new, as `view` says; the bezel, with its number, over it.
-    /// Done when it returns: the surface can be shown. Returns how long the
-    /// frame took to go up.
-    pub fn draw(
-        &mut self,
-        target: &IOSurfaceRef,
-        frame: &[u32],
-        native: (usize, usize),
-        dirty: &[Range<usize>],
-        view: &View,
-        bezel: Option<(&[u32], u64)>,
-    ) -> anyhow::Result<Duration> {
-        let (nw, nh) = native;
-        if frame.len() < nw * nh || nw == 0 || nh == 0 {
-            bail!("a frame of {} pixels for {nw} x {nh}", frame.len());
+    /// size): done when it returns, so the surface can be shown.
+    pub fn draw(&mut self, target: &IOSurfaceRef, picture: &Picture) -> anyhow::Result<Cost> {
+        // What Metal hands back for the frame's length is let go with it.
+        objc2::rc::autoreleasepool(|_| self.draw_in_pool(target, picture))
+    }
+
+    fn draw_in_pool(&mut self, target: &IOSurfaceRef, p: &Picture) -> anyhow::Result<Cost> {
+        let (nw, nh) = p.native;
+        let (_, _, dw, dh) = p.rect;
+        if p.frame.len() < nw * nh || nw == 0 || nh == 0 || dw == 0 || dh == 0 {
+            bail!("a frame of {} pixels for {nw} x {nh}, shown at {dw} x {dh}", p.frame.len());
         }
         let going_up = Instant::now();
-        // A new size starts the frame's texture again, all of it new.
+        // The frame: a new size starts its texture again, all of it new.
         let whole = 0..nh;
         let rows = match &self.frame {
-            Some((_, size)) if *size == native => dirty,
+            Some((_, size)) if *size == p.native => p.dirty,
             _ => {
-                self.frame = Some((self.texture(native, MTLTextureUsage::ShaderRead)?, native));
+                self.frame =
+                    Some((self.texture(MTLPixelFormat::R32Uint, p.native, MTLTextureUsage::ShaderRead)?, p.native));
                 std::slice::from_ref(&whole)
             }
         };
-        let Some((texture, _)) = &self.frame else { bail!("no frame texture") };
-        for r in rows.iter().filter(|r| r.start < r.end.min(nh)) {
-            let r = r.start..r.end.min(nh);
-            upload(texture, &frame[r.start * nw..r.end * nw], (0, r.start), (nw, r.len()));
+        let Some((frame, _)) = &self.frame else { bail!("no frame texture") };
+        for r in rows.iter().map(|r| r.start..r.end.min(nh)).filter(|r| !r.is_empty()) {
+            upload(frame, &p.frame[r.start * nw..r.end * nw], (0, r.start), (nw, r.len()));
         }
+        // The scaler's taps, for a new size.
+        let sizes = (nw, nh, dw, dh);
+        if self.taps.as_ref().is_none_or(|(s, _, _)| *s != sizes) {
+            self.scaler.set(nw, nh, dw, dh);
+            let pair = |taps: &[(usize, u32)]| taps.iter().map(|&(at, share)| [at as u32, share]).collect::<Vec<_>>();
+            let (xs, ys) = (self.buffer(&pair(self.scaler.columns()))?, self.buffer(&pair(self.scaler.rows()))?);
+            self.taps = Some((sizes, xs, ys));
+        }
+        // Phosphor mode's glass, for a new size or setting.
+        let crt = p.display.crt != CrtMode::Off;
+        let glass_for = GlassFor(p.native, (dw, dh), p.display.scanlines, p.display.curvature);
+        if crt && self.glass.as_ref().is_none_or(|(g, _, _)| *g != glass_for) {
+            self.glass = None;
+            let (map, shade) = self.crt.glass(p.display, nw, nh, (dw, dh));
+            let shade: Vec<u16> = shade.to_vec();
+            // Where each pixel shows from, as (x, y): none beyond the edge.
+            let map: Vec<[u16; 2]> = map
+                .iter()
+                .map(
+                    |&m| if m == u32::MAX { [0xFFFF; 2] } else { [(m as usize % dw) as u16, (m as usize / dw) as u16] },
+                )
+                .collect();
+            let shading = self.texture(MTLPixelFormat::R16Uint, (dw, dh), MTLTextureUsage::ShaderRead)?;
+            upload(&shading, &shade, (0, 0), (dw, dh));
+            let mapping = match map.is_empty() {
+                true => None,
+                false => {
+                    let t = self.texture(MTLPixelFormat::RG16Uint, (dw, dh), MTLTextureUsage::ShaderRead)?;
+                    upload(&t, &map, (0, 0), (dw, dh));
+                    Some(t)
+                }
+            };
+            self.glass = Some((glass_for, shading, mapping));
+        }
+        // The bezel, for a new one.
         let size = (target.width(), target.height());
-        let bezel_texture = match bezel {
+        let bezel = match p.bezel {
             Some((pixels, number)) if pixels.len() >= size.0 * size.1 => {
                 if self.bezel.as_ref().is_none_or(|(_, n, s)| *n != number || *s != size) {
-                    let t = self.texture(size, MTLTextureUsage::ShaderRead)?;
+                    let t = self.texture(MTLPixelFormat::R32Uint, size, MTLTextureUsage::ShaderRead)?;
                     upload(&t, &pixels[..size.0 * size.1], (0, 0), size);
                     self.bezel = Some((t, number, size));
                 }
@@ -378,9 +410,17 @@ impl Gpu {
             }
             _ => None,
         };
-        let uploaded = going_up.elapsed();
+        let upload_took = going_up.elapsed();
         let target = self.target(target)?;
-        let Some((texture, _)) = &self.frame else { bail!("no frame texture") };
+        let (Some((frame, _)), Some((_, xs, ys))) = (&self.frame, &self.taps) else { bail!("nothing to draw from") };
+        let glass = self.glass.as_ref().filter(|_| crt);
+        let view = View {
+            rect: [p.rect.0, p.rect.1, dw, dh].map(|v| v as u32),
+            native: [nw as u32, nh as u32],
+            crt: u32::from(crt),
+            curved: u32::from(glass.is_some_and(|(_, _, m)| m.is_some())),
+            bezel: u32::from(bezel.is_some()),
+        };
         let pass = MTLRenderPassDescriptor::new();
         // SAFETY: attachment 0 is within the descriptor's array.
         let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
@@ -391,42 +431,48 @@ impl Gpu {
         let commands = self.queue.commandBuffer().ok_or_else(|| anyhow!("no command buffer"))?;
         let encoder = commands.renderCommandEncoderWithDescriptor(&pass).ok_or_else(|| anyhow!("no render encoder"))?;
         encoder.setRenderPipelineState(&self.pipeline);
-        let view = *view;
-        // SAFETY: the textures are the shader's two, of its type; the bytes
-        // are its View's, copied by Metal as the command is encoded.
+        // SAFETY: the textures and buffers are the shader's, of its types (a
+        // texture it does not read stands in for one there is none of); the
+        // View's bytes are copied by Metal as the command is encoded.
         unsafe {
-            encoder.setFragmentTexture_atIndex(Some(texture), 0);
-            encoder.setFragmentTexture_atIndex(Some(bezel_texture.as_ref().unwrap_or(texture)), 1);
+            encoder.setFragmentTexture_atIndex(Some(frame), 0);
+            encoder.setFragmentTexture_atIndex(Some(bezel.as_ref().unwrap_or(frame)), 1);
+            encoder.setFragmentTexture_atIndex(Some(glass.map_or(frame, |(_, s, _)| s)), 2);
+            encoder.setFragmentTexture_atIndex(Some(glass.and_then(|(_, _, m)| m.as_ref()).unwrap_or(frame)), 3);
             encoder.setFragmentBytes_length_atIndex(NonNull::from(&view).cast(), size_of::<View>(), 0);
+            encoder.setFragmentBuffer_offset_atIndex(Some(xs), 0, 1);
+            encoder.setFragmentBuffer_offset_atIndex(Some(ys), 0, 2);
             encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
         }
         encoder.endEncoding();
         commands.commit();
         // Drawn before it is shown, and before the frame's texture is
-        // written again: a fraction of a millisecond.
+        // written again.
         commands.waitUntilCompleted();
         if commands.status() == MTLCommandBufferStatus::Error {
             let why = commands.error().map(|e| e.localizedDescription().to_string()).unwrap_or_default();
             bail!("the GPU's frame failed: {why}");
         }
-        Ok(uploaded)
+        let gpu = Duration::from_secs_f64((commands.GPUEndTime() - commands.GPUStartTime()).max(0.0));
+        Ok(Cost { upload: upload_took, gpu })
     }
 }
 
 /// Write `pixels` (rows of `size.0`) into `texture` at `at`.
-fn upload(texture: &ProtocolObject<dyn MTLTexture>, pixels: &[u32], at: (usize, usize), size: (usize, usize)) {
+fn upload<T: Copy>(texture: &ProtocolObject<dyn MTLTexture>, pixels: &[T], at: (usize, usize), size: (usize, usize)) {
     let region = MTLRegion {
         origin: MTLOrigin { x: at.0, y: at.1, z: 0 },
         size: MTLSize { width: size.0, height: size.1, depth: 1 },
     };
-    // SAFETY: `pixels` holds the region's rows, `size.0` pixels of 4 bytes
-    // each; the GPU is done with the texture (each frame is waited for).
+    // SAFETY: `pixels` holds the region's rows, `size.0` of them a row, each
+    // of the texture's format's size; the GPU is done with the texture (each
+    // frame is waited for).
     unsafe {
         texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
             region,
             0,
             NonNull::from(pixels).cast(),
-            size.0 * size_of::<u32>(),
+            size.0 * size_of::<T>(),
         );
     }
 }
@@ -469,32 +515,32 @@ pub fn compare(surface: &IOSurfaceRef, want: &[u32]) -> anyhow::Result<(usize, u
 mod tests {
     use super::*;
     use crate::app::mac_surface;
-    use crate::crt::{Curvature, Glow, Scanlines};
+    use crate::crt::Glow;
     use crate::render::{Font, Frame, Renderer, Scaling};
     use badterm_core::screen::{Cell, Color};
 
-    /// The window's picture (`size`) drawn by the GPU into an IOSurface,
-    /// read back.
+    /// The window's picture (`size`) drawn by the GPU into an IOSurface from
+    /// all of `r`'s frame, read back.
     fn by_gpu(
         gpu: &mut Gpu,
         r: &Renderer,
         display: &Display,
-        view: &View,
+        rect: (usize, usize, usize, usize),
         size: (usize, usize),
         bezel: Option<&[u32]>,
     ) -> Vec<u32> {
         let surface = mac_surface::test_surface(size.0, size.1).expect("an IOSurface");
         let native = (r.native_width(), r.native_height());
-        gpu.frame = None;
-        gpu.draw(
-            &surface,
-            r.gpu_frame(display),
+        let all = 0..native.1;
+        let picture = Picture {
+            frame: r.gpu_frame(display),
             native,
-            std::slice::from_ref(&(0..native.1)),
-            view,
-            bezel.map(|b| (b, 1)),
-        )
-        .expect("drawn on the GPU");
+            dirty: std::slice::from_ref(&all),
+            rect,
+            display,
+            bezel: bezel.map(|b| (b, size.0 as u64)),
+        };
+        gpu.draw(&surface, &picture).expect("drawn on the GPU");
         let mut out = vec![0u32; size.0 * size.1];
         // SAFETY: as in `compare`.
         unsafe {
@@ -536,10 +582,9 @@ mod tests {
         })
     }
 
-    /// The GPU draws the CPU's picture: the same to the bit with phosphor
-    /// mode off, at any size and shape, whole-number or not, grown or shrunk,
-    /// under a bezel; on the CRT's glass, flat, within a 256th; curved, a
-    /// neighbour's pixel now and then.
+    /// The GPU draws the CPU's picture, to the bit: at any size and shape,
+    /// whole-number or not, grown or shrunk, under a bezel, and on phosphor
+    /// mode's glass, flat and curved.
     #[test]
     fn the_gpu_draws_the_cpus_picture() {
         if MTLCreateSystemDefaultDevice().is_none() {
@@ -548,6 +593,8 @@ mod tests {
         let mut gpu = Gpu::new().expect("the shader and its pipeline");
         let plain = Display::default();
         let fill = Display { scaling: Scaling::Fill, ..plain };
+        let crt =
+            |crt, curvature, glow, scanlines| Display { crt, curvature, glow, scanlines, pixel_aspect: 1.2, ..fill };
         let cases: Vec<(&str, (usize, usize), Display)> = vec![
             ("whole numbers", (1920, 1250), plain),
             ("4.5 x 5.4, the owner's shape", (2880, 1872), Display { pixel_aspect: 1.2, ..fill }),
@@ -555,15 +602,22 @@ mod tests {
             ("stretched", (3001, 1999), Display { scaling: Scaling::Stretch, ..plain }),
             ("shrunk", (500, 300), fill),
             ("1x", (640, 400), plain),
+            ("flat glass", (2880, 1872), crt(CrtMode::Color, Curvature::Off, Glow::Light, Scanlines::Medium)),
+            ("curved glass", (2880, 1872), crt(CrtMode::Color, Curvature::Slight, Glow::Medium, Scanlines::Strong)),
+            (
+                "amber, strongly curved",
+                (2001, 1500),
+                crt(CrtMode::Amber, Curvature::Strong, Glow::Off, Scanlines::Light),
+            ),
+            ("green, shrunk", (500, 300), crt(CrtMode::Green, Curvature::Medium, Glow::Strong, Scanlines::Strong)),
         ];
         let mut r = busy_renderer();
-        let native = (r.native_width(), r.native_height());
         for (what, (w, h), display) in &cases {
             let shown = r.show(*w, *h, (0, 0, *w, *h), display, None);
             let want: Vec<u32> = r.picture().iter().map(|p| p & 0xFF_FFFF).collect();
             let s = r.show_by_gpu(*w, *h, (0, 0, *w, *h), display, None);
             assert_eq!(s.rect, shown.rect, "{what}: the same place");
-            let got = by_gpu(&mut gpu, &r, display, &View::new(s.rect, native, display, false), (*w, *h), None);
+            let got = by_gpu(&mut gpu, &r, display, s.rect, (*w, *h), None);
             assert_eq!(differ(&got, &want), (0, 0), "{what}");
         }
         // A bezel's colors and its see-through edge, over the picture.
@@ -585,26 +639,7 @@ mod tests {
         r.show(w, h, area, &fill, Some((&bezel, 7)));
         let want: Vec<u32> = r.picture().iter().map(|p| p & 0xFF_FFFF).collect();
         let s = r.show_by_gpu(w, h, area, &fill, Some(7));
-        let got = by_gpu(&mut gpu, &r, &fill, &View::new(s.rect, native, &fill, true), (w, h), Some(&bezel));
+        let got = by_gpu(&mut gpu, &r, &fill, s.rect, (w, h), Some(&bezel));
         assert_eq!(differ(&got, &want), (0, 0), "with a bezel");
-        // Phosphor mode: flat glass and curved, color and amber.
-        for (crt, curvature, glow, scanlines) in [
-            (CrtMode::Color, Curvature::Off, Glow::Light, Scanlines::Medium),
-            (CrtMode::Color, Curvature::Slight, Glow::Medium, Scanlines::Strong),
-            (CrtMode::Amber, Curvature::Strong, Glow::Off, Scanlines::Light),
-        ] {
-            let display = Display { crt, curvature, glow, scanlines, pixel_aspect: 1.2, ..fill };
-            let (w, h) = (2880, 1872);
-            r.show(w, h, (0, 0, w, h), &display, None);
-            let want: Vec<u32> = r.picture().iter().map(|p| p & 0xFF_FFFF).collect();
-            let s = r.show_by_gpu(w, h, (0, 0, w, h), &display, None);
-            let got = by_gpu(&mut gpu, &r, &display, &View::new(s.rect, native, &display, false), (w, h), None);
-            let (n, worst) = differ(&got, &want);
-            eprintln!("{crt:?} {curvature:?}: {n} of {} pixels differ, by {worst} at most", w * h);
-            assert!(n * 1000 <= w * h, "{crt:?} {curvature:?}: {n} pixels differ");
-            if curvature == Curvature::Off {
-                assert!(worst <= 1, "{crt:?}: by {worst}");
-            }
-        }
     }
 }

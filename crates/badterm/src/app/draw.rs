@@ -441,11 +441,17 @@ impl App {
                 return log::error!("resizing surface: {e}");
             }
             let native = (self.renderer.native_width(), self.renderer.native_height());
-            let view = mac_metal::View::new(shown.rect, native, &display, bezel.is_some());
-            let frame = self.renderer.gpu_frame(&display);
-            let (mut uploaded, mut check) = (std::time::Duration::ZERO, None);
+            let picture = mac_metal::Picture {
+                frame: self.renderer.gpu_frame(&display),
+                native,
+                dirty: &shown.dirty,
+                rect: shown.rect,
+                display: &display,
+                bezel,
+            };
+            let (mut cost, mut check) = (None, None);
             let result = gfx.surface.show_whole(|target| {
-                uploaded = gpu.draw(target, frame, native, &shown.dirty, &view, bezel)?;
+                cost = Some(gpu.draw(target, &picture)?);
                 if let Some(want) = &want {
                     check = Some(mac_metal::compare(target, want)?);
                 }
@@ -460,8 +466,9 @@ impl App {
                 }
             }
             let rows = shown.dirty.iter().map(|r| r.len()).sum();
-            let present = presenting.elapsed().saturating_sub(uploaded);
-            crate::stats::frame(drawn, uploaded, present, (rows, native.1), (ww, wh));
+            let (upload, on_gpu) = cost.map_or(Default::default(), |c| (c.upload, c.gpu));
+            crate::stats::gpu(on_gpu);
+            crate::stats::frame(drawn, upload, presenting.elapsed().saturating_sub(upload), (rows, native.1), (ww, wh));
             if let Some((differ, worst)) = check {
                 crate::stats::checked(differ, worst, ww * wh);
             }

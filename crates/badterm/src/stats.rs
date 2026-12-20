@@ -17,6 +17,8 @@ struct Tally {
     /// The GPU's pictures against the CPU's: pixels that differ, of how
     /// many, and the most a channel did.
     checked: Option<(u64, u64, u32)>,
+    /// The GPU's own time a frame (macOS): in all, and the worst.
+    gpu: Option<(Duration, Duration)>,
 }
 
 static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
@@ -39,6 +41,15 @@ pub fn frame(draw: Duration, copy: Duration, present: Duration, rows: (usize, us
         t.rows.0 += rows.0 as u64;
         t.rows.1 += rows.1 as u64;
         t.size = size;
+    });
+}
+
+/// The GPU's own time for a frame it drew (macOS): before [`frame`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn gpu(d: Duration) {
+    note(|t| {
+        let g = t.gpu.get_or_insert((Duration::ZERO, Duration::ZERO));
+        (g.0, g.1) = (g.0 + d, g.1.max(d));
     });
 }
 
@@ -70,8 +81,10 @@ fn note(f: impl FnOnce(&mut Tally)) {
         let n = t.frames.max(1);
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
         let [d, c, p] = t.parts;
+        let gpu =
+            t.gpu.map_or(String::new(), |(all, worst)| format!("; GPU {:.2}/{:.2} ms", ms(all) / n as f64, ms(worst)));
         log::info!(
-            "stats: {} frames + {} unchanged in {:.2}s at {}x{}; draw {:.2}/{:.2} ms, copy {:.2}/{:.2} ms, present {:.2}/{:.2} ms (mean/worst); rows copied {:.0}%",
+            "stats: {} frames + {} unchanged in {:.2}s at {}x{}; draw {:.2}/{:.2} ms, copy {:.2}/{:.2} ms, present {:.2}/{:.2} ms (mean/worst); rows copied {:.0}%{gpu}",
             t.frames,
             t.skipped,
             now.duration_since(since).as_secs_f64(),

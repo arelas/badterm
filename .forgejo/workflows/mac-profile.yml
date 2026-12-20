@@ -36,6 +36,7 @@ jobs:
           curvature = "slight"'
           $P "$B" "maximized, CRT off, drawn by the CPU as in 1.2.2" 1440 900 1 "" "BADTERM_GPU=0"
           $P "$B" "maximized, CRT off, the GPU's pictures checked against the CPU's" 1440 900 1 "" "BADTERM_GPU_CHECK=1"
+          $P "$B" "maximized, CRT flat, checked" 1440 900 1 'crt = "color"' "BADTERM_GPU_CHECK=1"
           $P "$B" "maximized, CRT curved, checked" 1440 900 1 'crt = "color"
           curvature = "slight"' "BADTERM_GPU_CHECK=1"
       - name: The GPU's picture against the CPU's (cargo test)

@@ -238,11 +238,7 @@ impl Crt {
         dirty: &[Range<usize>],
     ) {
         let (dw, dh) = size;
-        let key = (nw, nh, dw, dh, display.scanlines as usize * 8 + display.curvature as usize);
-        if key != self.key {
-            self.build(nh, dw, dh, display.scanlines.depth(), display.curvature.amount());
-            self.key = key;
-        }
+        self.ready(display, nw, nh, size);
         if !self.curved() {
             self.flat = Vec::new();
             return;
@@ -256,6 +252,27 @@ impl Crt {
                 scaler.row(lit, nw, y, &mut wide, row);
             }
         });
+    }
+
+    /// Build the glass for a picture `size` (w, h) of a frame `nw` x `nh`,
+    /// unless it is built.
+    fn ready(&mut self, display: &Display, nw: usize, nh: usize, size: (usize, usize)) {
+        let key = (nw, nh, size.0, size.1, display.scanlines as usize * 8 + display.curvature as usize);
+        if key != self.key {
+            self.build(nh, size.0, size.1, display.scanlines.depth(), display.curvature.amount());
+            self.key = key;
+        }
+    }
+
+    /// The glass for a picture `size` (w, h) of a frame `nw` x `nh`, for a
+    /// GPU to draw it with: for each of the picture's pixels, the pixel of
+    /// the scaled picture it shows (`u32::MAX` for none; empty on flat glass,
+    /// where each shows itself), and how bright, in 256ths. Built once for a
+    /// size and setting.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn glass(&mut self, display: &Display, nw: usize, nh: usize, size: (usize, usize)) -> (&[u32], &[u16]) {
+        self.ready(display, nw, nh, size);
+        (&self.map, &self.shade)
     }
 
     /// Row `y` of the picture as the glass shows it. Flat glass shades the
