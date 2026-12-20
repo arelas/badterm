@@ -380,8 +380,8 @@ pub struct Shown {
 pub struct ByGpu {
     /// Where the picture is in the window: (x, y, w, h).
     pub rect: (usize, usize, usize, usize),
-    /// The rows of [`Renderer::gpu_frame`] that differ from the last time
-    /// (all of them for a new layout), in order.
+    /// The rows of the frame that differ from the last time (all of them
+    /// for a new layout), in order.
     pub dirty: Vec<Range<usize>>,
     /// Whether the window looks any different: new rows, or a new size or
     /// setting, which draws it again whole.
@@ -726,11 +726,10 @@ impl Renderer {
         &self.picture
     }
 
-    /// [`Renderer::show`] for a GPU that scales the frame into the window
-    /// itself, as the web build's does: nothing is drawn at the window's size
-    /// here. The frame is readied at its own size ([`Renderer::gpu_frame`]:
-    /// with phosphor mode on, tinted and glowing) and the picture placed;
-    /// what is new is said. `bezel` is the number of the bezel's pixels.
+    /// [`Renderer::show`] for a GPU that draws the window's picture itself
+    /// from the frame ([`Renderer::pixels`]), as the web build's does: here
+    /// the picture is only placed, and the rows of the frame that are new
+    /// said. `bezel` is the number of the bezel's pixels.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn show_by_gpu(
         &mut self,
@@ -750,21 +749,7 @@ impl Renderer {
         }
         self.shown_for = Some(layout);
         self.shown.clone_from(&self.native);
-        let dirty = if display.crt == CrtMode::Off {
-            dirty
-        } else {
-            // The light of a row falls on its neighbours.
-            self.crt.light(display, &self.native, nw, nh, &dirty);
-            grow(&dirty, crate::crt::spread(display.glow), nh)
-        };
         ByGpu { rect, dirty, changed: true }
-    }
-
-    /// The frame a GPU scales into the window ([`Renderer::show_by_gpu`]),
-    /// `native_width()` x `native_height()`: with phosphor mode on, its light.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn gpu_frame(&self, display: &Display) -> &[u32] {
-        if display.crt == CrtMode::Off { &self.native } else { self.crt.lit() }
     }
 }
 
@@ -2147,10 +2132,10 @@ mod tests {
         assert_eq!(partial, 5 * 7, "one cell is a small part of the window");
     }
 
-    /// For a GPU that scales the frame itself (macOS): it is given the frame
-    /// the CPU's own way would scale (in phosphor mode, the light), and the
-    /// rows said to be new are all it lacks; nothing new, nothing is said; a
-    /// new size, or the CPU's way in between, gives it all again.
+    /// For a GPU that draws the picture itself (macOS): it is given the frame
+    /// the CPU's own way draws from, and the rows said to be new are all it
+    /// lacks; nothing new, nothing is said; a new size, or the CPU's way in
+    /// between, gives it all again. In every look, phosphor mode's too.
     #[test]
     fn a_gpu_is_given_the_frame_and_all_that_is_new_in_it() {
         let mut rng = Show(11);
@@ -2179,9 +2164,8 @@ mod tests {
                     let shown = cpu.show(w, h, (0, 0, w, h), &display, None);
                     let what = format!("{crt:?} {glow:?} step {step}");
                     assert_eq!(s.rect, shown.rect, "{what}: the same place");
-                    let given = r.gpu_frame(&display);
-                    let want = if crt == CrtMode::Off { &cpu.native[..] } else { cpu.crt.lit() };
-                    assert!(given == want, "{what}: the frame the CPU would scale");
+                    let given = r.pixels();
+                    assert!(given == &cpu.native[..], "{what}: the frame the CPU draws from");
                     let nw = r.native_width();
                     if step == 0 {
                         let all: Vec<Range<usize>> = once(0..r.native_height()).collect();

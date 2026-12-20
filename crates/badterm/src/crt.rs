@@ -25,6 +25,13 @@ pub(crate) fn tint(mode: CrtMode) -> Option<(u32, u32, u32)> {
     }
 }
 
+/// A monochrome monitor's colors by brightness (0 to 255, as [`luma`]
+/// measures it), for a GPU to tint with; none for a color one.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn phosphor_colors(mode: CrtMode) -> Option<[u32; 256]> {
+    tint(mode).map(phosphor)
+}
+
 /// How dark the edges get.
 pub(crate) const VIGNETTE: f64 = 0.2;
 /// How strong the scanlines are: the darkest point between them.

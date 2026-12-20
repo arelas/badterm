@@ -1,6 +1,6 @@
 //! The window's picture drawn by the GPU on macOS, as the web build draws its
 //! canvas: the renderer's frame goes up at its own size (only the rows that
-//! changed), and one fragment shader scales it into the window.
+//! changed), and the GPU makes the window's picture of it.
 //!
 //! Scaling on the CPU ([`crate::render::Renderer::show`]) is a pass over every
 //! pixel of the window that changed, and a copy of them into the window's
@@ -11,17 +11,20 @@
 //! frames a second; the owner saw 130%. The web build, which scales on the
 //! GPU, costs him 23 to 35%.
 //!
-//! The shader is the CPU's arithmetic on the CPU's numbers: the scaler's own
-//! taps (which frame pixel each of the window's shows, and its share of a
-//! seam) and phosphor mode's own glass (crt.rs's map and shading, built once
-//! a size as the CPU's), with render.rs's blends on whole 0RGB pixels; so
-//! the picture is the CPU's to the bit. The tint and glow of phosphor mode
-//! stay on the CPU, at the frame's own size.
+//! The shaders are the CPU's arithmetic on the CPU's numbers: the scaler's
+//! own taps (which frame pixel each of the window's shows, and its share of a
+//! seam), phosphor mode's own glass (crt.rs's map and shading, built once a
+//! size as the CPU's), its tint table, and render.rs's and crt.rs's blends,
+//! blurs and glow on whole 0RGB pixels; so the picture is the CPU's to the
+//! bit.
 //!
 //! The picture goes into [`MacSurface`]'s IOSurfaces, which the window server
-//! is handed as before: the same layer, the same sRGB. `BADTERM_GPU=0` keeps
-//! the CPU's way; `BADTERM_GPU_CHECK=1` draws both and says, in the frame
-//! costs' log (`BADTERM_STATS`), how many pixels differ.
+//! is handed as before: the same layer, the same sRGB. A surface is handed
+//! over once the GPU has its commands (as Core Animation asks of a Metal
+//! layer that presents with its transactions); the GPU is done with a frame
+//! before the next one's textures are written. `BADTERM_GPU=0` keeps the
+//! CPU's way; `BADTERM_GPU_CHECK=1` draws both and says, in the frame costs'
+//! log (`BADTERM_STATS`), how many pixels differ.
 //!
 //! [`MacSurface`]: super::mac_surface::MacSurface
 
@@ -35,17 +38,18 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType,
-    MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
+    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin,
+    MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSize, MTLStorageMode, MTLStoreAction,
+    MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 
-use crate::crt::{Crt, CrtMode, Curvature, Scanlines};
+use crate::crt::{self, Crt, CrtMode, Curvature, Glow, Scanlines};
 use crate::render::{Display, Scaler};
 
-/// The shader: render.rs's `Renderer::show`, per pixel, from the CPU's own
-/// numbers. A pixel is 0RGB in a uint, as the CPU's are.
+/// The shaders: render.rs's `Renderer::show` and crt.rs's light, per pixel,
+/// from the CPU's own numbers. A pixel is 0RGB in a uint, as the CPU's are.
 const SHADER: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -141,6 +145,80 @@ fragment float4 picture(Corner in [[stage_in]],
     }
     return float4(float((out >> 16) & 0xFFu), float((out >> 8) & 0xFFu), float(out & 0xFFu), 255.0) / 255.0;
 }
+
+// crt.rs's mean5: the average of five pixels, exactly.
+static uint fifth(uint n) {
+    return (n * 52429u) >> 18;
+}
+
+static uint mean5(uint a, uint b, uint c, uint d, uint e) {
+    uint rb = (a & 0xFF00FFu) + (b & 0xFF00FFu) + (c & 0xFF00FFu) + (d & 0xFF00FFu) + (e & 0xFF00FFu);
+    uint g = ((a >> 8) & 0xFFu) + ((b >> 8) & 0xFFu) + ((c >> 8) & 0xFFu) + ((d >> 8) & 0xFFu) + ((e >> 8) & 0xFFu);
+    return (fifth(rb >> 16) << 16) | (fifth(g) << 8) | fifth(rb & 0xFFFFu);
+}
+
+// Phosphor mode's light (crt.rs's Crt::light), at the frame's own size: a
+// monochrome monitor's colors by brightness; box blurs of radius 2 across
+// and down, the end pixels repeating; what the blur has beyond each pixel,
+// added.
+kernel void tint(texture2d<uint, access::read> frame [[texture(0)]],
+                 texture2d<uint, access::write> plain [[texture(1)]],
+                 constant uint *colors [[buffer(0)]],
+                 uint2 at [[thread_position_in_grid]]) {
+    if (at.x >= frame.get_width() || at.y >= frame.get_height()) {
+        return;
+    }
+    uint p = frame.read(at).r;
+    uint luma = min((((p >> 16) & 0xFFu) * 77u + ((p >> 8) & 0xFFu) * 150u + (p & 0xFFu) * 29u) >> 8, 255u);
+    plain.write(uint4(colors[luma], 0u, 0u, 0u), at);
+}
+
+kernel void across(texture2d<uint, access::read> from [[texture(0)]],
+                   texture2d<uint, access::write> to [[texture(1)]],
+                   uint2 at [[thread_position_in_grid]]) {
+    int w = int(from.get_width());
+    if (int(at.x) >= w || at.y >= from.get_height()) {
+        return;
+    }
+    uint p[5];
+    for (int i = 0; i < 5; i++) {
+        p[i] = from.read(uint2(uint(clamp(int(at.x) + i - 2, 0, w - 1)), at.y)).r;
+    }
+    to.write(uint4(mean5(p[0], p[1], p[2], p[3], p[4]), 0u, 0u, 0u), at);
+}
+
+kernel void down(texture2d<uint, access::read> from [[texture(0)]],
+                 texture2d<uint, access::write> to [[texture(1)]],
+                 uint2 at [[thread_position_in_grid]]) {
+    int h = int(from.get_height());
+    if (at.x >= from.get_width() || int(at.y) >= h) {
+        return;
+    }
+    uint p[5];
+    for (int i = 0; i < 5; i++) {
+        p[i] = from.read(uint2(at.x, uint(clamp(int(at.y) + i - 2, 0, h - 1)))).r;
+    }
+    to.write(uint4(mean5(p[0], p[1], p[2], p[3], p[4]), 0u, 0u, 0u), at);
+}
+
+kernel void glow(texture2d<uint, access::read> plain [[texture(0)]],
+                 texture2d<uint, access::read> blur [[texture(1)]],
+                 texture2d<uint, access::write> lit [[texture(2)]],
+                 constant uint &amount [[buffer(0)]],
+                 uint2 at [[thread_position_in_grid]]) {
+    if (at.x >= plain.get_width() || at.y >= plain.get_height()) {
+        return;
+    }
+    uint own = plain.read(at).r;
+    uint around = blur.read(at).r;
+    uint out = 0u;
+    for (uint s = 0u; s <= 16u; s += 8u) {
+        uint o = (own >> s) & 0xFFu;
+        uint b = (around >> s) & 0xFFu;
+        out |= min(o + (b > o ? b - o : 0u) * amount / 256u, 255u) << s;
+    }
+    lit.write(uint4(out, 0u, 0u, 0u), at);
+}
 "#;
 
 /// How the frame goes into the window: the shader's `View`, field for field.
@@ -159,6 +237,8 @@ struct View {
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+type Commands = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+type Compute = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
 /// The frame's and the picture's sizes: (frame w, h, picture w, h).
 type Sizes = (usize, usize, usize, usize);
@@ -168,12 +248,25 @@ type Sizes = (usize, usize, usize, usize);
 #[derive(Clone, Copy, PartialEq)]
 struct GlassFor((usize, usize), (usize, usize), Scanlines, Curvature);
 
+/// Phosphor mode's light at the frame's size: the tinted frame, two for the
+/// blurs, and the light.
+struct Light {
+    size: (usize, usize),
+    plain: Texture,
+    tmp: Texture,
+    blur: Texture,
+    lit: Texture,
+}
+
 pub struct Gpu {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// The light's steps: tint, blur across, blur down, glow.
+    steps: [Compute; 4],
     /// The frame at its own size: its texture, and the size.
     frame: Option<(Texture, (usize, usize))>,
+    light: Option<Light>,
     /// The bezel at the window's size: its texture, its number and size.
     bezel: Option<(Texture, u64, (usize, usize))>,
     /// The scaler's taps for each column and row of the picture, as the
@@ -187,6 +280,10 @@ pub struct Gpu {
     /// A texture of each IOSurface drawn into, by its address (the texture
     /// keeps the surface, so the address is not another's while it is here).
     targets: Vec<(usize, Texture)>,
+    /// The last frame's commands, which the GPU may still be carrying out,
+    /// and the GPU's own time for the frame before.
+    last: Option<Commands>,
+    took: Duration,
 }
 
 /// Whether the window is drawn by the GPU: unless `BADTERM_GPU=0`.
@@ -213,7 +310,8 @@ pub struct Picture<'a> {
     pub bezel: Option<(&'a [u32], u64)>,
 }
 
-/// What a frame on the GPU cost: going up, and the GPU's own time.
+/// What a frame on the GPU cost: going up, and the GPU's own time (of the
+/// frame before, which is done).
 pub struct Cost {
     pub upload: Duration,
     pub gpu: Duration,
@@ -242,10 +340,10 @@ impl Gpu {
         let device = MTLCreateSystemDefaultDevice().ok_or_else(|| anyhow!("no Metal device"))?;
         let queue = device.newCommandQueue().ok_or_else(|| anyhow!("no command queue"))?;
         let library = device
-            .newLibraryWithSource_options_error(&NSString::from_str(SHADER), Some(&MTLCompileOptions::new()))
-            .map_err(|e| anyhow!("the shader: {}", e.localizedDescription()))?;
+            .newLibraryWithSource_options_error(&NSString::from_str(SHADER), None)
+            .map_err(|e| anyhow!("the shaders: {}", e.localizedDescription()))?;
         let function = |name: &str| {
-            library.newFunctionWithName(&NSString::from_str(name)).ok_or_else(|| anyhow!("no {name} in the shader"))
+            library.newFunctionWithName(&NSString::from_str(name)).ok_or_else(|| anyhow!("no {name} in the shaders"))
         };
         let described = MTLRenderPipelineDescriptor::new();
         let (corner, picture) = (function("corner")?, function("picture")?);
@@ -256,17 +354,28 @@ impl Gpu {
         let pipeline = device
             .newRenderPipelineStateWithDescriptor_error(&described)
             .map_err(|e| anyhow!("the pipeline: {}", e.localizedDescription()))?;
+        let compute = |name: &str| {
+            let step = function(name)?;
+            device
+                .newComputePipelineStateWithFunction_error(&step)
+                .map_err(|e| anyhow!("the {name} step: {}", e.localizedDescription()))
+        };
+        let steps = [compute("tint")?, compute("across")?, compute("down")?, compute("glow")?];
         Ok(Gpu {
             device,
             queue,
             pipeline,
+            steps,
             frame: None,
+            light: None,
             bezel: None,
             scaler: Scaler::default(),
             taps: None,
             crt: Crt::default(),
             glass: None,
             targets: Vec::new(),
+            last: None,
+            took: Duration::ZERO,
         })
     }
 
@@ -280,14 +389,20 @@ impl Gpu {
         format: MTLPixelFormat,
         (w, h): (usize, usize),
         usage: MTLTextureUsage,
+        storage: MTLStorageMode,
     ) -> anyhow::Result<Texture> {
         // SAFETY: a 2D texture of a size Metal checks.
         let described = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(format, w, h, false)
         };
         described.setUsage(usage);
-        described.setStorageMode(self.storage());
+        described.setStorageMode(storage);
         self.device.newTextureWithDescriptor(&described).ok_or_else(|| anyhow!("no texture of {w} x {h}"))
+    }
+
+    /// A texture the CPU writes and the shaders read.
+    fn input(&self, format: MTLPixelFormat, size: (usize, usize)) -> anyhow::Result<Texture> {
+        self.texture(format, size, MTLTextureUsage::ShaderRead, self.storage())
     }
 
     /// A buffer the shader reads, of `items`.
@@ -335,8 +450,23 @@ impl Gpu {
         Ok(t)
     }
 
+    /// Wait for the GPU to be done with the last frame (it mostly is: a
+    /// frame later); say if it failed.
+    pub fn finish(&mut self) -> anyhow::Result<()> {
+        if let Some(last) = self.last.take() {
+            last.waitUntilCompleted();
+            if last.status() == MTLCommandBufferStatus::Error {
+                let why = last.error().map(|e| e.localizedDescription().to_string()).unwrap_or_default();
+                bail!("the GPU's frame failed: {why}");
+            }
+            self.took = Duration::from_secs_f64((last.GPUEndTime() - last.GPUStartTime()).max(0.0));
+        }
+        Ok(())
+    }
+
     /// Draw the window's picture into `target` (an IOSurface of the window's
-    /// size): done when it returns, so the surface can be shown.
+    /// size). When it returns the GPU has its commands, and the surface can
+    /// be handed to the window server.
     pub fn draw(&mut self, target: &IOSurfaceRef, picture: &Picture) -> anyhow::Result<Cost> {
         // What Metal hands back for the frame's length is let go with it.
         objc2::rc::autoreleasepool(|_| self.draw_in_pool(target, picture))
@@ -348,14 +478,15 @@ impl Gpu {
         if p.frame.len() < nw * nh || nw == 0 || nh == 0 || dw == 0 || dh == 0 {
             bail!("a frame of {} pixels for {nw} x {nh}, shown at {dw} x {dh}", p.frame.len());
         }
+        // Nothing the GPU may still read is written before it is done.
+        self.finish()?;
         let going_up = Instant::now();
         // The frame: a new size starts its texture again, all of it new.
         let whole = 0..nh;
         let rows = match &self.frame {
             Some((_, size)) if *size == p.native => p.dirty,
             _ => {
-                self.frame =
-                    Some((self.texture(MTLPixelFormat::R32Uint, p.native, MTLTextureUsage::ShaderRead)?, p.native));
+                self.frame = Some((self.input(MTLPixelFormat::R32Uint, p.native)?, p.native));
                 std::slice::from_ref(&whole)
             }
         };
@@ -371,8 +502,20 @@ impl Gpu {
             let (xs, ys) = (self.buffer(&pair(self.scaler.columns()))?, self.buffer(&pair(self.scaler.rows()))?);
             self.taps = Some((sizes, xs, ys));
         }
-        // Phosphor mode's glass, for a new size or setting.
+        // Phosphor mode: its light's textures for a new size, its glass for
+        // a new size or setting.
         let crt = p.display.crt != CrtMode::Off;
+        if crt && self.light.as_ref().is_none_or(|l| l.size != p.native) {
+            let made = || {
+                self.texture(
+                    MTLPixelFormat::R32Uint,
+                    p.native,
+                    MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite,
+                    MTLStorageMode::Private,
+                )
+            };
+            self.light = Some(Light { size: p.native, plain: made()?, tmp: made()?, blur: made()?, lit: made()? });
+        }
         let glass_for = GlassFor(p.native, (dw, dh), p.display.scanlines, p.display.curvature);
         if crt && self.glass.as_ref().is_none_or(|(g, _, _)| *g != glass_for) {
             self.glass = None;
@@ -385,12 +528,12 @@ impl Gpu {
                     |&m| if m == u32::MAX { [0xFFFF; 2] } else { [(m as usize % dw) as u16, (m as usize / dw) as u16] },
                 )
                 .collect();
-            let shading = self.texture(MTLPixelFormat::R16Uint, (dw, dh), MTLTextureUsage::ShaderRead)?;
+            let shading = self.input(MTLPixelFormat::R16Uint, (dw, dh))?;
             upload(&shading, &shade, (0, 0), (dw, dh));
             let mapping = match map.is_empty() {
                 true => None,
                 false => {
-                    let t = self.texture(MTLPixelFormat::RG16Uint, (dw, dh), MTLTextureUsage::ShaderRead)?;
+                    let t = self.input(MTLPixelFormat::RG16Uint, (dw, dh))?;
                     upload(&t, &map, (0, 0), (dw, dh));
                     Some(t)
                 }
@@ -402,7 +545,7 @@ impl Gpu {
         let bezel = match p.bezel {
             Some((pixels, number)) if pixels.len() >= size.0 * size.1 => {
                 if self.bezel.as_ref().is_none_or(|(_, n, s)| *n != number || *s != size) {
-                    let t = self.texture(MTLPixelFormat::R32Uint, size, MTLTextureUsage::ShaderRead)?;
+                    let t = self.input(MTLPixelFormat::R32Uint, size)?;
                     upload(&t, &pixels[..size.0 * size.1], (0, 0), size);
                     self.bezel = Some((t, number, size));
                 }
@@ -413,6 +556,44 @@ impl Gpu {
         let upload_took = going_up.elapsed();
         let target = self.target(target)?;
         let (Some((frame, _)), Some((_, xs, ys))) = (&self.frame, &self.taps) else { bail!("nothing to draw from") };
+        let commands = self.queue.commandBuffer().ok_or_else(|| anyhow!("no command buffer"))?;
+        // Phosphor mode's light, from the frame.
+        let mut source = frame;
+        let light = self.light.as_ref().filter(|_| crt);
+        if let Some(l) = light {
+            let colors = crt::phosphor_colors(p.display.crt);
+            let amount = p.display.glow.amount();
+            let steps = commands.computeCommandEncoder().ok_or_else(|| anyhow!("no compute encoder"))?;
+            let run = |step: &Compute, textures: &[&ProtocolObject<dyn MTLTexture>], bytes: Option<&[u8]>| {
+                steps.setComputePipelineState(step);
+                // SAFETY: the step's own textures, in its order; the bytes
+                // are copied by Metal as the command is encoded.
+                unsafe {
+                    for (i, t) in textures.iter().enumerate() {
+                        steps.setTexture_atIndex(Some(t), i);
+                    }
+                    if let Some(b) = bytes {
+                        steps.setBytes_length_atIndex(NonNull::from(b).cast(), b.len(), 0);
+                    }
+                }
+                let groups = MTLSize { width: nw.div_ceil(16), height: nh.div_ceil(16), depth: 1 };
+                steps.dispatchThreadgroups_threadsPerThreadgroup(groups, MTLSize { width: 16, height: 16, depth: 1 });
+            };
+            if let Some(colors) = &colors {
+                run(&self.steps[0], &[frame, &l.plain], Some(bytes_of(colors)));
+                source = &l.plain;
+            }
+            if p.display.glow != Glow::Off {
+                let plain = source;
+                for from in [plain, &l.blur] {
+                    run(&self.steps[1], &[from, &l.tmp], None);
+                    run(&self.steps[2], &[&l.tmp, &l.blur], None);
+                }
+                run(&self.steps[3], &[plain, &l.blur, &l.lit], Some(bytes_of(&[amount])));
+                source = &l.lit;
+            }
+            steps.endEncoding();
+        }
         let glass = self.glass.as_ref().filter(|_| crt);
         let view = View {
             rect: [p.rect.0, p.rect.1, dw, dh].map(|v| v as u32),
@@ -428,14 +609,13 @@ impl Gpu {
         // Every pixel is drawn.
         attachment.setLoadAction(MTLLoadAction::DontCare);
         attachment.setStoreAction(MTLStoreAction::Store);
-        let commands = self.queue.commandBuffer().ok_or_else(|| anyhow!("no command buffer"))?;
         let encoder = commands.renderCommandEncoderWithDescriptor(&pass).ok_or_else(|| anyhow!("no render encoder"))?;
         encoder.setRenderPipelineState(&self.pipeline);
         // SAFETY: the textures and buffers are the shader's, of its types (a
         // texture it does not read stands in for one there is none of); the
         // View's bytes are copied by Metal as the command is encoded.
         unsafe {
-            encoder.setFragmentTexture_atIndex(Some(frame), 0);
+            encoder.setFragmentTexture_atIndex(Some(source), 0);
             encoder.setFragmentTexture_atIndex(Some(bezel.as_ref().unwrap_or(frame)), 1);
             encoder.setFragmentTexture_atIndex(Some(glass.map_or(frame, |(_, s, _)| s)), 2);
             encoder.setFragmentTexture_atIndex(Some(glass.and_then(|(_, _, m)| m.as_ref()).unwrap_or(frame)), 3);
@@ -446,16 +626,18 @@ impl Gpu {
         }
         encoder.endEncoding();
         commands.commit();
-        // Drawn before it is shown, and before the frame's texture is
-        // written again.
-        commands.waitUntilCompleted();
-        if commands.status() == MTLCommandBufferStatus::Error {
-            let why = commands.error().map(|e| e.localizedDescription().to_string()).unwrap_or_default();
-            bail!("the GPU's frame failed: {why}");
-        }
-        let gpu = Duration::from_secs_f64((commands.GPUEndTime() - commands.GPUStartTime()).max(0.0));
-        Ok(Cost { upload: upload_took, gpu })
+        // Handed over once the GPU has it: its work on the surface comes
+        // before the window server's.
+        commands.waitUntilScheduled();
+        self.last = Some(commands);
+        Ok(Cost { upload: upload_took, gpu: self.took })
     }
+}
+
+/// The bytes of `items`, for a shader.
+fn bytes_of<T: Copy>(items: &[T]) -> &[u8] {
+    // SAFETY: plain numbers, read as the bytes they are.
+    unsafe { std::slice::from_raw_parts(items.as_ptr().cast(), size_of_val(items)) }
 }
 
 /// Write `pixels` (rows of `size.0`) into `texture` at `at`.
@@ -465,8 +647,8 @@ fn upload<T: Copy>(texture: &ProtocolObject<dyn MTLTexture>, pixels: &[T], at: (
         size: MTLSize { width: size.0, height: size.1, depth: 1 },
     };
     // SAFETY: `pixels` holds the region's rows, `size.0` of them a row, each
-    // of the texture's format's size; the GPU is done with the texture (each
-    // frame is waited for).
+    // of the texture's format's size; the GPU is done with the texture
+    // ([`Gpu::finish`] comes first).
     unsafe {
         texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
             region,
@@ -533,7 +715,7 @@ mod tests {
         let native = (r.native_width(), r.native_height());
         let all = 0..native.1;
         let picture = Picture {
-            frame: r.gpu_frame(display),
+            frame: r.pixels(),
             native,
             dirty: std::slice::from_ref(&all),
             rect,
@@ -541,6 +723,7 @@ mod tests {
             bezel: bezel.map(|b| (b, size.0 as u64)),
         };
         gpu.draw(&surface, &picture).expect("drawn on the GPU");
+        gpu.finish().expect("done on the GPU");
         let mut out = vec![0u32; size.0 * size.1];
         // SAFETY: as in `compare`.
         unsafe {

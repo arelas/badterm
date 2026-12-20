@@ -442,7 +442,7 @@ impl App {
             }
             let native = (self.renderer.native_width(), self.renderer.native_height());
             let picture = mac_metal::Picture {
-                frame: self.renderer.gpu_frame(&display),
+                frame: self.renderer.pixels(),
                 native,
                 dirty: &shown.dirty,
                 rect: shown.rect,
@@ -453,6 +453,7 @@ impl App {
             let result = gfx.surface.show_whole(|target| {
                 cost = Some(gpu.draw(target, &picture)?);
                 if let Some(want) = &want {
+                    gpu.finish()?;
                     check = Some(mac_metal::compare(target, want)?);
                 }
                 Ok(())
