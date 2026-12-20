@@ -1004,6 +1004,15 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::RedrawRequested => {
+                // Measured on an unattended Mac, the window asks to be in
+                // front, as the owner's is (once it shows).
+                #[cfg(target_os = "macos")]
+                if crate::stats::on() {
+                    static FRONT: std::sync::Once = std::sync::Once::new();
+                    if let Some(g) = &self.gfx {
+                        FRONT.call_once(|| g.window.focus_window());
+                    }
+                }
                 // Not asked for here, so by the system: it lost the picture.
                 self.present_all |= !self.pace.wanted();
                 let start = Instant::now();

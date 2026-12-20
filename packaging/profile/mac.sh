@@ -58,4 +58,5 @@ LOG="$D/conf/logs/badterm.log"
 python3 "$HERE/sum.py" "$D/cpu.txt" "$LOG"
 grep -E "measuring:|window:|ERROR|WARN|panick" "$LOG" | sed -E "s/^[0-9-]+ [0-9:]+ +//" | head -12
 python3 "$HERE/sample.py" "$D/sample.txt" 8
+grep "^play:" "$D/play.log" | head -6
 rm -rf "$D"

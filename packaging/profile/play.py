@@ -1,10 +1,22 @@
 # plays board.rec to whoever calls, at its own times; then holds the line. port, rec, seconds
+# A runner's service may have its timers coalesced, so a sleep can wake 10 to 30 ms late and the board's 120 frames a second
+# would come in bursts: a wait shorter than 50 ms is spun instead. Every 5 s it says how late the packets went.
 import socket,struct,sys,time
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen(1)
-d=open(sys.argv[2],'rb').read(); c,_=s.accept(); c.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1); t0=time.time(); i=0
+d=open(sys.argv[2],'rb').read(); c,_=s.accept(); c.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+t0=time.perf_counter(); i=0
 skip=int(sys.argv[3])*1000  # start the clock here: everything before goes at once
+late=[]; told=t0
 while i+8<=len(d):
-    m,n=struct.unpack('<II',d[i:i+8]); w=(m-skip)/1000-(time.time()-t0)
-    if w>0: time.sleep(w)
+    m,n=struct.unpack('<II',d[i:i+8]); due=t0+(m-skip)/1000
+    while True:
+        w=due-time.perf_counter()
+        if w<=0: break
+        if w>0.05: time.sleep(w-0.05)
     c.sendall(d[i+8:i+8+n]); i+=8+n
+    now=time.perf_counter()
+    if m>=skip: late.append((now-due)*1000)
+    if now-told>=5 and late:
+        l=sorted(late); print(f'play: {len(l)} packets in {now-told:.1f} s, late mean {sum(l)/len(l):.2f} ms, 95% {l[int(len(l)*.95)]:.2f}, max {l[-1]:.2f}',flush=True)
+        late=[]; told=now
 print('played',flush=True); time.sleep(15)
