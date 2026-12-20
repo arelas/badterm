@@ -528,6 +528,8 @@ impl Gpu {
                     |&m| if m == u32::MAX { [0xFFFF; 2] } else { [(m as usize % dw) as u16, (m as usize / dw) as u16] },
                 )
                 .collect();
+            // The GPU keeps them; the CPU's copies (tens of MB) go.
+            self.crt = Crt::default();
             let shading = self.input(MTLPixelFormat::R16Uint, (dw, dh))?;
             upload(&shading, &shade, (0, 0), (dw, dh));
             let mapping = match map.is_empty() {
