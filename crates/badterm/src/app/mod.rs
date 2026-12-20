@@ -602,6 +602,10 @@ impl App {
     /// How fast the monitor the window is on can show frames.
     fn note_monitor(&mut self) {
         let rate = self.gfx.as_ref().and_then(|g| g.window.current_monitor()).and_then(|m| m.refresh_rate_millihertz());
+        if crate::stats::on() && self.pace.monitor_was() != rate {
+            let scale = self.gfx.as_ref().map_or(0.0, |g| g.window.scale_factor());
+            log::info!("measuring: the monitor shows {rate:?} millihertz, at {scale}x");
+        }
         self.pace.monitor(rate);
     }
 
@@ -1008,6 +1012,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.pace.drew(start, Instant::now());
             }
             WindowEvent::Occluded(covered) => {
+                if crate::stats::on() {
+                    log::info!("measuring: the window is {}", if covered { "covered" } else { "seen" });
+                }
                 self.present_all |= !covered;
                 self.pace.covered(covered);
             }
@@ -1021,6 +1028,9 @@ impl ApplicationHandler<UserEvent> for App {
                 key => self.key_up(&key),
             },
             WindowEvent::Focused(focused) => {
+                if crate::stats::on() {
+                    log::info!("measuring: the window is {}", if focused { "in front" } else { "behind" });
+                }
                 self.focused = focused;
                 if !focused {
                     self.keys_up();

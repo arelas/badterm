@@ -25,5 +25,12 @@ jobs:
       - name: Measure
         run: |
           sysctl -n machdep.cpu.brand_string; sw_vers -productVersion
-          system_profiler SPDisplaysDataType 2>/dev/null | grep -E "Resolution|Retina|UI Looks like|Refresh" | head -6
-          packaging/profile/mac.sh "$CARGO_TARGET_DIR/release/badterm" "1440x900" 1440 900
+          system_profiler SPDisplaysDataType 2>/dev/null | sed -n '/Displays:/,$p' | head -24
+          echo "lid: $(ioreg -r -k AppleClamshellState -d 4 2>/dev/null | grep -o '"AppleClamshellState" = [A-Za-z]*' | head -1)"
+          echo "power: $(pmset -g 2>/dev/null | grep -iE 'lowpowermode|powermode' | tr -s ' ' | tr '\n' ' ')"
+          P=packaging/profile/mac.sh; B="$CARGO_TARGET_DIR/release/badterm"
+          $P "$B" "a 1440x900 window, CRT off" 1440 900 0 ""
+          $P "$B" "maximized, CRT off" 1440 900 1 ""
+          $P "$B" "maximized, CRT color (light glow, medium scanlines, flat)" 1440 900 1 'crt = "color"'
+          $P "$B" "maximized, CRT color, slight curvature" 1440 900 1 'crt = "color"
+          curvature = "slight"'

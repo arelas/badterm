@@ -1,8 +1,30 @@
 //! What a Mac's app does differently: held keys, and the Quit in its menu.
 
+use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, Sel};
 use objc2::{class, msg_send, sel};
 use objc2_foundation::NSString;
+
+/// While frame costs are measured (`BADTERM_STATS`), the system is told the
+/// work is the user's and its timing matters: no App Nap and no coalesced
+/// timers, so a window on an unattended Mac (the profile runner) draws as
+/// often as one in front of somebody. Call before the event loop runs.
+pub fn awake_while_measured() {
+    // NSActivityUserInitiated | NSActivityLatencyCritical.
+    const OPTIONS: u64 = 0x00FF_FFFF | 0xFF_0000_0000;
+    let reason = NSString::from_str("BadTerm's frame costs are being measured");
+    // SAFETY: Foundation's own class and method, with the argument types it
+    // takes; the activity lasts while its token does, kept for good.
+    unsafe {
+        let info: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
+        if info.is_null() {
+            return;
+        }
+        let token: Option<Retained<AnyObject>> = msg_send![info, beginActivityWithOptions: OPTIONS, reason: &*reason];
+        log::info!("measuring: App Nap is off ({})", if token.is_some() { "an activity begun" } else { "refused" });
+        std::mem::forget(token);
+    }
+}
 
 /// A held key repeats, as a terminal's should. Typing is done through the
 /// system's input method (it is what makes Option-E E an é), and that would

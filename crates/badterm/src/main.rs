@@ -344,6 +344,10 @@ fn main() -> ExitCode {
 fn run(paths: app::Paths, startup: Option<Entry>, view: Option<PathBuf>, x11: bool) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     macos_app::keys_repeat_when_held();
+    #[cfg(target_os = "macos")]
+    if stats::on() {
+        macos_app::awake_while_measured();
+    }
     let mut builder = EventLoop::<app::UserEvent>::with_user_event();
     #[cfg(all(unix, not(target_os = "macos")))]
     if x11 {

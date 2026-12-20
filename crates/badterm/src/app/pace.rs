@@ -28,11 +28,13 @@ pub struct Pace {
     /// When the last frame was begun.
     last: Option<Instant>,
     covered: bool,
+    /// What the monitor last said of its rate.
+    said: Option<u32>,
 }
 
 impl Default for Pace {
     fn default() -> Pace {
-        Pace { stale: Cell::new(false), every: USUAL, cost: Duration::ZERO, last: None, covered: false }
+        Pace { stale: Cell::new(false), every: USUAL, cost: Duration::ZERO, last: None, covered: false, said: None }
     }
 }
 
@@ -49,10 +51,16 @@ impl Pace {
 
     /// The monitor's frames a second, in thousandths, if it says.
     pub fn monitor(&mut self, millihertz: Option<u32>) {
+        self.said = millihertz;
         self.every = match millihertz {
             Some(r) if r >= 20_000 => Duration::from_secs_f64(1000.0 / r as f64).max(FASTEST),
             _ => USUAL,
         };
+    }
+
+    /// What the monitor last said of its rate (for the measuring log).
+    pub fn monitor_was(&self) -> Option<u32> {
+        self.said
     }
 
     /// The window is wholly covered up, or shows again.
