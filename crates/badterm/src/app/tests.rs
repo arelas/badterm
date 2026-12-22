@@ -90,6 +90,8 @@ impl Seat {
         while !done(&self.app) {
             match self.events.recv_timeout(Duration::from_secs(10)).expect("nothing more comes of it") {
                 UserEvent::Net(id, ev) => self.app.on_net(id, ev),
+                // A script that has just ended may still have a word in the queue.
+                UserEvent::Script(id) => self.app.poll_script(id),
                 _ => panic!("only the call was expected to say something"),
             }
         }
@@ -274,6 +276,17 @@ fn the_status_bar_ends_at_whole_words() {
     assert!(hints.ends_with(" Dir") || hints.ends_with(" Hangup") || hints.ends_with(" Upload"), "{line}");
     let (line, _) = draw::call_status(tab, None, None, 1, 80);
     assert!(line.ends_with(" Exit"), "{line}");
+    // Hang up is said as it is pressed: on a Mac "Shift-Cmd-H", whole, since
+    // Cmd-H there is macOS's own Hide.
+    let mac = crate::input::OS == crate::input::Os::Mac;
+    assert!(line.contains(if mac { " Shift-Cmd-H Hangup" } else { " H Hangup" }), "{line}");
+    // One column too few for all of them: Upload is the one left out.
+    let all = line.chars().count();
+    let (line, _) = draw::call_status(tab, None, None, 1, all - usize::from(line.contains("Upload")));
+    assert!(
+        line.contains(" Dir") && line.contains(" Hangup") && line.ends_with(" Exit") && !line.contains("Upload"),
+        "{line}"
+    );
     let full = "9 calls are open, the most there can be";
     let (line, _) = draw::call_status(tab, Some(full.into()), None, 9, 43);
     assert_eq!(line, format!(" {full}"));

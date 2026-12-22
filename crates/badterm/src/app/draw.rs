@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::*;
-use crate::hotkeys::{key, label as hk};
+use crate::hotkeys::{in_list, label as hk};
 
 impl App {
     /// The font for a screen this many rows high: 8x8 for 50 lines.
@@ -642,7 +642,12 @@ fn call_line(tab: &Tab, notice: Option<String>, hover: Option<String>, calls: us
             },
             None => {
                 let lead = " Disconnected \u{2502}";
-                let keys = [(key("R"), "Call again"), (key("D"), "Directory"), (key("H"), "Clear"), (key("B"), "Back")];
+                let keys = [
+                    (in_list("R"), "Call again"),
+                    (in_list("D"), "Directory"),
+                    (in_list("H"), "Clear"),
+                    (in_list("B"), "Back"),
+                ];
                 let hints =
                     ui::fit_hints(&format!("{HOTKEY}:"), &keys, "  ", room.saturating_sub(lead.chars().count() + 1));
                 format!("{lead} {hints}").trim_end_matches([' ', '\u{2502}']).to_string()
@@ -679,24 +684,36 @@ fn call_line(tab: &Tab, notice: Option<String>, hover: Option<String>, calls: us
                 (None, Some(h)) => format!("{left}{h}"),
                 (None, None) => {
                     let keys: &[(String, &str)] = if calls > 1 {
-                        &[(key("T"), "Next tab"), (key("D"), "Dir"), (key("H"), "Hangup"), (key("Z"), "Help")]
+                        &[
+                            (in_list("T"), "Next tab"),
+                            (in_list("D"), "Dir"),
+                            (in_list("H"), "Hangup"),
+                            (in_list("Z"), "Help"),
+                        ]
                     } else {
                         &[
-                            (key("D"), "Dir"),
-                            (key("H"), "Hangup"),
-                            (key("U"), "Upload"),
-                            (key("Z"), "Help"),
-                            (key("X"), "Exit"),
+                            (in_list("D"), "Dir"),
+                            (in_list("H"), "Hangup"),
+                            (in_list("U"), "Upload"),
+                            (in_list("Z"), "Help"),
+                            (in_list("X"), "Exit"),
                         ]
                     };
                     let lead = format!("{HOTKEY}:");
-                    let all = ui::fit_hints(&lead, keys, " ", usize::MAX);
-                    let line = if all.chars().count() <= rest {
+                    // All of them, or all but Upload (a Mac's Hang up, said
+                    // whole, takes its room beside a long name).
+                    let all = ["", "Upload"].into_iter().find_map(|without| {
+                        let keys: Vec<_> = keys.iter().filter(|(_, what)| *what != without).cloned().collect();
+                        let line = ui::fit_hints(&lead, &keys, " ", usize::MAX);
+                        (line.chars().count() <= rest).then_some(line)
+                    });
+                    let line = if let Some(all) = all {
                         format!("{left}{all}")
                     } else {
                         // Narrower, Help and Hang up are the keys that
                         // matter most; the name goes first, then the time.
-                        let most = ui::fit_hints(&lead, &[(key("Z"), "Help"), (key("H"), "Hangup")], " ", usize::MAX);
+                        let most =
+                            ui::fit_hints(&lead, &[(in_list("Z"), "Help"), (in_list("H"), "Hangup")], " ", usize::MAX);
                         let time = format!(" {:02}:{:02}:{:02}{} \u{2502} ", t / 3600, t / 60 % 60, t % 60, flags);
                         [left, time, " ".to_string()]
                             .into_iter()

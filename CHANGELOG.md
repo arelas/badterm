@@ -18,6 +18,14 @@ first. Each release's section is also its release notes.
 - `BADTERM_TRACE=<file>` writes when packets came in and frames were drawn:
   times only, nothing of what was said or typed.
 
+## 1.2.4
+
+- **On a Mac the status bar says Hang up is `Shift-Cmd-H`, whole.** It said
+  `Cmd: D Dir Shift-H Hangup`, which reads as Cmd-H, and Cmd-H hides BadTerm,
+  as it hides any Mac program. Every key in the bar that needs Shift is now
+  said as it is pressed, after a call as well as on one. Where the bar is too
+  narrow for all its keys, Upload is left out first and the rest stay.
+
 ## 1.2.3
 
 - **A Mac draws its window on the GPU, as BadTerm's web version does.**
