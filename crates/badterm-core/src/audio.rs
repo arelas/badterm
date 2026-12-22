@@ -9,7 +9,6 @@
 //! What the BBS asks about (is a channel playing?) is answered from the
 //! lengths of what was queued.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -175,36 +174,43 @@ fn number(fields: &[&str], key: &str) -> Option<usize> {
     field(fields, key)?.trim().parse().ok()
 }
 
+/// `A;Load`, `A;LoadBlob` and `A;Synth` (their fields after `SyncTERM:A;`):
+/// the slot, and the sound for it. This is the part of the BBS's sound that
+/// takes time, and is done beside the window: `file` reads a file of the
+/// cache.
+pub(crate) fn make(fields: &[&str], file: impl FnOnce(&str) -> Option<Vec<u8>>) -> Option<(usize, Sound)> {
+    let (&verb, rest) = fields.split_first()?;
+    let slot = number(rest, "S").filter(|&s| s < SLOTS);
+    if verb == "Synth" {
+        let shape = field(rest, "W").and_then(Shape::parse)?;
+        let hz: f64 = field(rest, "F").and_then(|f| f.trim().parse().ok()).unwrap_or(0.0);
+        let frames = duration(field(rest, "T")?, Some(hz)).min(MAX_FRAMES);
+        return (frames > 0).then_some((slot?, Sound::ready(synth(shape, hz, frames).into())));
+    }
+    // The fields after the S=: a file name, or the data.
+    let data = rest.iter().rfind(|f| !f.starts_with("S="))?;
+    let bytes = if verb == "Load" { file(data)? } else { crate::syncterm::decode_b64(data)? };
+    let sound = decode(&bytes);
+    if sound.is_none() {
+        log::info!("audio {verb}: can't decode it");
+    }
+    Some((slot?, sound?))
+}
+
 impl Audio {
-    /// An `A;...` APC: `fields` after `SyncTERM:A;`. Sound to play goes
-    /// in `ops`; `hold` is set for `Wait` to how long to stop reading.
-    pub fn apc(&mut self, fields: &[&str], cache: Option<&PathBuf>, ops: &mut Vec<AudioOp>) -> Option<Instant> {
+    /// A sound [`make`] made, into its slot. What was there before.
+    pub(crate) fn fill(&mut self, slot: usize, sound: Sound) -> Option<Sound> {
+        self.slots.get_mut(slot)?.replace(sound)
+    }
+
+    /// An `A;...` APC: `fields` after `SyncTERM:A;`, but for those [`make`]
+    /// does. Sound to play goes in `ops`; for `Wait`, how long to stop
+    /// reading is returned.
+    pub fn apc(&mut self, fields: &[&str], ops: &mut Vec<AudioOp>) -> Option<Instant> {
         let (&verb, rest) = fields.split_first()?;
         let slot = number(rest, "S").filter(|&s| s < SLOTS);
         let channel = number(rest, "C").filter(|&c| c < CHANNELS);
         match verb {
-            "Load" | "LoadBlob" => {
-                // The fields after the S=: a file name, or the data.
-                let data = rest.iter().rfind(|f| !f.starts_with("S="))?;
-                let bytes = if verb == "Load" {
-                    let name = crate::syncterm::safe_path(data)?;
-                    std::fs::read(cache?.join(name)).ok()?
-                } else {
-                    crate::syncterm::decode_b64(data)?
-                };
-                match decode(&bytes) {
-                    Some(sound) => self.slots[slot?] = Some(sound),
-                    None => log::info!("audio {verb}: can't decode it"),
-                }
-            }
-            "Synth" => {
-                let shape = field(rest, "W").and_then(Shape::parse)?;
-                let hz: f64 = field(rest, "F").and_then(|f| f.trim().parse().ok()).unwrap_or(0.0);
-                let frames = duration(field(rest, "T")?, Some(hz)).min(MAX_FRAMES);
-                if frames > 0 {
-                    self.slots[slot?] = Some(Sound::ready(synth(shape, hz, frames).into()));
-                }
-            }
             "Copy" => {
                 let to = number(rest, "D").filter(|&d| d < SLOTS)?;
                 self.slots[to] = self.slots[slot?].clone();
@@ -464,8 +470,26 @@ fn sweep(phase: f64, start: f64, end: f64, frames: usize, out: &mut Vec<i16>) ->
 
 /// RIP's sound effects (`$BEEP$`, `$BLIP$`, `$ALARM$`, `$MUSIC$`, `$PHASER$`,
 /// `$REVPHASER$`), as SyncTERM plays them (ripper.c `rv_sound`), for
-/// [`EFFECTS_CHANNEL`]; None for any other name.
-pub fn rip_effect(name: &str) -> Option<Pcm> {
+/// [`EFFECTS_CHANNEL`]; None for any other name. Made beside the window (the
+/// alarm's two seconds take longer than a picture may), where that can be.
+pub fn rip_effect(name: &str) -> Option<Sound> {
+    let ms = |n: usize| n * RATE as usize / 1000;
+    let frames = match name {
+        "BEEP" => ms(75),
+        "BLIP" => ms(25),
+        "ALARM" => 3 * (ms(200) + ms(425)),
+        "MUSIC" => 4 * (3086 + 442 + 440),
+        "PHASER" | "REVPHASER" => 10760,
+        _ => return None,
+    };
+    let name = name.to_string();
+    if cfg!(target_family = "wasm") {
+        return Some(Sound::ready(rip_wave(&name).into()));
+    }
+    Some(Sound::decoded_later(frames, move || Some(rip_wave(&name))))
+}
+
+fn rip_wave(name: &str) -> Vec<i16> {
     let frames = |ms: usize| ms * RATE as usize / 1000;
     let tone = |hz: f64, ms: usize| wave(Shape::Sine, hz, frames(ms), true);
     let mut mono = Vec::new();
@@ -488,10 +512,9 @@ pub fn rip_effect(name: &str) -> Option<Pcm> {
             }
         }
         "PHASER" => _ = sweep(0.0, 2500.0, 50.0, 10760, &mut mono),
-        "REVPHASER" => _ = sweep(0.0, 50.0, 2500.0, 10760, &mut mono),
-        _ => return None,
+        _ => _ = sweep(0.0, 50.0, 2500.0, 10760, &mut mono),
     }
-    Some(stereo(&mono).into())
+    stereo(&mono)
 }
 
 /// `xptone_makewave`'s click prevention: drop the last partial wave and
@@ -1019,7 +1042,11 @@ mod tests {
         let mut ops = Vec::new();
         let apc = |a: &mut Audio, ops: &mut Vec<AudioOp>, s: &str| {
             let fields: Vec<&str> = s.split(';').collect();
-            a.apc(&fields, None, ops)
+            if let Some((slot, sound)) = make(&fields, |_| None) {
+                a.fill(slot, sound);
+                return None;
+            }
+            a.apc(&fields, ops)
         };
         apc(&mut a, &mut ops, "Synth;S=3;W=SQ;F=441;T=10p");
         apc(&mut a, &mut ops, "Copy;S=3;D=4");

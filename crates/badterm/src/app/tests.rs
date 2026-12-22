@@ -88,12 +88,18 @@ impl Seat {
 
     fn until(&mut self, done: impl Fn(&App) -> bool) {
         while !done(&self.app) {
-            match self.events.recv_timeout(Duration::from_secs(10)).expect("nothing more comes of it") {
-                UserEvent::Net(id, ev) => self.app.on_net(id, ev),
-                // A script that has just ended may still have a word in the queue.
-                UserEvent::Script(id) => self.app.poll_script(id),
-                _ => panic!("only the call was expected to say something"),
-            }
+            self.next();
+        }
+    }
+
+    /// One thing another thread leaves word of.
+    fn next(&mut self) {
+        match self.events.recv_timeout(Duration::from_secs(10)).expect("nothing more comes of it") {
+            UserEvent::Net(id, ev) => self.app.on_net(id, ev),
+            // A script that has just ended may still have a word in the queue.
+            UserEvent::Script(id) => self.app.poll_script(id),
+            UserEvent::Cache(id) => self.app.on_cache(id),
+            _ => panic!("only the call was expected to say something"),
         }
     }
 
@@ -1127,6 +1133,32 @@ fn a_goodbye_tune_plays_before_the_call_ends() {
     assert!(start.elapsed() >= Duration::from_millis(50), "{:?}", start.elapsed());
     assert_eq!(said(&s.app), "BYE");
     assert!(!s.app.tabs[0].ending);
+}
+
+/// What the BBS asked of its cache is answered as soon as it is found, with
+/// nothing more coming from the BBS to wake the window; and what it said last
+/// before it hung up is still done, and kept.
+#[test]
+fn the_cache_answers_by_itself() {
+    let mut s = Seat::new("cache");
+    s.says("\x1b_SyncTERM:C;S;a;YQ==\x1b\\\x1b_SyncTERM:C;L\x1b\\\x1b[5n");
+    let mut heard = s.heard();
+    while !heard.ends_with(b"\x1b[0n") {
+        s.next();
+        heard.extend(s.heard());
+    }
+    assert_eq!(heard, b"\x1b_SyncTERM:C;L\na\t0cc175b9c0f1b6a831c399e269772661\n\x1b\\\x1b[0n");
+    // A picture that fills the screen, from the cache.
+    let last = b"\x1b_SyncTERM:C;S;b;UDYgMSAxIDI1NSD/AAA=\x1b\\\x1b_SyncTERM:C;DrawPPM;ZX=640;ZY=400;b\x1b\\bye";
+    s.bbs.write_all(last).unwrap();
+    s.bbs.shutdown(std::net::Shutdown::Both).unwrap();
+    s.until(|app| app.dialer_open);
+    let screen = &s.app.tabs[0].session.term.screen;
+    assert_eq!((screen.pixel_at(100, 100), Screen::row_text(screen.row(0)).trim_end()), (0xFF0000, "bye"));
+    let kept = s.app.paths.bbs_cache.join(call::cache_folder(&s.app.tabs[0].session.entry));
+    s.app.tabs.clear();
+    badterm_core::syncterm::finish(Duration::from_secs(10));
+    assert!(kept.join("b").is_file());
 }
 
 /// A switch pressed again and again (Alt-M round its three settings) says at

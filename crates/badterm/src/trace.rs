@@ -21,7 +21,8 @@
 //! - `O t role nap timers cpu`: once a second, how macOS ranks BadTerm (see
 //!   macos_app.rs, `standing`)
 //! - `M t took what`: the main thread was away in something else, 1 ms or
-//!   more (`wait`: what is done before it sleeps; `event`: a window's event)
+//!   more (`wait`: what is done before it sleeps; `event`: a window's event;
+//!   `cache`: taking up a sound, or what else the cache was asked)
 //! - `G t took what`: `woke`: the main thread was woken so long after the
 //!   time it asked for (each such wake); `up`: it was up for so long before it slept again,
 //!   4 ms or more, what the lines above say and the system's own work in it

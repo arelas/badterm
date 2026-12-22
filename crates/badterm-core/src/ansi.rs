@@ -129,8 +129,6 @@ use crate::screen::FIRST_LOADABLE_FONT;
 /// CTerm's built-in fonts that BadTerm has: the PC's, the code pages, the
 /// C64's, the Atari's and the Amiga's.
 const LAST_BUILT_IN_FONT: u32 = 42;
-/// How often a JPEG XL picture decoding is looked at.
-const PICTURE_LOOK: std::time::Duration = std::time::Duration::from_millis(2);
 /// A DCS string (a sixel picture) can be large; longer ones are cut off.
 const MAX_DCS: usize = 32 << 20;
 
@@ -540,7 +538,7 @@ impl Terminal {
 
     /// Bytes the terminal wants sent to the remote (e.g. CPR replies).
     pub fn take_replies(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.replies)
+        self.syncterm.sendable(&mut self.replies)
     }
 
     pub fn take_events(&mut self) -> Vec<TermEvent> {
@@ -580,15 +578,26 @@ impl Terminal {
                     self.held.extend_from_slice(data);
                     return;
                 }
-                for (i, &b) in data.iter().enumerate() {
+                let mut at = 0;
+                while at < data.len() {
+                    // The inside of a string all at once: it may be a sound,
+                    // or a picture.
+                    if matches!(self.state, State::Dcs | State::Apc) {
+                        let inside = data[at..].iter().take(MAX_DCS - self.dcs.len());
+                        let end = at + inside.take_while(|b| matches!(b, 0x20..=0x7E)).count();
+                        self.dcs.extend_from_slice(&data[at..end]);
+                        at = end;
+                    }
+                    let Some(&b) = data.get(at) else { break };
                     self.byte(b);
+                    at += 1;
                     if self.syncterm.hold.is_some() {
-                        self.held.extend_from_slice(&data[i + 1..]);
+                        self.held.extend_from_slice(&data[at..]);
                         break;
                     }
                     // A RIP file transfer: the rest is the protocol's.
                     if let Some(block) = self.rip.as_mut().and_then(|r| r.block.take()) {
-                        let rest = data[i + 1..].strip_prefix(b"\n").unwrap_or(&data[i + 1..]);
+                        let rest = data[at..].strip_prefix(b"\n").unwrap_or(&data[at..]);
                         self.rip_block = Some((block, rest.to_vec()));
                         break;
                     }
@@ -597,8 +606,9 @@ impl Terminal {
         }
     }
 
-    /// Time passing: sound reports the BBS asked for, and reading again
-    /// after a wait for a sound.
+    /// Time passing: sound reports the BBS asked for, what came of what the
+    /// cache was asked, and reading again after a wait for a sound or a
+    /// picture.
     pub fn poll(&mut self, now: std::time::Instant) {
         self.syncterm.audio.poll(now, &mut self.replies);
         if let Some(igs) = self.igs.as_deref_mut().filter(|g| g.hold.is_some()) {
@@ -609,11 +619,8 @@ impl Terminal {
             sky.poll(now);
             self.skypix_done();
         }
-        // A JPEG XL picture decoding holds what came after it: drawn when
-        // ready, looked at again shortly until then.
-        if !self.syncterm.finish_decoding(&mut self.screen) {
-            self.syncterm.hold = Some(now + PICTURE_LOOK);
-        }
+        self.syncterm.poll(now, &mut self.screen);
+        self.events.extend(self.syncterm.audio_ops.drain(..).map(TermEvent::Audio));
         if self.syncterm.hold.is_some_and(|t| now >= t) {
             self.syncterm.hold = None;
             self.music_hold = false;
@@ -636,6 +643,7 @@ impl Terminal {
     /// color cycle, which may go on for ever, is not counted.)
     pub fn showing(&self) -> bool {
         self.syncterm.hold.is_some()
+            || self.syncterm.sound_to_come()
             || self.igs.as_ref().is_some_and(|g| g.pausing())
             || self.skypix.as_ref().is_some_and(|s| s.hold.is_some())
     }
@@ -1115,13 +1123,13 @@ impl Terminal {
             State::Osc => {}
             State::Dcs => return self.finish_dcs(),
             State::Apc => {
-                let apc = std::mem::take(&mut self.dcs);
+                let mut apc = std::mem::take(&mut self.dcs);
                 // Synchronet's logon asks any CTerm from 1.323 on, and waits
                 // three seconds for the answer: this one says it isn't SyncTERM.
                 if apc == b"SyncTERM:VER" {
                     let reply = concat!("\x1b_SyncTERM:VER;BadTerm ", env!("CARGO_PKG_VERSION"), "\x1b\\");
                     self.replies.extend_from_slice(reply.as_bytes());
-                } else if !self.syncterm.apc(&apc, &mut self.screen, &mut self.replies) {
+                } else if !self.syncterm.apc(&mut apc, &mut self.screen, &mut self.replies) {
                     log::debug!("unhandled APC {:?}", String::from_utf8_lossy(&apc[..apc.len().min(32)]));
                 }
                 self.events.extend(self.syncterm.audio_ops.drain(..).map(TermEvent::Audio));
@@ -1614,7 +1622,10 @@ impl Terminal {
             5 => format!("\x1b[=5;{}n", u8::from(self.screen.wrap_forced)),
             6 => "\x1b[=6;1n".to_string(),
             // Audio: the channels playing.
-            7 => self.syncterm.audio.report(self.params.get(1).map(|&c| c as usize)),
+            7 => {
+                let channel = self.params.get(1).map(|&c| c as usize);
+                return self.syncterm.report(channel, &mut self.replies);
+            }
             _ => return,
         };
         self.replies.extend_from_slice(reply.as_bytes());
@@ -1880,6 +1891,12 @@ mod tests {
 
     fn term() -> Terminal {
         Terminal::new(80, 25, 100)
+    }
+
+    /// What the cache was asked is all done.
+    fn settle(t: &mut Terminal) {
+        t.syncterm.settle(&mut t.screen, &mut t.replies);
+        t.poll(std::time::Instant::now());
     }
 
     fn line(t: &Terminal, y: usize) -> String {
@@ -2222,6 +2239,7 @@ mod tests {
         apc.resize(2 + MAX_DCS + 1, b'A');
         apc.extend_from_slice(b"\x1b\\after");
         t.feed(&apc);
+        settle(&mut t);
         let stored = std::fs::read_dir(&dir).unwrap().count();
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(stored, 0, "nothing is stored");
@@ -2659,6 +2677,7 @@ mod tests {
         let mut t = term();
         // A 100 ms tone, then wait for it before showing "after".
         t.feed(b"\x1b_SyncTERM:A;Synth;S=1;W=SIN;F=440;T=100\x1b\\\x1b_SyncTERM:A;Queue;C=2;S=1\x1b\\");
+        settle(&mut t);
         assert!(matches!(t.take_events()[..], [TermEvent::Audio(crate::audio::AudioOp::Queue { channel: 2, .. })]));
         t.feed(b"before\x1b_SyncTERM:A;Wait;C=2\x1b\\after");
         t.feed(b" more");

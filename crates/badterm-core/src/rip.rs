@@ -716,10 +716,10 @@ impl Rip {
             // SyncTERM's six sounds, one after another on its effects
             // channel.
             "BEEP" | "BLIP" | "MUSIC" | "ALARM" | "PHASER" | "REVPHASER" => {
-                if let Some(pcm) = crate::audio::rip_effect(name) {
+                if let Some(sound) = crate::audio::rip_effect(name) {
                     self.audio.push(crate::audio::AudioOp::Queue {
                         channel: crate::audio::EFFECTS_CHANNEL,
-                        sound: crate::audio::Sound::ready(pcm),
+                        sound,
                         fade_in: 0,
                         fade_out: 0,
                         crossfade: false,
@@ -2076,6 +2076,9 @@ mod tests {
             t.feed(format!("!|1\x1b0000${name}$\r\n").as_bytes());
             match &t.take_events()[..] {
                 [TermEvent::Audio(AudioOp::Queue { channel: 1, sound, .. })] => {
+                    // (Its length is said before it is made.)
+                    let said = sound.frames();
+                    assert_eq!(said, sound.wait().len() / 2, "{name}");
                     sound.wait().iter().step_by(2).copied().collect()
                 }
                 other => panic!("{name}: {other:?}"),

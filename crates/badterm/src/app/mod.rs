@@ -108,6 +108,8 @@ pub enum UserEvent {
     Update(updater::State),
     /// The script of the call with this id has something to do.
     Script(u64),
+    /// What the call with this id asked of its cache (a sound, say) is there.
+    Cache(u64),
 }
 
 /// Where other threads leave word for the app: the event loop, or a test.
@@ -938,6 +940,9 @@ impl ApplicationHandler<UserEvent> for App {
             log::warn!("saving the window's size: {e:#}");
         }
         self.directory_at_exit();
+        // The last files the BBSes sent.
+        self.tabs.iter_mut().for_each(|t| t.session.term.syncterm.close());
+        badterm_core::syncterm::finish(Duration::from_secs(2));
         if let Some(next) = self.after_exit.take() {
             next.go();
         }
@@ -987,6 +992,7 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::Net(id, ev) => self.on_net(id, ev),
             UserEvent::Script(id) => self.poll_script(id),
+            UserEvent::Cache(id) => self.on_cache(id),
             UserEvent::UpdateAvailable(version, install) => {
                 // Said in the dialing directory, and nowhere that asks for
                 // attention. One on its way is left to go on.

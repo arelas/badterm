@@ -255,7 +255,8 @@ fonts and colors of a host terminal.
   cache or inline) or has BadTerm synthesize, on 16 channels mixed together with
   fades, loops, crossfades and volume, as CTerm documents them, and through a
   limiter, so sounds that land together are turned down rather than clipped.
-  Long music is decoded in the background, so the screen doesn't wait for it.
+  Sounds are read, kept and decoded beside the window, which never waits for
+  one: a sound just sent plays from memory, before it is on the disk.
   `Alt-M`'s "off" silences these too
 - **Phosphor mode** (`Alt-P`): the look of a CRT, with glowing text,
   scanlines and curved glass, in color or as a green or amber monochrome

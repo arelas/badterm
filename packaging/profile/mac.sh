@@ -8,7 +8,7 @@
 # The board: PLAYFROM (s, default 20: what comes before goes at once), PLAYSPEED (default 1), PLAYHOLD (s, the line held after),
 # PLAYJITTER ("5-20": each packet so many ms late), PLAYREC (another recording). TRACED: the seconds paint.py sums up;
 # SOUND=n: sound files are sent as it plays, to a BadTerm that holds n of them already (mksound.py; none is played);
-# UPLOADS=file: when, and how large.
+# UPLOADS=file: when, and how large; UPLOADS=list: none, but the BBS asks for a list of those held; UPLOADS=load: puts sounds in slots.
 # NOSTATS=1: without BADTERM_STATS, so nothing keeps it out of App Nap (BADTERM_AWAKE in $7 says how much to); NOSAMPLE=1: no `sample`.
 # KEEP=1: the trace itself in the log (xz, base64).
 set -u
@@ -22,7 +22,7 @@ printf 'version = 1\ndefaults_offered = ["telnet://vortexbbs.com:23"]\n' > "$D/c
 gunzip -c "$HERE/${PLAYREC:-board.rec.gz}" > "$D/board.rec"
 [ -n "${SOUND:-}" ] && mv "$D/board.rec" "$D/still.rec" &&
   python3 "$HERE/mksound.py" "$D/still.rec" "$D/board.rec" "${PLAYFROM:-20}" "$D/conf/cache/bbs/127.0.0.1_$PORT" "$SOUND" \
-    ${UPLOADS:+"$HERE/$UPLOADS"}
+    $(case "${UPLOADS:-}" in "" | list | load) echo "${UPLOADS:-}" ;; *) echo "$HERE/$UPLOADS" ;; esac)
 # From 20 s in: what comes before is sent at once, then ~37 s at the board's own 120 frames a second.
 python3 "$HERE/play.py" "$PORT" "$D/board.rec" "${PLAYFROM:-20}" "${PLAYSPEED:-1}" "${PLAYHOLD:-15}" "${PLAYJITTER:-}" > "$D/play.log" 2>&1 & PLAY=$!
 sleep 0.5
@@ -76,6 +76,6 @@ python3 "$HERE/screen_state.py"
 python3 "$HERE/paint.py" "$D/trace.txt" ${TRACED:-4 23}
 [ -z "${NOSAMPLE:-}" ] && python3 "$HERE/sample.py" "$D/sample.txt" 8
 [ -n "${KEEP:-}" ] && { echo "trace64 ${LABEL%% *}"; xz -9c "$D/trace.txt" | base64 | fold -w 4000; echo "trace64 end"; }
-grep "^play:" "$D/play.log" | head -6
+grep "^play:" "$D/play.log" | head -${PLAYLINES:-8}
 [ -n "${SOUND:-}" ] && echo "sound files held at the end: $(ls "$D/conf/cache/bbs/127.0.0.1_$PORT" | wc -l) in $(ls "$D/conf/cache/bbs" | wc -l) folder"
 rm -rf "$D"

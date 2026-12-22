@@ -46,6 +46,10 @@ impl App {
         self.last_id += 1;
         let id = self.last_id;
         let proxy = self.proxy.clone();
+        session.term.syncterm.open(move || {
+            let _ = proxy.send_event(UserEvent::Cache(id));
+        });
+        let proxy = self.proxy.clone();
         session.connect(move |ev| {
             if let NetEvent::Data(d) = &ev {
                 trace::say('A', &[trace::now(), d.len() as f64], "");
@@ -274,6 +278,20 @@ impl App {
         if data && trace::on() {
             trace::say('N', &[began, trace::now() - began], "");
         }
+    }
+
+    /// The cache of the call `id` has an answer: a sound to play, a list for
+    /// the BBS, a file text waits behind.
+    pub(super) fn on_cache(&mut self, id: u64) {
+        let Some(t) = self.tab_of(id) else { return };
+        let began = trace::now();
+        let waited = self.tabs[t].session.term.syncterm.hold.is_some();
+        self.tabs[t].session.tick();
+        self.session_events(t);
+        if waited {
+            self.request_redraw();
+        }
+        trace::away(began, "cache");
     }
 
     /// Tab `t`'s call is over, and all it sent has been shown.
@@ -848,7 +866,7 @@ pub(super) fn capture_file(e: &Entry, captures: &std::path::Path, now: u64) -> P
 }
 
 /// A BBS's cache folder: its address, made safe as a file name.
-fn cache_folder(entry: &Entry) -> String {
+pub(super) fn cache_folder(entry: &Entry) -> String {
     let name: String = format!("{}_{}", entry.host, entry.port)
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })

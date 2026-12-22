@@ -556,8 +556,16 @@ impl Session {
             t.extend_from_slice(data);
         }
         self.term.feed(data);
-        let replies = self.term.take_replies();
-        if !replies.is_empty() {
+        self.shown();
+    }
+
+    /// What came of what the terminal was fed, or of time passing: replies,
+    /// events, and a transfer the BBS begins.
+    fn shown(&mut self) {
+        // (Not into a transfer: a reply that was long in coming waits for its
+        // end.)
+        if self.transfer.is_none() {
+            let replies = self.term.take_replies();
             self.send(&replies);
         }
         self.events.extend(self.term.take_events().into_iter().map(SessionEvent::Term));
@@ -870,11 +878,7 @@ impl Session {
         self.pump();
         // Sound reports, and reading again after waiting for a sound.
         self.term.poll(Instant::now());
-        let replies = self.term.take_replies();
-        if !replies.is_empty() {
-            self.send(&replies);
-        }
-        self.events.extend(self.term.take_events().into_iter().map(SessionEvent::Term));
+        self.shown();
         if let Some(t) = &mut self.transfer {
             let mut out = Vec::new();
             let (room, unsent) = line(&self.writer);
