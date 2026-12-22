@@ -14,7 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{NSObject, ProtocolObject};
+use objc2::{Message, msg_send};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_metal::{
     MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice,
@@ -30,11 +31,13 @@ pub struct Probe {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     layers: Vec<(Retained<CAMetalLayer>, Arc<AtomicUsize>)>,
     next: usize,
+    view: Retained<NSObject>,
+    said: f64,
 }
 
 impl Probe {
     /// Over `root`'s other layers, when a trace is wanted.
-    pub fn wanted(root: &CALayer) -> Option<Probe> {
+    pub fn wanted(root: &CALayer, view: &NSObject) -> Option<Probe> {
         if !trace::on() || std::env::var_os("BADTERM_TRACE_PROBE").is_some_and(|v| v == "0") {
             return None;
         }
@@ -57,11 +60,23 @@ impl Probe {
         if std::env::var_os("BADTERM_TRACE_LINK").is_some_and(|v| v == "1") {
             refreshes();
         }
-        Some(Probe { queue, layers, next: 0 })
+        Some(Probe { queue, layers, next: 0, view: view.retain(), said: 0.0 })
     }
 
     /// Within the transaction that shows a picture: the probe's share of it.
     pub fn mark(&mut self) {
+        let now = trace::now();
+        if now - self.said >= 1000.0 {
+            self.said = now;
+            // SAFETY: the view and its window are AppKit's, on the main
+            // thread; a view out of a window has none.
+            let state: usize = unsafe {
+                let window: Option<Retained<NSObject>> = msg_send![&*self.view, window];
+                window.map_or(0, |w| msg_send![&*w, occlusionState])
+            };
+            // NSWindowOcclusionStateVisible.
+            trace::say('S', &[now, f64::from(u8::from(state & 2 != 0))], "");
+        }
         objc2::rc::autoreleasepool(|_| {
             let handed = trace::now();
             let (layer, out) = &self.layers[self.next];

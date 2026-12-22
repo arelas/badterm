@@ -13,6 +13,8 @@
 //! - `P t shown`: a picture was handed over at `t` and was on the screen at
 //!   `shown` (0: never)
 //! - `R t`: the screen refreshed
+//! - `S t seen`: once a second, whether the system says any of the window
+//!   shows
 //! - `M t took what`: the main thread was away in something else, 1 ms or
 //!   more (`wait`: what is done before it sleeps; `event`: a window's event)
 //! - `G t took what`: `woke`: the main thread was woken so long after the

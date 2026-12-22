@@ -129,7 +129,7 @@ impl MacSurface {
         if srgb.is_none() {
             log::warn!("no sRGB color space: the window's colors go unmatched");
         }
-        let probe = super::mac_probe::Probe::wanted(&root);
+        let probe = super::mac_probe::Probe::wanted(&root, view);
         Ok(MacSurface {
             probe,
             root,

@@ -6,7 +6,8 @@
 # $1 = the badterm binary; $2 = a label; the window in points: $3 x $4; $5 = 1 to start maximized; $6 = settings lines (TOML);
 # $7 = more of BadTerm's environment, as NAME=value words (BADTERM_GPU=0: the CPU draws; BADTERM_GPU_CHECK=1: both, compared).
 # The board: PLAYFROM (s, default 20: what comes before goes at once), PLAYSPEED (default 1), PLAYHOLD (s, the line held after),
-# PLAYJITTER ("5-20": each packet so many ms late), PLAYREC (another recording). TRACED: the seconds paint.py sums up.
+# PLAYJITTER ("5-20": each packet so many ms late), PLAYREC (another recording). TRACED: the seconds paint.py sums up;
+# KEEP=1: the trace itself in the log (xz, base64).
 set -u
 BIN=$1; LABEL=$2; W=${3:-1440}; H=${4:-900}; MAX=${5:-0}; EXTRA=${6:-}; ENVS=${7:-}
 HERE=$(cd "$(dirname "$0")" && pwd); D=$(mktemp -d); PORT=$((47000 + RANDOM % 1000))
@@ -63,7 +64,9 @@ LOG="$D/conf/logs/badterm.log"
 python3 "$HERE/sum.py" "$D/cpu.txt" "$LOG"
 grep "pictures against" "$LOG" | sed -E "s/^[0-9-]+ [0-9:]+ +//" | tail -4
 grep -E "measuring:|window:|drawn on the|GPU|ERROR|WARN|panick" "$LOG" | grep -v "pictures against" | sed -E "s/^[0-9-]+ [0-9:]+ +//" | head -12
+python3 "$HERE/screen_state.py"
 python3 "$HERE/paint.py" "$D/trace.txt" ${TRACED:-4 23}
 python3 "$HERE/sample.py" "$D/sample.txt" 8
+[ -n "${KEEP:-}" ] && { echo "trace64 ${LABEL%% *}"; xz -9c "$D/trace.txt" | base64 | fold -w 4000; echo "trace64 end"; }
 grep "^play:" "$D/play.log" | head -6
 rm -rf "$D"

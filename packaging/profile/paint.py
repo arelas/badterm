@@ -57,6 +57,12 @@ print(
     f"pictures            : {len(shots) / secs:.1f}/s handed over, {len(seen) / secs:.1f}/s on the screen; "
     f"{sum(p[1] == 0 for p in shots)} never shown, {sum(p[1] < 0 for p in shots)} not asked about"
 )
+ticks = [r[0] for r in within(ev["R"])]
+if ticks:
+    print(f"refreshes (link)    : {len(ticks) / secs:.1f}/s, gaps {spread([b - a for a, b in zip(ticks, ticks[1:])])}")
+states = collections.Counter(int(s[1]) for s in within(ev["S"]))
+if states:
+    print(f"window (S lines)    : visible {states[1]}, not {states[0]}")
 if len(seen) > 2:
     # One refresh's pictures say the same time (to within a fraction of it).
     times = [[seen[0], 1]]
@@ -69,10 +75,6 @@ if len(seen) > 2:
     print(f"gaps on the screen  : {spread(gaps)}")
     hist = collections.Counter(round(g / (1000 / 120)) for g in gaps)
     print("gaps, in 1/120 s    : " + "  ".join(f"{k}: {100 * v / len(gaps):.1f}%" for k, v in sorted(hist.items())[:12]))
-    # The refreshes: the display link's when noted, or 1/120 s apart.
-    ticks = [r[0] for r in ev["R"] if seen[0] - 4 <= r[0] <= seen[-1] + 4]
-    if ticks:
-        print(f"refreshes (link)    : {len(ticks) / secs:.1f}/s, gaps {spread([b - a for a, b in zip(ticks, ticks[1:])])}")
     total = sum(max(1, round(g / (1000 / 120))) for g in gaps) + 1
     two = sum(n > 1 for _, n in times)
     print(
