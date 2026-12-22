@@ -231,15 +231,10 @@ impl Drop for Keeper {
 pub(crate) fn safe_path(name: &str) -> Option<PathBuf> {
     let parts: Vec<&str> = name.split('/').collect();
     let plain = |p: &str| {
-        let stem = p.split('.').next().unwrap_or("").to_ascii_uppercase();
-        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || (stem.len() == 4
-                && (stem.starts_with("COM") || stem.starts_with("LPT"))
-                && stem.as_bytes()[3].is_ascii_digit());
         !p.is_empty()
             && !p.starts_with('.')
             && !p.ends_with(['.', ' '])
-            && !device
+            && !crate::files::is_device(p)
             && !p.chars().any(|c| matches!(c, '\\' | ':' | '\0') || c.is_control())
     };
     let ok = name.len() <= 255
@@ -1114,6 +1109,10 @@ mod tests {
             "nul.txt",
             "com1",
             "LPT9.dat",
+            "COM1 .wav",
+            "nul  .a.b",
+            "lpt\u{b9}.x",
+            "conout$",
             "trailing.",
             "trailing ",
             "a\\b",
@@ -1130,6 +1129,10 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "written through the link");
         assert!(!dir.join("RIP").exists() && !dir.parent().unwrap().join("evil").exists());
+        for name in ["common.wav", "COM10", "com", "null", "aux1.x", "my com1.wav"] {
+            store(&mut st, &mut s, name, b"x");
+            assert!(dir.join(name).is_file(), "{name}");
+        }
         // An ordinary name is fine, and so is a long folder path within bounds.
         store(&mut st, &mut s, "1/2/3/4/5/6/7/8", b"x");
         assert!(dir.join("1/2/3/4/5/6/7/8").is_file());

@@ -1066,13 +1066,7 @@ pub fn sanitize_file_name(wire: &[u8]) -> String {
     if cleaned.is_empty() {
         return "download".to_string();
     }
-    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0';
-    let name = if device { format!("_{cleaned}") } else { cleaned };
+    let name = if crate::files::is_device(&cleaned) { format!("_{cleaned}") } else { cleaned };
     shorten_name(&name, MAX_NAME_BYTES)
 }
 
@@ -1595,6 +1589,7 @@ mod tests {
         assert_eq!(sanitize_file_name(b"CON"), "_CON");
         assert_eq!(sanitize_file_name(b"nul.txt"), "_nul.txt");
         assert_eq!(sanitize_file_name(b"COM1.ZIP"), "_COM1.ZIP");
+        assert_eq!(sanitize_file_name(b"COM1 .ZIP"), "_COM1 .ZIP");
         assert_eq!(sanitize_file_name(b"COM10.ZIP"), "COM10.ZIP");
         assert_eq!(sanitize_file_name(b"game."), "game");
         // A CP437 name keeps its letters.

@@ -90,11 +90,13 @@ impl Io<'_> {
     }
 }
 
-/// A file name the BBS gave, if it is only a name: no folders, no `..`.
+/// A file name the BBS gave, if it is only a name: no folders, no `..`, no
+/// device of Windows's.
 fn file_name(text: &[u8]) -> Option<String> {
     let name = std::str::from_utf8(text).ok()?.trim();
     let bad = |c: char| matches!(c, '/' | '\\' | ':' | '\0') || c.is_control();
-    (!name.is_empty() && !name.contains("..") && !name.chars().any(bad)).then(|| name.to_string())
+    let plain = !name.is_empty() && !name.contains("..") && !name.chars().any(bad) && !crate::files::is_device(name);
+    plain.then(|| name.to_string())
 }
 
 /// An icon file: BGI's `getimage` layout, 16 colors in four planes.
@@ -1920,6 +1922,7 @@ mod tests {
         let t = rip_time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(951_782_400 + 3725));
         assert_eq!((t.len(), &t[2..3], &t[5..6], &t[8..9], &t[14..]), (17, "/", "/", ".", ":05"), "{t}");
         assert_eq!(file_name(b"a/b"), None);
+        assert_eq!((file_name(b"COM1.ICN"), file_name(b"aux .icn")), (None, None));
         assert_eq!(file_name(b" x.icn "), Some("x.icn".into()));
     }
 

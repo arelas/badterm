@@ -19,6 +19,20 @@ const LOCK_WAIT: Duration = Duration::from_secs(3);
 /// or no lock: a write takes moments.
 const LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
 
+/// Whether Windows takes `name` for a device rather than a file: CON, NUL,
+/// COM1 (or COM¹) and the rest, in any case, whatever its ending, and with
+/// spaces before the dot too.
+pub(crate) fn is_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ').to_uppercase();
+    let numbered = |of: &str| {
+        stem.strip_prefix(of).is_some_and(|n| {
+            let mut n = n.chars();
+            matches!(n.next(), Some('0'..='9' | '¹' | '²' | '³')) && n.next().is_none()
+        })
+    };
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT")
+}
+
 /// Write a file of the user's own (passwords, settings, pins): the whole of
 /// it or, should anything go wrong, nothing. Only its owner can read it,
 /// and folders made for it are only theirs as well.
