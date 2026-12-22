@@ -40,9 +40,12 @@ const MAX_JXL_MEMORY: usize = 256 << 20;
 const MAX_JXL_EXTRA_CHANNELS: usize = 4;
 /// The most the cache for one BBS may hold.
 const MAX_CACHE: u64 = 256 << 20;
-/// How much of what pictures were drawn with stays here, to be drawn with
-/// again.
-const KEPT: usize = 32 << 20;
+/// How much of what pictures were drawn with stays here, ready to be drawn
+/// with again: 64 pictures of 640x400.
+const KEPT: usize = 64 << 20;
+/// A picture sent inline (in base64) of up to this is worked out at once: it
+/// takes less than a millisecond's third. A larger one is on a thread.
+const AT_ONCE: usize = 128 << 10;
 /// How much of what is said about sound may wait for one that is being read or
 /// made. Past it the rest is dropped, until all that waits has been done.
 const SAID: usize = 16 << 20;
@@ -59,23 +62,75 @@ const FILES: [&[u8]; 2] = [b"SyncTERM:C;S;", b"SyncTERM:C;Append;"];
 const SOUNDS: [&[u8]; 3] = [b"SyncTERM:A;Load;", b"SyncTERM:A;LoadBlob;", b"SyncTERM:A;Synth;"];
 
 /// Which pixels to draw: a bitmap, set where the source shows.
-#[derive(Clone, Debug, Default)]
 struct Mask {
     width: usize,
     height: usize,
-    bits: Vec<bool>,
+    /// How many bits from one row to the next, and all of them.
+    row: usize,
+    bits: Vec<u8>,
 }
 
 impl Mask {
     fn get(&self, x: usize, y: usize) -> bool {
-        x < self.width && y < self.height && self.bits[y * self.width + x]
+        let i = y * self.row + x;
+        x < self.width && y < self.height && self.bits[i / 8] & (0x80 >> (i % 8)) != 0
     }
 }
 
-/// A JPEG XL picture being decoded on a thread of its own, and what is
+/// What a file is drawn with as: the same file could be more than one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Kind {
+    Ppm,
+    Jxl,
+    Mask,
+    Font,
+}
+
+/// Something to draw with, ready.
+#[derive(Clone)]
+enum Ready {
+    Picture(Arc<Image>),
+    Mask(Arc<Mask>),
+    Font(Arc<Vec<u8>>),
+}
+
+impl Kind {
+    /// Get a file ready. A picture for the whole screen takes milliseconds
+    /// (JPEG XL, 50 and more): not for the thread that draws.
+    fn ready(self, file: Vec<u8>) -> Option<Ready> {
+        #[cfg(test)]
+        tests::READY_HERE.set(tests::READY_HERE.get() + 1);
+        match self {
+            Kind::Ppm => decode_ppm(&file).map(|p| Ready::Picture(Arc::new(p))),
+            Kind::Jxl => decode_jxl(&file).map(|p| Ready::Picture(Arc::new(p))),
+            Kind::Mask => decode_pbm(&file).map(|m| Ready::Mask(Arc::new(m))),
+            Kind::Font => Some(Ready::Font(Arc::new(file))),
+        }
+    }
+}
+
+impl Ready {
+    fn picture(self) -> Option<Arc<Image>> {
+        if let Ready::Picture(p) = self { Some(p) } else { None }
+    }
+
+    fn mask(self) -> Option<Arc<Mask>> {
+        if let Ready::Mask(m) = self { Some(m) } else { None }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Ready::Picture(p) => p.pixels.len() * 4,
+            Ready::Mask(m) => m.bits.len(),
+            Ready::Font(f) => f.len(),
+        }
+    }
+}
+
+/// A picture sent inline being worked out on a thread of its own, and what is
 /// done with it once it is.
 struct Decoding {
-    picture: Receiver<Option<Image>>,
+    picture: Receiver<Option<Ready>>,
     then: Then,
 }
 
@@ -84,6 +139,8 @@ enum Then {
     Draw(Vec<String>),
     /// Keep it in pixel buffer 0 or 1.
     Load(usize),
+    /// It is the mask buffer's.
+    Mask,
 }
 
 /// What the BBS said about sound, in order, while a sound is being read or
@@ -104,20 +161,21 @@ impl Later {
     }
 }
 
-/// The files an APC needs, as they are found (None: not there), and their
-/// names. One that is there and could not be read is not among them.
-type Found = Vec<(Option<Vec<u8>>, String)>;
+/// The files an APC needs, as they are found (None: not there, or no good),
+/// and their names. One that is there and could not be read is not among them.
+type Found = Vec<(Option<Ready>, File)>;
+type File = (Kind, String);
 
-/// The cached files pictures were drawn with, to be drawn with again; and the
-/// names of those that are not there (None), which are not looked for again
-/// until the BBS stores them or asks what is here. More than [`KEPT`] of them,
-/// and the ones used longest ago go.
+/// What the cached files pictures were drawn with are, to be drawn with again;
+/// and the names of those that are not there (None), which are not looked for
+/// again until the BBS stores them or asks what is here. More than [`KEPT`] of
+/// it, and what was used longest ago goes.
 #[derive(Default)]
 struct Kept {
     /// By name: the file, and its last use (counting uses).
-    files: HashMap<String, (Option<Arc<Vec<u8>>>, u64)>,
+    files: HashMap<File, (Option<Ready>, u64)>,
     /// Their names by their last use.
-    order: BTreeMap<u64, String>,
+    order: BTreeMap<u64, File>,
     bytes: usize,
     uses: u64,
 }
@@ -125,62 +183,64 @@ struct Kept {
 impl Kept {
     /// What one takes: at least a kilobyte, so that there are never too many
     /// to go through.
-    fn weight(file: &Option<Arc<Vec<u8>>>) -> usize {
-        1024 + file.as_ref().map_or(0, |f| f.len())
+    fn weight(file: &Option<Ready>) -> usize {
+        1024 + file.as_ref().map_or(0, Ready::bytes)
     }
 
-    fn has(&self, name: &str) -> bool {
-        self.files.contains_key(name)
+    fn has(&self, file: &File) -> bool {
+        self.files.contains_key(file)
     }
 
-    fn get(&mut self, name: &str) -> Option<Arc<Vec<u8>>> {
-        let (file, used) = self.files.get_mut(name)?;
+    fn get(&mut self, kind: Kind, name: &str) -> Option<Ready> {
+        let (ready, used) = self.files.get_mut(&(kind, name.to_string()))?;
         self.uses += 1;
-        if let Some(name) = self.order.remove(&std::mem::replace(used, self.uses)) {
-            self.order.insert(self.uses, name);
+        if let Some(file) = self.order.remove(&std::mem::replace(used, self.uses)) {
+            self.order.insert(self.uses, file);
         }
-        file.clone()
+        ready.clone()
     }
 
     /// Keep what was found. What had to go for it is returned: letting go of
     /// it takes time too.
-    fn add(&mut self, found: Found) -> Vec<Arc<Vec<u8>>> {
+    fn add(&mut self, found: Found) -> Vec<Ready> {
         let before = self.uses;
-        for (file, name) in found {
-            self.remove(&name);
+        for (ready, file) in found {
+            self.remove(&file);
             self.uses += 1;
-            let file = file.map(Arc::new);
-            self.bytes += Kept::weight(&file);
-            self.order.insert(self.uses, name.clone());
-            self.files.insert(name, (file, self.uses));
+            self.bytes += Kept::weight(&ready);
+            self.order.insert(self.uses, file.clone());
+            self.files.insert(file, (ready, self.uses));
         }
         let mut gone = Vec::new();
         while self.bytes > KEPT {
             // (Not what was just found: it is about to be drawn with.)
-            let Some((_, name)) = self.order.first_key_value().filter(|(used, _)| **used <= before) else { break };
-            gone.extend(self.remove(&name.clone()));
+            let Some((_, file)) = self.order.first_key_value().filter(|(used, _)| **used <= before) else { break };
+            gone.extend(self.remove(&file.clone()));
         }
         gone
     }
 
-    fn remove(&mut self, name: &str) -> Option<Arc<Vec<u8>>> {
-        let (file, used) = self.files.remove(name)?;
+    fn remove(&mut self, file: &File) -> Option<Ready> {
+        let (ready, used) = self.files.remove(file)?;
         self.order.remove(&used);
-        self.bytes -= Kept::weight(&file);
-        file
+        self.bytes -= Kept::weight(&ready);
+        ready
+    }
+
+    fn remove_all(&mut self, which: impl Fn(&File, &Option<Ready>) -> bool) -> Vec<Ready> {
+        let these: Vec<File> = self.files.iter().filter(|(f, r)| which(f, &r.0)).map(|(f, _)| f.clone()).collect();
+        these.iter().filter_map(|f| self.remove(f)).collect()
     }
 
     /// The BBS stores `name`: what it was before (also under its name in
     /// another case, the same file to some systems) is not what it is now.
-    fn forget(&mut self, name: &str) {
-        let same: Vec<String> = self.files.keys().filter(|n| n.eq_ignore_ascii_case(name)).cloned().collect();
-        same.iter().for_each(|n| _ = self.remove(n));
+    fn forget(&mut self, name: &str) -> Vec<Ready> {
+        self.remove_all(|(_, n), _| n.eq_ignore_ascii_case(name))
     }
 
     /// What was not there may be there now.
     fn look_again(&mut self) {
-        let missing: Vec<String> = self.files.iter().filter(|(_, f)| f.0.is_none()).map(|(n, _)| n.clone()).collect();
-        missing.iter().for_each(|n| _ = self.remove(n));
+        self.remove_all(|_, ready| ready.is_none());
     }
 }
 
@@ -189,6 +249,10 @@ pub struct SyncTerm {
     /// Where this BBS's files are cached; no cache without one. Set before
     /// the BBS says anything.
     pub cache_dir: Option<PathBuf>,
+    /// This is no call but a file that is looked at, and nobody polls the
+    /// terminal: all is done as it is read, and nothing waits. Set before
+    /// that.
+    pub at_once: bool,
     /// The way to the cache, once it is needed ([`SyncTerm::open`]).
     keeper: Option<Keeper>,
     /// An APC that draws with cached files being read, and the files.
@@ -206,9 +270,9 @@ pub struct SyncTerm {
     /// go before each.
     places: VecDeque<(usize, Receiver<Vec<u8>>)>,
     /// The two pixel buffers (`B=0`, `B=1`).
-    buffers: [Option<Image>; 2],
+    buffers: [Option<Arc<Image>>; 2],
     /// The mask buffer (`MBUF`).
-    mask: Option<Mask>,
+    mask: Option<Arc<Mask>>,
     /// Sound slots and what the channels are playing.
     pub audio: Audio,
     /// Sound for the front end to play.
@@ -217,7 +281,7 @@ pub struct SyncTerm {
     pub hold: Option<Instant>,
     /// The most the cache may hold, in bytes: 0 for [`MAX_CACHE`].
     pub(crate) limit: u64,
-    /// A JPEG XL picture decoding (see [`SyncTerm::poll`]).
+    /// A picture sent inline decoding (see [`SyncTerm::poll`]).
     decoding: Option<Decoding>,
 }
 
@@ -243,6 +307,9 @@ impl<'a> Args<'a> {
 }
 
 pub(crate) fn decode_b64(data: &str) -> Option<Vec<u8>> {
+    if let Ok(bytes) = BASE64.decode(data.as_bytes()) {
+        return Some(bytes);
+    }
     let data: String = data.chars().filter(|c| !c.is_whitespace()).collect();
     BASE64.decode(data.as_bytes()).or_else(|_| BASE64_NOPAD.decode(data.trim_end_matches('=').as_bytes())).ok()
 }
@@ -293,19 +360,19 @@ fn decode_ppm(data: &[u8]) -> Option<Image> {
         return None;
     }
     // A PPM's samples are BT.709's: to linear light, then to sRGB.
-    let table: Vec<u32> = (0..=max).map(|v| bt709_to_srgb(v as f64 / max as f64)).collect();
-    let scale = |v: usize| table[v.min(max)];
-    let n = width * height;
-    let samples: Vec<usize> = if raw {
-        data.get(start..start + n * 3)?.iter().map(|&b| b as usize).collect()
-    } else {
-        plain_numbers(data.get(start - 1..)?).take(n * 3).collect()
-    };
-    if samples.len() < n * 3 {
-        return None;
+    let mut table = [0; 256];
+    for (v, to) in table.iter_mut().enumerate() {
+        *to = bt709_to_srgb(v.min(max) as f64 / max as f64);
     }
-    let pixels = samples.chunks(3).map(|c| solid(scale(c[0]) << 16 | scale(c[1]) << 8 | scale(c[2]))).collect();
-    Some(Image { width, height, pixels })
+    let rgb = |[r, g, b]: [u8; 3]| solid(table[r as usize] << 16 | table[g as usize] << 8 | table[b as usize]);
+    let n = width * height;
+    let pixels: Vec<u32> = if raw {
+        data.get(start..start + n * 3)?.as_chunks().0.iter().map(|&c| rgb(c)).collect()
+    } else {
+        let samples: Vec<u8> = plain_numbers(data.get(start - 1..)?).take(n * 3).map(|v| v.min(255) as u8).collect();
+        samples.as_chunks().0.iter().map(|&c| rgb(c)).collect()
+    };
+    (pixels.len() == n).then_some(Image { width, height, pixels })
 }
 
 /// A BT.709 sample (0 to 1) as an 8-bit sRGB one, as CTerm says a PPM's
@@ -328,25 +395,18 @@ fn decode_pbm(data: &[u8]) -> Option<Mask> {
     if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
         return None;
     }
-    let bits = if raw {
+    if raw {
         // Rows are padded to whole bytes.
         let row = width.div_ceil(8);
-        let d = data.get(start..start + row * height)?;
-        (0..height).flat_map(|y| (0..width).map(move |x| d[y * row + x / 8] & (0x80 >> (x % 8)) != 0)).collect()
-    } else {
-        let bits: Vec<bool> = data
-            .get(start - 1..)?
-            .iter()
-            .filter(|b| matches!(b, b'0' | b'1'))
-            .take(width * height)
-            .map(|&b| b == b'1')
-            .collect();
-        if bits.len() < width * height {
-            return None;
-        }
-        bits
-    };
-    Some(Mask { width, height, bits })
+        let bits = data.get(start..start + row * height)?.to_vec();
+        return Some(Mask { width, height, row: row * 8, bits });
+    }
+    let (mut bits, mut n) = (vec![0; (width * height).div_ceil(8)], 0);
+    for b in data.get(start - 1..)?.iter().filter(|b| matches!(b, b'0' | b'1')).take(width * height) {
+        bits[n / 8] |= (b - b'0') << (7 - n % 8);
+        n += 1;
+    }
+    (n == width * height).then_some(Mask { width, height, row: width, bits })
 }
 
 /// A JPEG XL picture, in sRGB. Its header is read first, and a picture too
@@ -403,7 +463,7 @@ impl SyncTerm {
     /// [`SyncTerm::poll`], once until that is called; without it that is
     /// found at the next poll.
     pub fn open(&mut self, wake: impl Fn() + Send + 'static) {
-        self.keeper = Some(Keeper::start(self.cache_dir.clone(), self.max(), Some(Bell::new(wake))));
+        self.keeper = Some(Keeper::start(self.cache_dir.clone(), self.max(), Some(Bell::new(wake)), self.at_once));
     }
 
     /// The call is over: what is not on the disk yet goes there, beside the
@@ -412,9 +472,16 @@ impl SyncTerm {
         self.keeper = None;
     }
 
+    /// Letting go of a large picture takes a while: the cache's thread does.
+    fn let_go(&mut self, gone: Vec<Ready>) {
+        if !gone.is_empty() {
+            self.keeper().tell(0, move |_| drop(gone));
+        }
+    }
+
     fn keeper(&mut self) -> &mut Keeper {
-        let (dir, max) = (&self.cache_dir, self.max());
-        let keeper = self.keeper.get_or_insert_with(|| Keeper::start(dir.clone(), max, None));
+        let (dir, max, at_once) = (&self.cache_dir, self.max(), self.at_once);
+        let keeper = self.keeper.get_or_insert_with(|| Keeper::start(dir.clone(), max, None, at_once));
         keeper.go_on();
         keeper
     }
@@ -426,13 +493,18 @@ impl SyncTerm {
         if is(&FILES) {
             // (What was drawn with it before is not what it is now.)
             if let Some(name) = data.split(|&b| b == b';').nth(2).and_then(|n| std::str::from_utf8(n).ok()) {
-                self.kept.forget(name);
+                let gone = self.kept.forget(name);
+                self.let_go(gone);
             }
             let file = std::mem::take(data);
             self.keeper().tell(file.len(), move |cache| cache.take_in(&file));
             return true;
         }
         if is(&SOUNDS) {
+            // (Nobody hears a file that is looked at.)
+            if self.at_once {
+                return true;
+            }
             let sound = std::mem::take(data);
             let slot = audio::slot_of(&sound);
             if self.dropping {
@@ -455,20 +527,20 @@ impl SyncTerm {
         let mut fields: Vec<&str> = rest.split(';').collect();
         let kind = fields.remove(0);
         let verb = if fields.is_empty() { "" } else { fields.remove(0) };
-        let files: Vec<String> = files_of(kind, verb, &fields).map(str::to_string).collect();
-        if !read && files.iter().any(|name| !self.kept.has(name)) {
+        let files: Vec<File> = files_of(kind, verb, &fields).map(|(kind, name)| (kind, name.to_string())).collect();
+        if !read && files.iter().any(|file| !self.kept.has(file)) {
             // (All it needs: making room for one may have another go.)
             use std::io::ErrorKind::{IsADirectory, NotADirectory, NotFound};
-            let read = |cache: &mut cache::Cache, name: String| match cache.read(&name) {
-                Ok(file) => Some((Some(file), name)),
-                Err(e) if matches!(e.kind(), NotFound | IsADirectory | NotADirectory) => Some((None, name)),
+            let read = |cache: &mut cache::Cache, file: File| match cache.read(&file.1) {
+                Ok(bytes) => Some((file.0.ready(bytes), file)),
+                Err(e) if matches!(e.kind(), NotFound | IsADirectory | NotADirectory) => Some((None, file)),
                 Err(e) => {
-                    log::warn!("cache: {name}: {e}");
+                    log::warn!("cache: {}: {e}", file.1);
                     None
                 }
             };
             let files =
-                self.keeper().ask(0, move |cache| files.into_iter().filter_map(|name| read(cache, name)).collect());
+                self.keeper().ask(0, move |cache| files.into_iter().filter_map(|file| read(cache, file)).collect());
             self.wanted = Some((files, std::mem::take(data)));
             self.poll(Instant::now(), screen);
             return true;
@@ -485,57 +557,50 @@ impl SyncTerm {
                     Err(TryRecvError::Empty) => self.places.push_back((replies.len(), list)),
                 }
             }
-            ("C", "DrawJXL" | "DrawJXLBlob") => {
+            (
+                "C",
+                "DrawPPM" | "DrawPPMBlob" | "DrawJXL" | "DrawJXLBlob" | "LoadPPM" | "LoadPPMBlob" | "LoadJXL"
+                | "LoadJXLBlob" | "LoadPBM" | "LoadPBMBlob",
+            ) => {
                 let Some((&last, opts)) = fields.split_last() else { return true };
-                if let Some(bytes) = self.bytes(verb, last) {
-                    self.decode_later(bytes, Then::Draw(opts.iter().map(|o| o.to_string()).collect()), screen);
+                let kind = kind_of(verb);
+                let then = if verb.starts_with("Draw") {
+                    Then::Draw(opts.iter().map(|o| o.to_string()).collect())
+                } else if kind == Kind::Mask {
+                    Then::Mask
+                } else {
+                    Then::Load(Args { fields: opts.to_vec() }.num("B").unwrap_or(0).clamp(0, 1) as usize)
+                };
+                if !verb.ends_with("Blob") {
+                    let ready = self.kept.get(kind, last);
+                    self.done(ready, then, screen);
+                } else if kind != Kind::Jxl && last.len() <= AT_ONCE {
+                    self.done(decode_b64(last).and_then(|b| kind.ready(b)), then, screen);
+                } else {
+                    let from = data.len() - last.len();
+                    self.decode_later(std::mem::take(data), from, kind, then, screen);
                 }
-            }
-            ("C", "LoadJXL" | "LoadJXLBlob") => {
-                let Some((&last, opts)) = fields.split_last() else { return true };
-                let b = Args { fields: opts.to_vec() }.num("B").unwrap_or(0).clamp(0, 1) as usize;
-                match self.bytes(verb, last) {
-                    Some(bytes) => self.decode_later(bytes, Then::Load(b), screen),
-                    None => self.buffers[b] = None,
-                }
-            }
-            ("C", "DrawPPM" | "DrawPPMBlob") => {
-                let Some((&last, opts)) = fields.split_last() else { return true };
-                let args = Args { fields: opts.to_vec() };
-                if let Some(img) = self.load(verb, last) {
-                    self.draw(&img, &args, screen);
-                }
-            }
-            ("C", "LoadPPM" | "LoadPPMBlob") => {
-                let Some((&last, opts)) = fields.split_last() else { return true };
-                let args = Args { fields: opts.to_vec() };
-                let b = args.num("B").unwrap_or(0).clamp(0, 1) as usize;
-                self.buffers[b] = self.load(verb, last);
             }
             // A cached font into a font slot.
             ("C", "SetFont") => {
                 let (Some(slot), Some(name)) = (fields.first(), fields.get(1)) else { return true };
-                if let (Ok(slot), Some(data)) = (slot.trim().parse::<u8>(), self.kept.get(name))
+                if let (Ok(slot), Some(Ready::Font(data))) =
+                    (slot.trim().parse::<u8>(), self.kept.get(Kind::Font, name))
                     && !screen.look.load_font(slot, &data)
                 {
                     log::debug!("not loading {name} ({} bytes) into font slot {slot}", data.len());
                 }
             }
-            ("C", "LoadPBM" | "LoadPBMBlob") => {
-                let Some(&last) = fields.last() else { return true };
-                self.mask = self.bytes(verb, last).and_then(|b| decode_pbm(&b));
-            }
             ("P", "Copy") => {
                 let args = Args { fields };
                 let b = args.num("B").unwrap_or(0).clamp(0, 1) as usize;
-                self.buffers[b] = Some(copy(screen, &args));
+                self.buffers[b] = Some(Arc::new(copy(screen, &args)));
             }
             ("P", "Paste") => {
                 let args = Args { fields };
                 let b = args.num("B").unwrap_or(0).clamp(0, 1) as usize;
-                if let Some(img) = self.buffers[b].take() {
+                if let Some(img) = self.buffers[b].clone() {
                     self.draw(&img, &args, screen);
-                    self.buffers[b] = Some(img);
                 }
             }
             // JPEG XL is always there.
@@ -577,45 +642,48 @@ impl SyncTerm {
         true
     }
 
-    /// Decode a JPEG XL picture on a thread of its own, holding the text
-    /// after it until it is done (see [`SyncTerm::poll`]): a
-    /// frame can take 50 ms or more, and the window goes on answering
-    /// meanwhile. Where there are no threads (the web), here and now.
-    #[cfg(not(target_family = "wasm"))]
-    fn decode_later(&mut self, bytes: Arc<Vec<u8>>, then: Then, _screen: &mut Screen) {
-        let (tx, rx) = channel();
+    /// Work out a picture sent inline (an APC, its base64 `from` there on) on a
+    /// thread of its own, holding the text after it until it is done (see
+    /// [`SyncTerm::poll`]): a JPEG XL frame can take 50 ms or more, and the
+    /// window goes on answering meanwhile. Where there are no threads (the
+    /// web), here and now.
+    fn decode_later(&mut self, apc: Vec<u8>, from: usize, kind: Kind, then: Then, screen: &mut Screen) {
+        let ready = move || kind.ready(decode_b64(std::str::from_utf8(&apc[from..]).ok()?)?);
+        if self.at_once || cfg!(target_family = "wasm") {
+            return self.done(ready(), then, screen);
+        }
+        let (tx, picture) = channel();
+        let bell = self.keeper.as_ref().and_then(Keeper::bell);
         let decoder = move || {
-            let _ = tx.send(decode_jxl(&bytes));
+            // (A picture that is more than the decoder can take is none.)
+            let ready = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ready)).ok().flatten();
+            let _ = tx.send(ready);
+            bell.inspect(|b| b.ring());
         };
-        match std::thread::Builder::new().name("jxl".into()).spawn(decoder) {
+        match std::thread::Builder::new().name("picture".into()).spawn(decoder) {
             Ok(_) => {
-                self.decoding = Some(Decoding { picture: rx, then });
+                self.decoding = Some(Decoding { picture, then });
                 self.hold = Some(Instant::now());
             }
-            Err(e) => log::warn!("not drawing a JPEG XL picture: {e}"),
+            Err(e) => log::warn!("not drawing a picture: {e}"),
         }
     }
 
-    #[cfg(target_family = "wasm")]
-    fn decode_later(&mut self, bytes: Arc<Vec<u8>>, then: Then, screen: &mut Screen) {
-        let picture = decode_jxl(&bytes);
-        self.done(picture, then, screen);
-    }
-
-    /// A decoded picture drawn, or kept in a buffer.
-    fn done(&mut self, picture: Option<Image>, then: Then, screen: &mut Screen) {
+    /// A picture that is ready drawn, or kept in a buffer.
+    fn done(&mut self, ready: Option<Ready>, then: Then, screen: &mut Screen) {
         match then {
             Then::Draw(opts) => {
-                if let Some(img) = picture {
+                if let Some(img) = ready.and_then(Ready::picture) {
                     self.draw(&img, &Args { fields: opts.iter().map(String::as_str).collect() }, screen);
                 }
             }
-            Then::Load(b) => self.buffers[b] = picture,
+            Then::Load(b) => self.buffers[b] = ready.and_then(Ready::picture),
+            Then::Mask => self.mask = ready.and_then(Ready::mask),
         }
     }
 
     /// Take up what has come of what was asked: a file to draw with, a sound
-    /// for its slot and what was said after it, a JPEG XL picture decoded.
+    /// for its slot and what was said after it, a picture decoded.
     /// Text that has to wait for one goes on waiting, a little at a time
     /// (`hold`), until it is there.
     pub fn poll(&mut self, now: Instant, screen: &mut Screen) {
@@ -628,9 +696,7 @@ impl SyncTerm {
                 Err(TryRecvError::Empty) => {}
                 found => {
                     let gone = self.kept.add(found.unwrap_or_default());
-                    if !gone.is_empty() {
-                        self.keeper().tell(0, move |_| drop(gone));
-                    }
+                    self.let_go(gone);
                     if let Some((_, mut apc)) = self.wanted.take() {
                         self.hold = self.hold.map(|_| now);
                         self.run(&mut apc, screen, &mut Vec::new(), true);
@@ -759,16 +825,6 @@ impl SyncTerm {
         out
     }
 
-    /// A file by verb: a cached one's name, or a base64 blob.
-    fn bytes(&mut self, verb: &str, arg: &str) -> Option<Arc<Vec<u8>>> {
-        if verb.ends_with("Blob") { decode_b64(arg).map(Arc::new) } else { self.kept.get(arg) }
-    }
-
-    /// The same, a PPM picture.
-    fn load(&mut self, verb: &str, arg: &str) -> Option<Image> {
-        decode_ppm(&self.bytes(verb, arg)?)
-    }
-
     fn max(&self) -> u64 {
         if self.limit == 0 { MAX_CACHE } else { self.limit }
     }
@@ -798,7 +854,7 @@ impl SyncTerm {
         let mask = if args.flag("MBUF") {
             self.mask.clone()
         } else if let Some(file) = args.text("MFILE") {
-            match self.kept.get(file).and_then(|b| decode_pbm(&b)) {
+            match self.kept.get(Kind::Mask, file).and_then(Ready::mask) {
                 Some(m) if m.width >= sw && m.height >= sh => Some(m),
                 _ => return log::debug!("not drawing a picture: its mask {file:?} is missing or small"),
             }
@@ -810,11 +866,9 @@ impl SyncTerm {
             };
             let (w, h) = (size("MW", sw), size("MH", sh));
             match decode_b64(bits) {
-                Some(b) if b.len() * 8 >= (w * h).max(sw * sh) => Some(Mask {
-                    width: w,
-                    height: h,
-                    bits: (0..w * h).map(|i| b[i / 8] & (0x80 >> (i % 8)) != 0).collect(),
-                }),
+                Some(bits) if bits.len() * 8 >= (w * h).max(sw * sh) => {
+                    Some(Arc::new(Mask { width: w, height: h, row: w, bits }))
+                }
                 _ => return log::debug!("not drawing a picture: its mask is short"),
             }
         } else {
@@ -823,9 +877,18 @@ impl SyncTerm {
         if sw == 0 || sh == 0 {
             return;
         }
+        // Which of the picture's columns and rows each of the screen's shows,
+        // from the first that does.
+        let (across, down) = screen.size_px();
+        let shown = |at: isize, n: usize, zoom: usize, flip: bool, all: usize| -> (isize, Vec<usize>) {
+            let (from, to) = (at.max(0), (at + (n * zoom) as isize).min(all as isize));
+            let of = |x| (x - at) as usize / zoom;
+            (from, (from..to).map(|x| if flip { n - 1 - of(x) } else { of(x) }).collect())
+        };
+        let (left, columns) = shown(dx, sw, zx, fx, across);
+        let (top, rows) = shown(dy, sh, zy, fy, down);
         screen.draw_pixels((dx, dy, sw * zx, sh * zy), |x, y| {
-            let (i, j) = ((x - dx) as usize / zx, (y - dy) as usize / zy);
-            let (i, j) = (if fx { sw - 1 - i } else { i }, if fy { sh - 1 - j } else { j });
+            let (i, j) = (columns[(x - left) as usize], rows[(y - top) as usize]);
             if mask.as_ref().is_some_and(|m| !m.get(mx + i, my + j)) {
                 return 0;
             }
@@ -835,15 +898,24 @@ impl SyncTerm {
 }
 
 /// The cached files an APC (`kind;verb;fields`) draws with.
-fn files_of<'a>(kind: &str, verb: &str, fields: &[&'a str]) -> impl Iterator<Item = &'a str> + use<'a> {
+fn files_of<'a>(kind: &str, verb: &str, fields: &[&'a str]) -> impl Iterator<Item = (Kind, &'a str)> + use<'a> {
     let file = match (kind, verb) {
-        ("C", "DrawJXL" | "LoadJXL" | "DrawPPM" | "LoadPPM" | "LoadPBM") => fields.last(),
-        ("C", "SetFont") => fields.get(1),
+        ("C", "DrawJXL" | "LoadJXL" | "DrawPPM" | "LoadPPM" | "LoadPBM") => fields.last().map(|n| (kind_of(verb), *n)),
+        ("C", "SetFont") => fields.get(1).map(|n| (Kind::Font, *n)),
         _ => None,
     };
     let draws = kind == "C" && verb.starts_with("Draw") || (kind, verb) == ("P", "Paste");
     let mask = Args { fields: fields.to_vec() }.text("MFILE").filter(|_| draws);
-    file.copied().into_iter().chain(mask)
+    file.into_iter().chain(mask.map(|n| (Kind::Mask, n)))
+}
+
+/// What a picture is, by the verb that draws or loads it.
+fn kind_of(verb: &str) -> Kind {
+    match verb.trim_end_matches("Blob") {
+        "LoadPBM" => Kind::Mask,
+        "DrawJXL" | "LoadJXL" => Kind::Jxl,
+        _ => Kind::Ppm,
+    }
 }
 
 /// Wait until the calls that are over have their last files on the disk, but
@@ -872,6 +944,11 @@ fn copy(screen: &Screen, args: &Args) -> Image {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// How many files this thread got ready.
+        pub(super) static READY_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// Handled, and all that came of it done.
     pub(super) fn apc(st: &mut SyncTerm, screen: &mut Screen, s: &str) -> Vec<u8> {
         let mut replies = Vec::new();
@@ -893,7 +970,11 @@ mod tests {
         assert_eq!((m.width, m.height), (10, 2));
         assert!(m.get(0, 0) && m.get(1, 0) && !m.get(2, 0) && m.get(9, 0) && !m.get(0, 1));
         let m = decode_pbm(b"P1 3 1 1 0 1").unwrap();
-        assert_eq!(m.bits, [true, false, true]);
+        assert_eq!(
+            [m.get(0, 0), m.get(1, 0), m.get(2, 0), m.get(3, 0), m.get(0, 1)],
+            [true, false, true, false, false]
+        );
+        assert!(decode_pbm(b"P1 3 1 1 0").is_none() && decode_ppm(b"P3 2 1 15 15 0 0 0 0").is_none());
         assert!(decode_ppm(b"P6 99999 1 255 x").is_none());
     }
 
@@ -902,23 +983,25 @@ mod tests {
     #[test]
     fn what_is_drawn_with_is_kept_within_bounds() {
         let mut kept = Kept::default();
-        let third = || Some(vec![7; KEPT / 3]);
-        let file = |n: &str| (third(), n.to_string());
+        let third = || Some(Ready::Font(Arc::new(vec![7; KEPT / 3])));
+        let named = |n: &str| (Kind::Font, n.to_string());
+        let file = |n: &str| (third(), named(n));
         assert!(kept.add(vec![file("a"), file("b")]).is_empty());
-        assert!(kept.get("a").is_some() && kept.get("none").is_none());
+        assert!(kept.get(Kind::Font, "a").is_some() && kept.get(Kind::Font, "none").is_none());
+        assert!(!kept.has(&(Kind::Mask, "a".into())), "it is no mask yet");
         assert_eq!(kept.add(vec![file("c")]).len(), 1);
-        assert!(kept.has("a") && !kept.has("b") && kept.has("c"));
+        assert!(kept.has(&named("a")) && !kept.has(&named("b")) && kept.has(&named("c")));
         // What an APC needs is all there, however large.
         assert_eq!(kept.add(vec![file("d"), file("e"), file("f"), file("g")]).len(), 2);
-        assert!(["d", "e", "f", "g"].iter().all(|n| kept.get(n).is_some()));
+        assert!(["d", "e", "f", "g"].iter().all(|n| kept.get(Kind::Font, n).is_some()));
         for i in 0..KEPT / 1000 {
-            kept.add(vec![(None, i.to_string())]);
+            kept.add(vec![(None, named(&i.to_string()))]);
         }
         assert_eq!((kept.bytes, kept.files.len(), kept.order.len()), (KEPT, KEPT / 1024, KEPT / 1024));
-        assert!(!kept.has("g") && kept.has(&(KEPT / 1000 - 1).to_string()));
-        kept.add(vec![file("Here"), (None, "there".into())]);
+        assert!(!kept.has(&named("g")) && kept.has(&named(&(KEPT / 1000 - 1).to_string())));
+        kept.add(vec![file("Here"), (None, named("there"))]);
         kept.look_again();
-        assert!(kept.has("Here") && !kept.has("there"));
+        assert!(kept.has(&named("Here")) && !kept.has(&named("there")));
         kept.forget("hERE");
         assert_eq!((kept.files.len(), kept.order.len(), kept.bytes), (0, 0, 0));
     }

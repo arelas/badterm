@@ -97,6 +97,7 @@ pub fn load_file(data: &[u8], name: &str, font: u8, screen_only: bool) -> Art {
     let font = if font != 0 { font } else { sauce.as_ref().map_or(0, Sauce::cterm_font) };
     let rows = if screen_only { 25 } else { art_rows(content, cols, sauce.as_ref().map_or(0, |s| s.lines.into())) };
     let mut term = Terminal::new(cols, rows, 0);
+    term.syncterm.at_once = true;
     let avatar = sauce.as_ref().is_some_and(|s| s.data_type == 1 && s.file_type == 5) || ext == "avt";
     if avatar {
         term.encoding = badterm_core::Encoding::Avatar;

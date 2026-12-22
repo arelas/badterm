@@ -607,7 +607,10 @@ impl Terminal {
             self.byte(b);
             at += 1;
             if self.syncterm.hold.is_some() {
-                break;
+                if !self.syncterm.at_once {
+                    break;
+                }
+                self.syncterm.hold = None;
             }
             // A RIP file transfer: the rest is the protocol's.
             if let Some(block) = self.rip.as_mut().and_then(|r| r.block.take()) {

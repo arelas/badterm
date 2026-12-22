@@ -63,7 +63,7 @@ impl Bell {
         Arc::new(Bell { ring: Mutex::new(Box::new(ring)), rung: AtomicBool::new(false) })
     }
 
-    fn ring(&self) {
+    pub fn ring(&self) {
         if !self.rung.swap(true, AcqRel) {
             self.ring.lock().unwrap_or_else(|e| e.into_inner())();
         }
@@ -126,7 +126,11 @@ impl Keeper {
     /// Start on the cache `dir` (none: nothing is kept, and sounds are still
     /// worked out), which may hold `max` bytes: what it holds is read now,
     /// before the BBS asks. `wake` is called when something has an answer.
-    pub fn start(dir: Option<PathBuf>, max: u64, wake: Option<Arc<Bell>>) -> Keeper {
+    /// Its thread, started; none if it is to be done `at_once`, where it is asked.
+    pub fn start(dir: Option<PathBuf>, max: u64, wake: Option<Arc<Bell>>, at_once: bool) -> Keeper {
+        if at_once {
+            return Keeper::here(dir, max);
+        }
         let (jobs, asked) = channel();
         let (waiting, over) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
         let (d, k, w, o) = (dir.clone(), wake.clone(), waiting.clone(), over.clone());
@@ -154,8 +158,13 @@ impl Keeper {
     pub fn go_on(&mut self) {
         if self.thread.as_ref().is_some_and(|t| t.is_finished()) {
             log::warn!("cache: its thread ended: starting another");
-            *self = Keeper::start(self.dir.clone(), self.max, self.wake.clone());
+            *self = Keeper::start(self.dir.clone(), self.max, self.wake.clone(), false);
         }
+    }
+
+    /// How the window is told: for what is done on other threads.
+    pub fn bell(&self) -> Option<Arc<Bell>> {
+        self.wake.clone()
     }
 
     /// The window looks for answers now: of those that come from here on it is
@@ -976,7 +985,8 @@ fn stage(aside: &Path, part: &Part) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::super::SyncTerm;
-    use super::super::tests::{apc, scratch, store, wav};
+    use super::super::tests::{READY_HERE, apc, scratch, store, wav};
+    use super::super::{Kind, Ready};
     use super::*;
     use crate::ansi::{TermEvent, Terminal};
     use crate::audio::AudioOp;
@@ -1393,6 +1403,154 @@ mod tests {
         done(&dir);
     }
 
+    /// Large pictures of one color, and a mask that shows every other four
+    /// pixels.
+    fn pictures(side: usize) -> Vec<(&'static str, Vec<u8>)> {
+        let ppm = |rgb: [u8; 3]| [format!("P6 {side} {side} 255\n").into_bytes(), rgb.repeat(side * side)].concat();
+        let mask = [format!("P4 {side} {side}\n").into_bytes(), vec![0xF0; side * side / 8]].concat();
+        vec![("red", ppm([255, 0, 0])), ("blue", ppm([0, 0, 255])), ("half", mask)]
+    }
+
+    /// A picture is worked out beside the window, however it came, and the text
+    /// after it waits: it is over what was there before, and under what comes
+    /// after. Drawn again it is there at once.
+    #[test]
+    fn a_picture_is_drawn_ready_and_in_its_place() {
+        let files = pictures(400);
+        let files: Vec<(&str, &[u8])> = files.iter().map(|(n, f)| (*n, &f[..])).collect();
+        let (dir, mut t, gate) = stuck("ready", &files);
+        drop(gate);
+        READY_HERE.set(0);
+        let (red, blue, mask) = (BASE64.encode(files[0].1), BASE64.encode(files[1].1), BASE64.encode(files[2].1));
+        let ways = [
+            vec!["C;DrawPPM;red".to_string()],
+            vec!["C;LoadPPM;B=1;red".into(), "P;Paste;B=1".into()],
+            vec![format!("C;DrawPPMBlob;{red}")],
+            vec![format!("C;LoadPPMBlob;B=0;{red}"), "P;Paste;B=0".into()],
+        ];
+        for (i, way) in ways.iter().chain(&ways).enumerate() {
+            // Blue; red over it, with an x on it; blue through a mask, with a y.
+            t.feed(b"\x1b[0m\x1b[2J\x1b[H");
+            say(&mut t, "C;DrawPPM;DX=8;blue");
+            t.feed(b"abc");
+            way.iter().for_each(|w| say(&mut t, w));
+            t.feed(b"\x1b[1;2Hx");
+            let inline = i % 4 > 1;
+            assert_eq!(t.showing(), i == 0 || inline, "{i}: what is at hand is drawn at once");
+            if inline {
+                say(&mut t, &format!("C;LoadPBMBlob;{mask}"));
+                say(&mut t, &format!("C;DrawPPMBlob;DX=80;MBUF;{blue}"));
+            } else {
+                say(&mut t, "C;DrawPPM;DX=80;MFILE=half;blue");
+            }
+            t.feed(b"\x1b[1;12Hy\x1b[6n");
+            until(&mut t, |t| (!t.showing()).then_some(()));
+            assert_eq!(t.take_replies(), b"\x1b[1;13R", "{i}");
+            assert_eq!(row(&t), "axc        y", "{i}");
+            let at = |x, y| t.screen.pixel_at(x, y);
+            assert_eq!([at(4, 4), at(20, 4), at(20, 100)], [0xFF0000; 3], "{i}: red over what was there");
+            assert!((8..16).chain(88..96).all(|x| at(x, 1) == 0), "{i}: text over the pictures before it");
+            assert_eq!([at(80, 100), at(84, 100), at(402, 100)], [0x0000FF, 0xFF0000, 0x0000FF], "{i}: blue between");
+        }
+        // (Only the mask is small enough to be worked out here.)
+        assert_eq!(READY_HERE.get(), 4);
+        // A picture stored anew is the new one.
+        send(&mut t, "RED", files[1].1);
+        send(&mut t, "red", files[1].1);
+        say(&mut t, "C;DrawPPM;red");
+        until(&mut t, |t| (!t.showing()).then_some(()));
+        assert_eq!(t.screen.pixel_at(20, 100), 0x0000FF);
+        done(&dir);
+    }
+
+    /// Text, pictures of every kind and questions, all at once and in pieces of
+    /// any size: the screen and the answers are what they are when each waits
+    /// for the one before it to be done.
+    #[test]
+    fn all_is_drawn_in_the_order_it_was_sent() {
+        let files = pictures(184);
+        assert!(files[0].1.len() * 4 / 3 > super::super::AT_ONCE, "worked out on a thread, sent inline");
+        let files: Vec<(&str, &[u8])> = files.iter().map(|(n, f)| (*n, &f[..])).collect();
+        let green: &[u8] = include_bytes!("../../tests/data/green4x2.jxl");
+        let mut seed = 7u64;
+        let mut any = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for round in 0..4 {
+            let mut said: Vec<Vec<u8>> = Vec::new();
+            for i in 0..40 {
+                let (x, y) = (any(600), any(300));
+                let color = ["red", "blue", "none"][any(3)];
+                let blob = BASE64.encode(files[any(2)].1);
+                let place = format!("DX={x};DY={y}");
+                let apc = |what: String| format!("\x1b_SyncTERM:{what}\x1b\\").into_bytes();
+                said.push(match any(14) {
+                    0 => apc(format!("C;DrawPPM;{place};{color}")),
+                    1 => apc(format!("C;DrawPPM;{place};MFILE=half;{color}")),
+                    2 => apc(format!("C;DrawPPMBlob;{place};{blob}")),
+                    3 => apc(format!("C;DrawPPMBlob;{place};MFILE=half;{blob}")),
+                    4 => apc(format!("C;LoadPPM;B={};{color}", i % 2)),
+                    5 => apc(format!("C;LoadPPMBlob;B={};{blob}", i % 2)),
+                    6 => apc(format!("P;Paste;{place};B={}", i % 2)),
+                    7 => apc(format!("P;Copy;X={x};Y={y};W=90;H=70;B={}", i % 2)),
+                    8 => apc(format!("C;DrawJXL;{place};ZX=30;ZY=30;green.jxl")),
+                    9 => apc(format!("C;DrawJXLBlob;{place};ZX=30;ZY=30;{}", BASE64.encode(green))),
+                    10 => apc(format!("C;S;{color};{blob}")),
+                    11 => apc("C;L;*".into()),
+                    12 => b"\x1b[6n".to_vec(),
+                    _ => format!("\x1b[{};{}Hround {round}, {i}", y / 16 + 1, x / 8 + 1).into_bytes(),
+                });
+            }
+            let answers = |t: &mut Terminal| {
+                until(t, |t| (!t.showing()).then_some(()));
+                let mut replies = t.take_replies();
+                while !t.syncterm.places.is_empty() {
+                    std::thread::sleep(Duration::from_millis(1));
+                    replies.extend(t.take_replies());
+                }
+                replies
+            };
+            let see = |t: &Terminal| {
+                let (w, h) = t.screen.size_px();
+                let pixels: Vec<u32> = (0..w * h).map(|i| t.screen.pixel_at(i % w, i / w)).collect();
+                let rows: Vec<String> = (0..t.screen.rows()).map(|y| Screen::row_text(t.screen.row(y))).collect();
+                (rows, pixels)
+            };
+            let start = || {
+                let kept: Vec<(&str, &[u8])> = files.iter().copied().chain([("green.jxl", green)]).collect();
+                let (dir, t, gate) = stuck("order", &kept);
+                drop(gate);
+                (dir, t)
+            };
+            let (dir, mut one) = start();
+            let mut replies = Vec::new();
+            for what in &said {
+                one.feed(what);
+                replies.extend(answers(&mut one));
+            }
+            let (rows, pixels) = see(&one);
+            done(&dir);
+            let (dir, mut all) = start();
+            let mut rest = &said.concat()[..];
+            while !rest.is_empty() {
+                let (piece, after) = rest.split_at((any(1 << 17) + 1).min(rest.len()));
+                all.feed(piece);
+                rest = after;
+                if any(3) == 0 {
+                    all.poll(Instant::now());
+                }
+            }
+            let text = |r: &[u8]| String::from_utf8_lossy(r).into_owned();
+            assert_eq!(text(&answers(&mut all)), text(&replies), "round {round}");
+            let (rows_all, pixels_all) = see(&all);
+            assert_eq!(rows_all, rows, "round {round}");
+            assert_eq!(pixels_all.iter().zip(&pixels).filter(|(a, b)| a != b).count(), 0, "round {round}: pixels");
+            assert!(pixels.iter().filter(|p| [0xFF0000, 0xFF].contains(*p)).count() > 10_000, "something is drawn");
+            done(&dir);
+        }
+    }
+
     /// A picture and its mask are both there, though what was kept of the
     /// pictures before had to go to make room for one of them.
     #[test]
@@ -1407,10 +1565,11 @@ mod tests {
         t.feed(b"\x1b[2J");
         say(&mut t, "C;DrawPPM;MFILE=none.pbm;a.ppm");
         assert_eq!(whole(&mut t), 0);
-        t.syncterm.kept.add(vec![(Some(vec![0; super::super::KEPT + 1]), "large".into())]);
-        t.syncterm.kept.remove("a.ppm");
+        let large = (Kind::Font, "large".to_string());
+        t.syncterm.kept.add(vec![(Some(Ready::Font(vec![0; super::super::KEPT + 1].into())), large.clone())]);
+        t.syncterm.kept.remove(&(Kind::Ppm, "a.ppm".into()));
         say(&mut t, "C;DrawPPM;MFILE=none.pbm;a.ppm");
-        assert_eq!((whole(&mut t), t.syncterm.kept.has("large")), (0, false));
+        assert_eq!((whole(&mut t), t.syncterm.kept.has(&large)), (0, false));
         done(&dir);
     }
 
@@ -1432,6 +1591,25 @@ mod tests {
         say(&mut t, "C;DrawPPM;ZX=640;ZY=400;a.ppm");
         t.feed(b"x");
         assert_eq!((row(&t).as_str(), t.screen.pixel_at(100, 100), t.showing()), ("x", 0xFF0000, false));
+        done(&dir);
+    }
+
+    /// A file that is looked at is not polled as a call is: nothing in it waits.
+    #[test]
+    fn a_file_that_is_looked_at_waits_for_nothing() {
+        let files = pictures(400);
+        let (dir, mut t, _) = stuck("looked", &[("red", &files[0].1)]);
+        t.syncterm.keeper = None;
+        t.syncterm.at_once = true;
+        say(&mut t, "C;DrawPPM;red");
+        t.feed(b"\x1b[|MFT60A\x0e");
+        say(&mut t, "A;Synth;S=1;F=440;T=1000");
+        say(&mut t, "A;Queue;S=1;C=2");
+        say(&mut t, "A;Wait;C=2");
+        say(&mut t, &format!("C;DrawPPMBlob;DY=200;{}", BASE64.encode(&files[1].1)));
+        t.feed(b"x");
+        let at = |x, y| t.screen.pixel_at(x, y);
+        assert_eq!((at(9, 9), at(9, 209), row(&t).as_str(), t.showing()), (0xFF0000, 0x0000FF, "x", false));
         done(&dir);
     }
 
