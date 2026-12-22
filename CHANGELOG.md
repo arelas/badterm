@@ -3,6 +3,21 @@
 What changed in each release, for the people who use BadTerm. The newest is
 first. Each release's section is also its release notes.
 
+## 1.2.5
+
+- **Smooth while a BBS sends its sounds.** Each sound that finished arriving
+  had BadTerm look at every file it keeps for that BBS, and write its two
+  lists of them again, before it drew the next frame. On a Mac with 2,185
+  sounds kept and 195 more arriving within 14 seconds, as the Vortex sent
+  them in a real call, that held the window for up to 30 ms at a time, and
+  an animation fell from 104 to 86 frames a second with gaps of up to 55 ms
+  between frames. BadTerm now reads what it keeps once a call and counts
+  along, and saves its lists beside the window: 3 ms at the worst,
+  102 frames a second, and gaps as with no sound arriving. It was so on
+  every system, and worse the more sounds were kept.
+- `BADTERM_TRACE=<file>` writes when packets came in and frames were drawn:
+  times only, nothing of what was said or typed.
+
 ## 1.2.3
 
 - **A Mac draws its window on the GPU, as BadTerm's web version does.**
