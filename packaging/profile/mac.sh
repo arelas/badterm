@@ -20,9 +20,10 @@ printf 'version = 1\nsplash = false\ncheck_updates = false\n%s\n\n[window]\nwidt
   "$EXTRA" "$W" "$H" "$MAXIMIZED" > "$D/conf/settings.toml"
 printf 'version = 1\ndefaults_offered = ["telnet://vortexbbs.com:23"]\n' > "$D/conf/dialer.toml"
 gunzip -c "$HERE/${PLAYREC:-board.rec.gz}" > "$D/board.rec"
+[ -f "$HERE/${UPLOADS:-}" ] && UPLOADS="$HERE/$UPLOADS"
 [ -n "${SOUND:-}" ] && mv "$D/board.rec" "$D/still.rec" &&
   python3 "$HERE/mksound.py" "$D/still.rec" "$D/board.rec" "${PLAYFROM:-20}" "$D/conf/cache/bbs/127.0.0.1_$PORT" "$SOUND" \
-    $(case "${UPLOADS:-}" in "" | list | load) echo "${UPLOADS:-}" ;; *) echo "$HERE/$UPLOADS" ;; esac)
+    ${UPLOADS:+"$UPLOADS"}
 # From 20 s in: what comes before is sent at once, then ~37 s at the board's own 120 frames a second.
 python3 "$HERE/play.py" "$PORT" "$D/board.rec" "${PLAYFROM:-20}" "${PLAYSPEED:-1}" "${PLAYHOLD:-15}" "${PLAYJITTER:-}" > "$D/play.log" 2>&1 & PLAY=$!
 sleep 0.5
