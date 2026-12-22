@@ -90,6 +90,8 @@ impl Seat {
         while !done(&self.app) {
             match self.events.recv_timeout(Duration::from_secs(10)).expect("nothing more comes of it") {
                 UserEvent::Net(id, ev) => self.app.on_net(id, ev),
+                // A script that has just ended may still have a word in the queue.
+                UserEvent::Script(id) => self.app.poll_script(id),
                 _ => panic!("only the call was expected to say something"),
             }
         }
