@@ -34,6 +34,7 @@ mod selection;
 mod settings;
 mod sound;
 mod stats;
+mod trace;
 mod ui;
 mod updater;
 mod viewer;

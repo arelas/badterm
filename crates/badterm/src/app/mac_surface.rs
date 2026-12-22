@@ -103,6 +103,8 @@ pub struct MacSurface {
     srgb: Option<CFRetained<CFType>>,
     /// The bounds and scale last given to the layer.
     geometry: Option<(CGRect, f64)>,
+    /// Says when each picture is on the screen, for a trace.
+    probe: Option<super::mac_probe::Probe>,
 }
 
 impl MacSurface {
@@ -127,7 +129,9 @@ impl MacSurface {
         if srgb.is_none() {
             log::warn!("no sRGB color space: the window's colors go unmatched");
         }
+        let probe = super::mac_probe::Probe::wanted(&root);
         Ok(MacSurface {
+            probe,
             root,
             layer,
             width: 0,
@@ -248,6 +252,9 @@ impl MacSurface {
         // SAFETY: an IOSurface is one of the things a layer's contents may be.
         let object: &AnyObject = surface.as_ref();
         unsafe { self.layer.setContents(Some(object)) };
+        if let Some(probe) = &mut self.probe {
+            probe.mark();
+        }
         CATransaction::commit();
         self.next = (at + 1) % self.planes.len();
     }

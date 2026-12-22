@@ -5,7 +5,8 @@
 # Nap), and eight seconds of macOS's `sample` profile.
 # $1 = the badterm binary; $2 = a label; the window in points: $3 x $4; $5 = 1 to start maximized; $6 = settings lines (TOML);
 # $7 = more of BadTerm's environment, as NAME=value words (BADTERM_GPU=0: the CPU draws; BADTERM_GPU_CHECK=1: both, compared).
-# The board: PLAYFROM (s, default 20: what comes before goes at once), PLAYSPEED (default 1), PLAYHOLD (s, the line held after).
+# The board: PLAYFROM (s, default 20: what comes before goes at once), PLAYSPEED (default 1), PLAYHOLD (s, the line held after),
+# PLAYJITTER ("5-20": each packet so many ms late), PLAYREC (another recording). TRACED: the seconds paint.py sums up.
 set -u
 BIN=$1; LABEL=$2; W=${3:-1440}; H=${4:-900}; MAX=${5:-0}; EXTRA=${6:-}; ENVS=${7:-}
 HERE=$(cd "$(dirname "$0")" && pwd); D=$(mktemp -d); PORT=$((47000 + RANDOM % 1000))
@@ -14,9 +15,9 @@ MAXIMIZED=false; [ "$MAX" = 1 ] && MAXIMIZED=true
 printf 'version = 1\nsplash = false\ncheck_updates = false\n%s\n\n[window]\nwidth = %s\nheight = %s\nmaximized = %s\n' \
   "$EXTRA" "$W" "$H" "$MAXIMIZED" > "$D/conf/settings.toml"
 printf 'version = 1\ndefaults_offered = ["telnet://vortexbbs.com:23"]\n' > "$D/conf/dialer.toml"
-gunzip -c "$HERE/board.rec.gz" > "$D/board.rec"
+gunzip -c "$HERE/${PLAYREC:-board.rec.gz}" > "$D/board.rec"
 # From 20 s in: what comes before is sent at once, then ~37 s at the board's own 120 frames a second.
-python3 "$HERE/play.py" "$PORT" "$D/board.rec" "${PLAYFROM:-20}" "${PLAYSPEED:-1}" "${PLAYHOLD:-15}" > "$D/play.log" 2>&1 & PLAY=$!
+python3 "$HERE/play.py" "$PORT" "$D/board.rec" "${PLAYFROM:-20}" "${PLAYSPEED:-1}" "${PLAYHOLD:-15}" "${PLAYJITTER:-}" > "$D/play.log" 2>&1 & PLAY=$!
 sleep 0.5
 # Started as the owner starts it, as an app by LaunchServices (`open`): an app's own scheduling and its window in front, not
 # a child of the runner's background service. Its log is the --config folder's; LSEnvironment sets BADTERM_STATS.
@@ -31,7 +32,7 @@ cat > "$A/Contents/Info.plist" <<PLIST
 <key>CFBundleName</key><string>BadTerm</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>LSEnvironment</key><dict><key>BADTERM_STATS</key><string>1</string><key>RUST_LOG</key><string>info</string>$MORE</dict>
+<key>LSEnvironment</key><dict><key>BADTERM_STATS</key><string>1</string><key>BADTERM_TRACE</key><string>$D/trace.txt</string><key>RUST_LOG</key><string>info</string>$MORE</dict>
 </dict></plist>
 PLIST
 codesign -s - --force "$A" >/dev/null 2>&1
@@ -62,6 +63,7 @@ LOG="$D/conf/logs/badterm.log"
 python3 "$HERE/sum.py" "$D/cpu.txt" "$LOG"
 grep "pictures against" "$LOG" | sed -E "s/^[0-9-]+ [0-9:]+ +//" | tail -4
 grep -E "measuring:|window:|drawn on the|GPU|ERROR|WARN|panick" "$LOG" | grep -v "pictures against" | sed -E "s/^[0-9-]+ [0-9:]+ +//" | head -12
+python3 "$HERE/paint.py" "$D/trace.txt" ${TRACED:-4 23}
 python3 "$HERE/sample.py" "$D/sample.txt" 8
 grep "^play:" "$D/play.log" | head -6
 rm -rf "$D"

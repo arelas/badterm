@@ -47,6 +47,9 @@ impl App {
         let id = self.last_id;
         let proxy = self.proxy.clone();
         session.connect(move |ev| {
+            if let NetEvent::Data(d) = &ev {
+                trace::say('A', &[trace::now(), d.len() as f64], "");
+            }
             // Fails only when the event loop has exited.
             let _ = proxy.send_event(UserEvent::Net(id, ev));
         });
@@ -232,6 +235,7 @@ impl App {
         let connected = matches!(ev, NetEvent::Connected(_));
         let closed = matches!(ev, NetEvent::Closed(_));
         let data = matches!(ev, NetEvent::Data(_));
+        let began = trace::now();
         // New text moves what a selection was over (or will have, once the
         // button is up).
         if data && on_screen && self.tabs[t].scroll == 0 {
@@ -267,6 +271,9 @@ impl App {
         }
         self.session_events(t);
         self.request_redraw();
+        if data && trace::on() {
+            trace::say('N', &[began, trace::now() - began], "");
+        }
     }
 
     /// Tab `t`'s call is over, and all it sent has been shown.

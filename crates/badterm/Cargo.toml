@@ -55,9 +55,10 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CFDictionary", "CFNumber", "CFString", "CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CGColorSpace"] }
 objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes"] }
-objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "CALayer", "CATransaction", "CABase"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "CALayer", "CATransaction", "CABase", "CAMediaTiming", "CAMetalLayer", "CADisplayLink", "objc2-metal"] }
 # The window's picture scaled on the GPU (app/mac_metal.rs), into those IOSurfaces: the web's way, the frame at its own size uploaded.
-objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "objc2-io-surface", "objc2-core-foundation", "MTLBuffer", "MTLDevice", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLComputePipeline", "MTLComputeCommandEncoder", "MTLLibrary", "MTLTexture", "MTLTypes", "MTLPixelFormat", "MTLResource", "MTLAllocation"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "objc2-io-surface", "objc2-core-foundation", "MTLBuffer", "MTLDevice", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLComputePipeline", "MTLComputeCommandEncoder", "MTLLibrary", "MTLTexture", "MTLTypes", "MTLPixelFormat", "MTLResource", "MTLAllocation", "MTLDrawable", "block2"] }
+block2 = "0.6.2"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1.34", default-features = false }

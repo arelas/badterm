@@ -16,7 +16,7 @@ use badterm_core::transfer::{Direction, Outcome};
 use badterm_core::{Encoding, TermEvent};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState};
 use winit::window::{Fullscreen, UserAttentionType, Window, WindowId};
@@ -29,6 +29,7 @@ use crate::secrets::{self, Keychain, Store};
 use crate::selection::Selection;
 use crate::settings::{BellMode, Folders, Music, RightClick, ScaleMode, Settings, SettingsFile};
 use crate::sound::Player;
+use crate::trace;
 use crate::ui::art::{self as art_ui, ArtAction, ArtView};
 use crate::ui::dialer::{self as dialer_ui, Action, DialerUi};
 use crate::ui::files::{FilePicker, PickerAction};
@@ -45,6 +46,8 @@ mod draw;
 mod keys;
 #[cfg(target_os = "macos")]
 mod mac_metal;
+#[cfg(target_os = "macos")]
+mod mac_probe;
 #[cfg(target_os = "macos")]
 mod mac_surface;
 mod mouse;
@@ -328,6 +331,10 @@ pub struct App {
     shape: shape::WindowShape,
     /// When the next frame is drawn.
     pace: pace::Pace,
+    /// How many pictures the window was given, and when the event loop last
+    /// woke (for a trace).
+    pictures: u64,
+    woke: f64,
     /// BadTerm's own screens move: how far their fire has burned, since
     /// when it has been moving, when the next picture is, and whether the
     /// window has the keyboard (they rest when it doesn't).
@@ -469,6 +476,8 @@ impl App {
             view_rect: (0, 0, 1, 1),
             shape: shape::WindowShape::default(),
             pace: pace::Pace::default(),
+            pictures: 0,
+            woke: 0.0,
             fire_shown: Duration::ZERO,
             fire_since: None,
             next_picture: Instant::now(),
@@ -953,6 +962,16 @@ impl ApplicationHandler<UserEvent> for App {
         self.check_for_updates();
     }
 
+    fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
+        self.woke = trace::now();
+        if let StartCause::ResumeTimeReached { requested_resume, .. } = cause {
+            let late = Instant::now().saturating_duration_since(requested_resume).as_secs_f64() * 1000.0;
+            if trace::on() && late >= 1.0 {
+                trace::say('G', &[self.woke - late, late], "woke");
+            }
+        }
+    }
+
     fn user_event(&mut self, _: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Net(id, ev) => self.on_net(id, ev),
@@ -992,6 +1011,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        let (began, drawing) = (trace::now(), matches!(event, WindowEvent::RedrawRequested));
         match event {
             WindowEvent::CloseRequested => self.close_window(),
             WindowEvent::Moved(_) => {
@@ -1022,9 +1042,14 @@ impl ApplicationHandler<UserEvent> for App {
                 // Not asked for here, so by the system: it lost the picture.
                 self.present_all |= !self.pace.wanted();
                 let start = Instant::now();
+                let (began, before) = (trace::now(), self.pictures);
                 self.pace.begin();
                 self.redraw();
                 self.pace.drew(start, Instant::now());
+                if trace::on() {
+                    let drew = f64::from(u8::from(self.pictures != before));
+                    trace::say('D', &[began, trace::now() - began, drew], "");
+                }
             }
             WindowEvent::Occluded(covered) => {
                 if crate::stats::on() {
@@ -1039,7 +1064,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Ime(Ime::Commit(text)) => self.type_text(&text),
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => match Press::from(&event) {
                 key if !self.held_before.is_meant(&key, is_synthetic) => {}
-                key if key.down => self.on_key(&key),
+                key if key.down => {
+                    trace::say('K', &[began], "");
+                    self.on_key(&key);
+                }
                 key => self.key_up(&key),
             },
             WindowEvent::Focused(focused) => {
@@ -1084,9 +1112,13 @@ impl ApplicationHandler<UserEvent> for App {
         if self.quit {
             event_loop.exit();
         }
+        if !drawing {
+            trace::away(began, "event");
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let began = trace::now();
         self.keep_ime();
         let now = Instant::now();
         if now >= self.next_tick {
@@ -1194,6 +1226,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+        trace::away(began, "wait");
+        if trace::on() && trace::now() - self.woke >= 4.0 {
+            trace::say('G', &[self.woke, trace::now() - self.woke], "up");
+        }
     }
 }
 

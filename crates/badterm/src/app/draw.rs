@@ -459,7 +459,10 @@ impl App {
                 Ok(())
             });
             match result {
-                Ok(()) => self.present_all = false,
+                Ok(()) => {
+                    self.present_all = false;
+                    self.pictures += 1;
+                }
                 Err(e) => {
                     log::error!("drawing on the GPU: {e:#}; the CPU draws the window from now on");
                     gfx.gpu = None;
@@ -496,7 +499,10 @@ impl App {
             let changed: Vec<Range<usize>> = if all { std::iter::once(0..wh).collect() } else { shown.changed };
             let rows = changed.iter().map(|r| r.len()).sum();
             match gfx.surface.show(self.renderer.picture(), &changed) {
-                Ok(()) => self.present_all = false,
+                Ok(()) => {
+                    self.present_all = false;
+                    self.pictures += 1;
+                }
                 Err(e) => log::error!("presenting frame: {e}"),
             }
             crate::stats::frame(drawn, std::time::Duration::ZERO, presenting.elapsed(), (rows, wh), (ww, wh));
@@ -528,7 +534,10 @@ impl App {
             let copied = copying.elapsed();
             let presenting = std::time::Instant::now();
             match buf.present_with_damage(&damage) {
-                Ok(()) => self.present_all = false,
+                Ok(()) => {
+                    self.present_all = false;
+                    self.pictures += 1;
+                }
                 Err(e) => log::error!("presenting frame: {e}"),
             }
             let rows_copied = rows.iter().map(|r| r.len()).sum();
