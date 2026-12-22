@@ -3,6 +3,27 @@
 What changed in each release, for the people who use BadTerm. The newest is
 first. Each release's section is also its release notes.
 
+## 1.2.6
+
+- **A sound never costs the picture a frame.** Everything BadTerm does with
+  the files a BBS sends it, and with its sounds, was done between two
+  frames: looking through what it keeps for that BBS, writing each file,
+  reading a sound to play it. Now it is all done beside the window, which
+  only passes on what came. On a Mac, during the Vortex's logon animation: a BBS
+  asking which of 2,185 sounds are kept, with BadTerm's notes of them gone,
+  held the window for 134 to 138 ms, and a three-minute WAV file for 97 to
+  100 ms; both now 0.2 ms at the most. The 195 sounds of a real call held it
+  for up to 3.7 ms at a time; now 0.3, with as many frames a second as when
+  no sound comes. Windows and Linux do it the same way.
+- What a BBS sends is in memory at once and goes to the disk when there is
+  time, so a sound just sent plays without waiting for the disk. What a BBS
+  asks is answered in the order it asked. The files are whole on the disk
+  soon after they come, also when the call ends or BadTerm is closed then;
+  if BadTerm is stopped short, the last ones are missing, never half there,
+  and the BBS sends them again.
+- RIP's sound effects are made beside the window too (the alarm held it for
+  a few milliseconds).
+
 ## 1.2.5
 
 - **Smooth while a BBS sends its sounds.** Each sound that finished arriving
