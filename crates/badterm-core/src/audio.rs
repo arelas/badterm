@@ -174,6 +174,14 @@ fn number(fields: &[&str], key: &str) -> Option<usize> {
     field(fields, key)?.trim().parse().ok()
 }
 
+/// The slot an `A;...` APC (whole) puts a sound in, or takes it from. Read as
+/// far as that only: megabytes of sound may follow it.
+pub(crate) fn slot_of(apc: &[u8]) -> Option<usize> {
+    let key: &[u8] = if apc.starts_with(b"SyncTERM:A;Copy;") { b"D=" } else { b"S=" };
+    let slot = apc.split(|&b| b == b';').skip(2).find_map(|f| f.strip_prefix(key))?;
+    std::str::from_utf8(slot).ok()?.trim().parse().ok().filter(|&s| s < SLOTS)
+}
+
 /// `A;Load`, `A;LoadBlob` and `A;Synth` (their fields after `SyncTERM:A;`):
 /// the slot, and the sound for it. This is the part of the BBS's sound that
 /// takes time, and is done beside the window: `file` reads a file of the
@@ -201,6 +209,11 @@ impl Audio {
     /// A sound [`make`] made, into its slot. What was there before.
     pub(crate) fn fill(&mut self, slot: usize, sound: Sound) -> Option<Sound> {
         self.slots.get_mut(slot)?.replace(sound)
+    }
+
+    /// Nothing is in the slot any more. What was there before.
+    pub(crate) fn empty(&mut self, slot: usize) -> Option<Sound> {
+        self.slots.get_mut(slot)?.take()
     }
 
     /// An `A;...` APC: `fields` after `SyncTERM:A;`, but for those [`make`]

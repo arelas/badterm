@@ -1490,6 +1490,49 @@ mod tests {
         done(&dir);
     }
 
+    /// A sound that could not be taken in leaves its slot empty: what was there
+    /// before is not what the BBS plays next.
+    #[test]
+    fn a_dropped_sound_does_not_play_as_the_one_before_it() {
+        let (dir, mut t, gate) = stuck("dropped", &[]);
+        drop(gate);
+        let load = |t: &mut Terminal, frames: usize| {
+            say(t, &format!("A;LoadBlob;S=1;{}", BASE64.encode(&wav(frames))));
+        };
+        load(&mut t, 80);
+        until(&mut t, |t| (!t.syncterm.sound_to_come()).then_some(()));
+        let gate = stick(&mut t);
+        t.syncterm.keeper().tell(WAITING, |_| ());
+        load(&mut t, 160);
+        say(&mut t, "A;Queue;S=1;C=4");
+        drop(gate);
+        while t.syncterm.keeper().waiting.load(Relaxed) > 0 {
+            std::thread::yield_now();
+        }
+        load(&mut t, 240);
+        say(&mut t, "A;Queue;S=1;C=6");
+        assert_eq!(plays_of(&mut t, 1), [(6, 1323)]);
+        // And so it is when what is said about sound is too much, once what
+        // was said before that is done.
+        load(&mut t, 80);
+        say(&mut t, "A;Load;S=2;none.wav");
+        until(&mut t, |t| (!t.syncterm.sound_to_come()).then_some(()));
+        let gate = stick(&mut t);
+        say(&mut t, "A;Load;S=2;none.wav");
+        say(&mut t, "A;Queue;S=1;C=7");
+        let junk = "x".repeat(1 << 20);
+        (0..17).for_each(|_| say(&mut t, &format!("A;Volume;{junk}")));
+        load(&mut t, 160);
+        say(&mut t, "A;Queue;S=1;C=8");
+        drop(gate);
+        until(&mut t, |t| (!t.syncterm.sound_to_come()).then_some(()));
+        say(&mut t, "A;Queue;S=1;C=9");
+        load(&mut t, 240);
+        say(&mut t, "A;Queue;S=1;C=10");
+        assert_eq!(plays_of(&mut t, 2), [(7, 441), (10, 1323)]);
+        done(&dir);
+    }
+
     /// A file in pieces too large for memory goes to the disk as it comes, out
     /// of the BBS's sight until it is whole.
     #[test]

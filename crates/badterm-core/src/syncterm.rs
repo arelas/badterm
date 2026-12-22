@@ -13,7 +13,7 @@
 //! cache.rs): here it is only asked, and what it answers is taken up in
 //! [`SyncTerm::poll`]. The BBS sees everything in the order it said it.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use data_encoding::{BASE64, BASE64_NOPAD};
 
-use crate::audio::{Audio, AudioOp, FIRST_APC_CHANNEL, Sound};
+use crate::audio::{self, Audio, AudioOp, FIRST_APC_CHANNEL, Sound};
 use crate::screen::Screen;
 use crate::sixel::{Image, solid};
 
@@ -90,8 +90,8 @@ enum Then {
 /// made: a slot that is filled later than what was said after it would play
 /// something else, or nothing.
 enum Later {
-    /// A slot's sound, once it is there.
-    Sound(Receiver<Option<(usize, Sound)>>),
+    /// A slot's sound, once it is there; and the slot.
+    Sound(Receiver<Option<(usize, Sound)>>, Option<usize>),
     /// Another `A;...`, its fields.
     Said(String),
     /// Which channels are playing (or whether one is) is to be answered.
@@ -199,6 +199,9 @@ pub struct SyncTerm {
     /// What that is of [`SAID`], and whether it was too much.
     said: usize,
     dropping: bool,
+    /// The slots that what was dropped was about: empty once all that waits
+    /// is done, or the BBS would play what was in them before.
+    lost: HashSet<usize>,
     /// Replies still being worked out: how many bytes of the replies so far
     /// go before each.
     places: VecDeque<(usize, Receiver<Vec<u8>>)>,
@@ -431,11 +434,13 @@ impl SyncTerm {
         }
         if is(&SOUNDS) {
             let sound = std::mem::take(data);
+            let slot = audio::slot_of(&sound);
             if self.dropping {
+                self.lost.extend(slot);
                 return true;
             }
             let made = self.keeper().ask(sound.len(), move |cache| cache.sound(&sound));
-            self.wait_for_sound(Later::Sound(made));
+            self.wait_for_sound(Later::Sound(made, slot));
             self.catch_up(Instant::now());
             return true;
         }
@@ -550,7 +555,9 @@ impl SyncTerm {
                     if let Some(until) = self.audio.apc(&said, &mut self.audio_ops) {
                         self.hold = Some(until.min(Instant::now() + LONGEST_WAIT));
                     }
-                } else if !self.dropping {
+                } else if self.dropping {
+                    self.lost.extend(audio::slot_of(data));
+                } else {
                     self.wait_for_sound(Later::Said(said.join(";")));
                     if verb == "Wait" {
                         self.hold = Some(Instant::now());
@@ -677,22 +684,24 @@ impl SyncTerm {
         while let Some(first) = self.later.pop_front() {
             self.said -= first.weight();
             match first {
-                Later::Sound(made) => match made.try_recv() {
-                    Err(TryRecvError::Empty) => {
-                        let first = Later::Sound(made);
-                        self.said += first.weight();
-                        return self.later.push_front(first);
-                    }
-                    // (None: no such file, or no sound. The slot stays as it is.)
-                    made => {
-                        if let Ok(Some((slot, sound))) = made
-                            && let Some(before) = self.audio.fill(slot, sound)
-                        {
-                            // Letting go of minutes of sound takes a while too.
-                            self.keeper().tell(0, move |_| drop(before));
+                Later::Sound(made, slot) => {
+                    let before = match made.try_recv() {
+                        Err(TryRecvError::Empty) => {
+                            let first = Later::Sound(made, slot);
+                            self.said += first.weight();
+                            return self.later.push_front(first);
                         }
+                        Ok(Some((slot, sound))) => self.audio.fill(slot, sound),
+                        // (No such file, or no sound: the slot stays as it is.)
+                        Ok(None) => None,
+                        // It was not taken in, or went wrong.
+                        Err(TryRecvError::Disconnected) => slot.and_then(|slot| self.audio.empty(slot)),
+                    };
+                    // Letting go of minutes of sound takes a while too.
+                    if let Some(before) = before {
+                        self.keeper().tell(0, move |_| drop(before));
                     }
-                },
+                }
                 Later::Said(said) => {
                     let fields: Vec<&str> = said.split(';').collect();
                     let until = self.audio.apc(&fields, &mut self.audio_ops);
@@ -706,6 +715,9 @@ impl SyncTerm {
             }
         }
         self.dropping = false;
+        for slot in std::mem::take(&mut self.lost) {
+            self.audio.empty(slot);
+        }
     }
 
     /// The audio state report (see [`Audio::report`]), in its place among
