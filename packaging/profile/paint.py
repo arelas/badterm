@@ -121,6 +121,8 @@ for a, n in zip(arrived, taken):
 print(f"in, to handed over  : {spread(wait)}, spread (sd) {statistics.pstdev(wait) if wait else 0:.1f} ms")
 woke = [g[1] for g in within(ev["G"]) if g[2] == "woke"]
 print(f"woken late          : {spread(woke)}, of {len(woke) / secs:.1f} timed wakes/s")
+held = collections.Counter((int(u[1]), int(u[2])) for u in within(ev["U"]))
+print("surfaces held       : " + (", ".join(f"{h} of {n} ({k}x)" for (h, n), k in sorted(held.items())) or "not said"))
 stood = collections.Counter(tuple(int(x) for x in o[1:5]) for o in within(ev["O"]))
 print("macOS ranks it      : " + (", ".join(f"role {r} nap {n} timers {t} cpu {c} ({k} s)" for (r, n, t, c), k in stood.items()) or "not said"))
 print("covered             : " + (", ".join(f"{int(c[1])} at {(c[0] - first) / 1000:.2f} s" for c in ev["C"]) or "never said"))

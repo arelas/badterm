@@ -224,6 +224,10 @@ impl MacSurface {
     /// more is made (three at most).
     pub fn show_whole(&mut self, draw: impl FnOnce(&IOSurfaceRef) -> anyhow::Result<()>) -> anyhow::Result<()> {
         let n = self.planes.len();
+        if crate::trace::on() {
+            let held = self.planes.iter().filter(|p| p.surface.is_in_use()).count();
+            crate::trace::say('U', &[crate::trace::now(), held as f64, n as f64], "");
+        }
         let free = (0..n).map(|i| (self.next + i) % n).find(|&i| !self.planes[i].surface.is_in_use());
         let at = match free {
             Some(i) => i,

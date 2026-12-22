@@ -15,6 +15,8 @@
 //! - `R t`: the screen refreshed
 //! - `S t seen`: once a second, whether the system says any of the window
 //!   shows
+//! - `U t held n`: before a frame, how many of the window's `n` surfaces the
+//!   window server still held
 //! - `C t covered`: the system said the window is wholly covered (1) or not
 //! - `O t role nap timers cpu`: once a second, how macOS ranks BadTerm (see
 //!   macos_app.rs, `standing`)
