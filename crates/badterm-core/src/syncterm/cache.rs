@@ -562,9 +562,13 @@ impl Cache {
     /// Where a file is kept until it can have its name, by `kind` (one that
     /// comes in pieces, or one that is whole): one flat folder, a name's own
     /// folders written into its name, and nobody else's: another call to this
-    /// BBS, or another BadTerm's, may be sent the same file now.
+    /// BBS, or another BadTerm's, may be sent the same file now. A name too
+    /// long to have more written to it (255 bytes, on most disks) is its sum.
     fn staged(&self, name: &str, kind: &str) -> PathBuf {
-        let flat = name.replace('%', "%25").replace('/', "%2F");
+        let mut flat = name.replace('%', "%25").replace('/', "%2F");
+        if flat.len() > 200 {
+            flat = format!("{:x}", md5::compute(name));
+        }
         // (Asking for the web's process would end it: it has none.)
         let process = if cfg!(target_family = "wasm") { 0 } else { std::process::id() };
         let flat = format!("{flat}%{kind}-{process}-{}", self.call);
@@ -684,6 +688,15 @@ impl Cache {
         else {
             return log::warn!("not caching a piece of {name:?}: a bad name, offset or length");
         };
+        let on_disk = self.parts.get(name).is_some_and(|part| part.staged > 0);
+        self.append_at(name, offset, total, data);
+        // (Given up, or started again: what the disk has of it is no use.)
+        if on_disk && self.parts.get(name).is_none_or(|part| part.staged == 0) {
+            let _ = std::fs::remove_file(self.staged(name, "part"));
+        }
+    }
+
+    fn append_at(&mut self, name: &str, offset: u64, total: u64, data: &str) {
         let mut part = self.parts.remove(name).filter(|_| offset > 0).unwrap_or_default();
         let Some(bytes) = decode_b64(data) else {
             return log::warn!("not caching {name}: a piece's data is bad");
@@ -777,7 +790,10 @@ impl Cache {
                 part = Part { staged: part.len(), data: Vec::new() };
                 self.parts.insert(name, part);
             }
-            Err(e) => log::warn!("caching {}: {e}", aside.display()),
+            Err(e) => {
+                log::warn!("caching {}: {e}", aside.display());
+                let _ = std::fs::remove_file(&aside);
+            }
         }
     }
 
@@ -1284,6 +1300,45 @@ mod tests {
         crate::syncterm::finish(Duration::from_secs(10));
         assert!(read.as_ref() == Some(&file) && std::fs::read(dir.join("a/big.wav")).unwrap() == file);
         assert_eq!(std::fs::read_dir(dir.join(STAGING)).unwrap().count(), 0);
+        done(&dir);
+    }
+
+    /// A large file in pieces that is given up, or started again, leaves
+    /// nothing of itself on the disk.
+    #[test]
+    fn a_large_file_given_up_leaves_nothing() {
+        let (dir, mut t, gate) = stuck("given-up", &[]);
+        drop(gate);
+        let piece = BASE64.encode(&vec![7u8; UNWRITTEN + 1]);
+        let more = UNWRITTEN + 1;
+        let kept = |t: &mut Terminal| {
+            t.syncterm.keeper().ask(0, |_| ()).recv().unwrap();
+            std::fs::read_dir(dir.join(STAGING)).map_or(0, |d| d.count())
+        };
+        for (last, why) in [
+            (format!("C;Append;big;{};{};eA==", more + 9, more * 2), "a piece out of its turn"),
+            (format!("C;Append;big;{more};{};*", more * 2), "a piece whose data is bad"),
+            (format!("C;Append;big;0;{};eA==", more * 2), "started again"),
+        ] {
+            say(&mut t, &format!("C;Append;big;0;{};{piece}", more * 2));
+            assert_eq!(kept(&mut t), 1, "{why}: it was on the disk");
+            say(&mut t, &last);
+            assert_eq!(kept(&mut t), 0, "{why}");
+        }
+        done(&dir);
+    }
+
+    /// A name as long as a disk takes is stored like any other.
+    #[test]
+    fn a_long_name_is_stored() {
+        let (dir, _) = scratch("long-name");
+        let mut cache = Cache::new(Some(dir.clone()), 1 << 20, None, Default::default());
+        for name in ["n".repeat(255), "%".repeat(100)] {
+            cache.store(&[&name, "eA=="]);
+            cache.write_all();
+            assert_eq!(std::fs::read(dir.join(&name)).unwrap(), b"x");
+        }
+        drop(cache);
         done(&dir);
     }
 
