@@ -43,6 +43,9 @@ const MAX_CACHE: u64 = 256 << 20;
 /// How much of what pictures were drawn with stays here, to be drawn with
 /// again.
 const KEPT: usize = 32 << 20;
+/// How much of what is said about sound may wait for one that is being read or
+/// made. Past it the rest is dropped, until all that waits has been done.
+const SAID: usize = 16 << 20;
 /// The longest `A;Wait` waits, in case of a sound that never ends.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 /// How long to wait before looking again whether what the text after it waits
@@ -93,6 +96,12 @@ enum Later {
     Said(String),
     /// Which channels are playing (or whether one is) is to be answered.
     Report(Option<usize>, Sender<Vec<u8>>),
+}
+
+impl Later {
+    fn weight(&self) -> usize {
+        cache::LEAST + if let Later::Said(said) = self { said.len() } else { 0 }
+    }
 }
 
 /// The files an APC needs, as they are found (None: not there), and their
@@ -187,6 +196,9 @@ pub struct SyncTerm {
     kept: Kept,
     /// What waits for a sound being read or made.
     later: VecDeque<Later>,
+    /// What that is of [`SAID`], and whether it was too much.
+    said: usize,
+    dropping: bool,
     /// Replies still being worked out: how many bytes of the replies so far
     /// go before each.
     places: VecDeque<(usize, Receiver<Vec<u8>>)>,
@@ -419,8 +431,11 @@ impl SyncTerm {
         }
         if is(&SOUNDS) {
             let sound = std::mem::take(data);
+            if self.dropping {
+                return true;
+            }
             let made = self.keeper().ask(sound.len(), move |cache| cache.sound(&sound));
-            self.later.push_back(Later::Sound(made));
+            self.wait_for_sound(Later::Sound(made));
             self.catch_up(Instant::now());
             return true;
         }
@@ -458,7 +473,12 @@ impl SyncTerm {
                 let pattern = fields.first().copied().unwrap_or("*").to_string();
                 self.kept.look_again();
                 let list = self.keeper().ask(0, move |cache| cache.list(&pattern));
-                self.places.push_back((replies.len(), list));
+                // (Not taken in: it is told at once that nothing is here.)
+                match list.try_recv() {
+                    Err(TryRecvError::Disconnected) => replies.extend([LIST, LIST_END].concat()),
+                    Ok(list) => replies.extend(list),
+                    Err(TryRecvError::Empty) => self.places.push_back((replies.len(), list)),
+                }
             }
             ("C", "DrawJXL" | "DrawJXLBlob") => {
                 let Some((&last, opts)) = fields.split_last() else { return true };
@@ -530,8 +550,8 @@ impl SyncTerm {
                     if let Some(until) = self.audio.apc(&said, &mut self.audio_ops) {
                         self.hold = Some(until.min(Instant::now() + LONGEST_WAIT));
                     }
-                } else {
-                    self.later.push_back(Later::Said(said.join(";")));
+                } else if !self.dropping {
+                    self.wait_for_sound(Later::Said(said.join(";")));
                     if verb == "Wait" {
                         self.hold = Some(Instant::now());
                     }
@@ -645,12 +665,24 @@ impl SyncTerm {
         !self.later.is_empty()
     }
 
+    /// `what` was said, and waits its turn.
+    fn wait_for_sound(&mut self, what: Later) {
+        self.said += what.weight();
+        self.dropping = self.said > SAID;
+        self.later.push_back(what);
+    }
+
     /// Do what waited for a sound, as far as the sounds are there.
     fn catch_up(&mut self, now: Instant) {
         while let Some(first) = self.later.pop_front() {
+            self.said -= first.weight();
             match first {
                 Later::Sound(made) => match made.try_recv() {
-                    Err(TryRecvError::Empty) => return self.later.push_front(Later::Sound(made)),
+                    Err(TryRecvError::Empty) => {
+                        let first = Later::Sound(made);
+                        self.said += first.weight();
+                        return self.later.push_front(first);
+                    }
                     // (None: no such file, or no sound. The slot stays as it is.)
                     made => {
                         if let Ok(Some((slot, sound))) = made
@@ -673,16 +705,18 @@ impl SyncTerm {
                 }
             }
         }
+        self.dropping = false;
     }
 
     /// The audio state report (see [`Audio::report`]), in its place among
     /// `replies`.
     pub fn report(&mut self, of: Option<usize>, replies: &mut Vec<u8>) {
-        if self.later.is_empty() {
+        // (Too much waits: it is told how things are now.)
+        if self.later.is_empty() || self.dropping {
             return replies.extend_from_slice(self.audio.report(of).as_bytes());
         }
         let (tx, rx) = channel();
-        self.later.push_back(Later::Report(of, tx));
+        self.wait_for_sound(Later::Report(of, tx));
         self.places.push_back((replies.len(), rx));
     }
 

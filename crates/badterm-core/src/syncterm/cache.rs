@@ -38,6 +38,9 @@ const UNWRITTEN: usize = 16 << 20;
 /// that stands still). Past it what comes is dropped, as on a full disk: it
 /// is not in the BBS's next `C;L`, and is sent again.
 const WAITING: usize = 64 << 20;
+/// The least that anything counts for in what waits, however short: it takes
+/// some memory to be kept at all.
+pub(super) const LEAST: usize = 1 << 10;
 /// How often what is noted of the files goes to disk, at most (and when the
 /// call ends).
 const SAVE_EVERY: Duration = Duration::from_secs(10);
@@ -114,6 +117,8 @@ pub(super) struct Keeper {
     wake: Option<Arc<Bell>>,
     /// The bytes handed over and not taken up yet.
     waiting: Arc<AtomicUsize>,
+    /// It was too much: said once in the log, until much of it is done.
+    full: bool,
     over: Arc<AtomicBool>,
 }
 
@@ -131,7 +136,7 @@ impl Keeper {
             .map_err(|e| log::debug!("cache: no thread of its own: {e}"))
             .ok();
         match thread {
-            Some(_) => Keeper { jobs: Some(jobs), thread, here: None, dir, max, wake, waiting, over },
+            Some(_) => Keeper { jobs: Some(jobs), thread, here: None, dir, max, wake, waiting, full: false, over },
             None => Keeper::here(dir, max),
         }
     }
@@ -140,7 +145,7 @@ impl Keeper {
     pub fn here(dir: Option<PathBuf>, max: u64) -> Keeper {
         let over = Arc::new(AtomicBool::new(false));
         let here = Some(Cache::new(dir.clone(), max, None, over.clone()));
-        Keeper { jobs: None, thread: None, here, dir, max, wake: None, waiting: Default::default(), over }
+        Keeper { jobs: None, thread: None, here, dir, max, wake: None, waiting: Default::default(), full: false, over }
     }
 
     /// Should its thread have ended with the call still on, which nothing it
@@ -169,10 +174,16 @@ impl Keeper {
             while cache.write_next() {}
             return cache.save_in_time();
         }
-        if self.waiting.fetch_add(bytes, Relaxed) + bytes > WAITING && bytes > 0 {
+        let bytes = bytes.max(LEAST);
+        let waiting = self.waiting.fetch_add(bytes, Relaxed) + bytes;
+        if waiting > WAITING {
             self.waiting.fetch_sub(bytes, Relaxed);
-            return log::warn!("cache: the disk does not keep up: dropped {bytes} bytes the BBS sent");
+            if !std::mem::replace(&mut self.full, true) {
+                log::warn!("cache: the disk does not keep up: what the BBS sends and asks is dropped for now");
+            }
+            return;
         }
+        self.full &= waiting > WAITING / 2;
         if let Some(jobs) = &self.jobs {
             // (Fails only if the thread is gone: then nothing is kept.)
             let _ = jobs.send((bytes, Box::new(what)));
@@ -1143,6 +1154,18 @@ mod tests {
         (dir, t, gate)
     }
 
+    /// The same from now on, for a call that is on: its thread has done all it
+    /// was asked, and does nothing more.
+    fn stick(t: &mut Terminal) -> Sender<()> {
+        let ((gate, shut), (at, there)) = (channel::<()>(), channel());
+        t.syncterm.keeper().tell(0, move |_| {
+            at.send(()).unwrap();
+            let _ = shut.recv();
+        });
+        there.recv().unwrap();
+        gate
+    }
+
     fn say(t: &mut Terminal, what: &str) {
         t.feed(format!("\x1b_SyncTERM:{what}\x1b\\").as_bytes());
     }
@@ -1340,14 +1363,9 @@ mod tests {
         };
         let drawn =
             |t: &mut Terminal| until(t, |t| (!t.showing() && row(t) == "x").then(|| t.screen.pixel_at(100, 100)));
-        let hold = |t: &mut Terminal| {
-            let (gate, shut) = channel::<()>();
-            t.syncterm.keeper().tell(0, move |_| _ = shut.recv());
-            gate
-        };
         draw(&mut t);
         assert_eq!(drawn(&mut t), 0);
-        let gate = hold(&mut t);
+        let gate = stick(&mut t);
         draw(&mut t);
         assert_eq!(row(&t), "x", "at once");
         // (Another BadTerm stored it, and the BBS is told so.)
@@ -1429,6 +1447,43 @@ mod tests {
         let mut names: Vec<String> = cached_files(&dir).into_iter().map(|f| f.0).collect();
         names.sort();
         assert_eq!(names, ["a", "b", "c", "small"]);
+        done(&dir);
+    }
+
+    /// Short things a disk that stands still never gets to take memory too: so
+    /// many are kept and no more. The BBS still gets an answer to each it asked
+    /// for, and when the disk is back all is as it was.
+    #[test]
+    fn short_things_that_wait_are_bounded() {
+        let (dir, mut t, gate) = stuck("short", &[("a.wav", &wav(80))]);
+        let room = 1 << 20;
+        t.syncterm.keeper().tell(WAITING - room, |_| ());
+        for _ in 0..5000 {
+            say(&mut t, "C;L;a*");
+        }
+        for _ in 0..50_000 {
+            say(&mut t, "A;Load;S=1;a.wav");
+            say(&mut t, "A;Queue;S=1;C=2");
+            t.feed(b"\x1b[=7;2n");
+        }
+        assert!(t.syncterm.places.len() < 25_000, "{} replies", t.syncterm.places.len());
+        assert!(t.syncterm.later.len() < 25_000, "{} said about sound", t.syncterm.later.len());
+        assert!(t.syncterm.keeper().waiting.load(Relaxed) <= WAITING);
+        drop(gate);
+        let mut got = Vec::new();
+        while !t.syncterm.places.is_empty() || t.syncterm.sound_to_come() {
+            t.poll(Instant::now());
+            got.extend(t.take_replies());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let count = |got: &[u8], what: &[u8]| got.windows(what.len()).filter(|w| *w == what).count();
+        assert_eq!(count(&got, b"\x1b[=7;2;"), 50_000);
+        assert_eq!(count(&got, b"\x1b_SyncTERM:C;L\n"), 5000);
+        assert!(count(&got, b"a.wav\t") >= 1000);
+        let _ = t.take_events();
+        say(&mut t, "A;Load;S=3;a.wav");
+        say(&mut t, "A;Queue;S=3;C=4");
+        assert_eq!(until(&mut t, plays), [(4, 441)]);
         done(&dir);
     }
 
