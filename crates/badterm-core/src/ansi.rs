@@ -251,8 +251,10 @@ pub struct Terminal {
     /// start).
     line_start: bool,
     /// Bytes not read yet because the BBS asked to wait for a sound
-    /// (`A;Wait`), until then.
+    /// (`A;Wait`), or they wait for a picture, until then; but for the first
+    /// `let_go` of them, which have been.
     held: Vec<u8>,
+    let_go: usize,
     /// What Avatar's repeats may still show of the one being shown.
     avatar_budget: Option<usize>,
     /// DEC modes kept by `CSI ? s`; None until one comes (and after a reset).
@@ -325,6 +327,7 @@ impl Terminal {
             skypix: None,
             line_start: true,
             held: Vec::new(),
+            let_go: 0,
             avatar_budget: None,
             saved_modes: None,
             last_glyph: None,
@@ -574,36 +577,46 @@ impl Terminal {
                 self.skypix_done();
             }
             _ => {
-                if self.syncterm.hold.is_some() {
-                    self.held.extend_from_slice(data);
+                if self.syncterm.hold.is_none() {
+                    let taken = self.take_in(data);
+                    self.held.extend_from_slice(&data[taken..]);
                     return;
                 }
-                let mut at = 0;
-                while at < data.len() {
-                    // The inside of a string all at once: it may be a sound,
-                    // or a picture.
-                    if matches!(self.state, State::Dcs | State::Apc) {
-                        let inside = data[at..].iter().take(MAX_DCS - self.dcs.len());
-                        let end = at + inside.take_while(|b| matches!(b, 0x20..=0x7E)).count();
-                        self.dcs.extend_from_slice(&data[at..end]);
-                        at = end;
-                    }
-                    let Some(&b) = data.get(at) else { break };
-                    self.byte(b);
-                    at += 1;
-                    if self.syncterm.hold.is_some() {
-                        self.held.extend_from_slice(&data[at..]);
-                        break;
-                    }
-                    // A RIP file transfer: the rest is the protocol's.
-                    if let Some(block) = self.rip.as_mut().and_then(|r| r.block.take()) {
-                        let rest = data[at..].strip_prefix(b"\n").unwrap_or(&data[at..]);
-                        self.rip_block = Some((block, rest.to_vec()));
-                        break;
-                    }
+                // (What was let go of goes once it is most of it.)
+                if self.let_go > self.held.len() / 2 {
+                    self.held.drain(..std::mem::take(&mut self.let_go));
                 }
+                self.held.extend_from_slice(data);
             }
         }
+    }
+
+    /// Show `data`, up to where the rest of it has to wait: how much that is.
+    fn take_in(&mut self, data: &[u8]) -> usize {
+        let mut at = 0;
+        while at < data.len() {
+            // The inside of a string all at once: it may be a sound, or a
+            // picture.
+            if matches!(self.state, State::Dcs | State::Apc) {
+                let inside = data[at..].iter().take(MAX_DCS - self.dcs.len());
+                let end = at + inside.take_while(|b| matches!(b, 0x20..=0x7E)).count();
+                self.dcs.extend_from_slice(&data[at..end]);
+                at = end;
+            }
+            let Some(&b) = data.get(at) else { break };
+            self.byte(b);
+            at += 1;
+            if self.syncterm.hold.is_some() {
+                break;
+            }
+            // A RIP file transfer: the rest is the protocol's.
+            if let Some(block) = self.rip.as_mut().and_then(|r| r.block.take()) {
+                let rest = data[at..].strip_prefix(b"\n").unwrap_or(&data[at..]);
+                self.rip_block = Some((block, rest.to_vec()));
+                return data.len();
+            }
+        }
+        at
     }
 
     /// Time passing: sound reports the BBS asked for, what came of what the
@@ -624,8 +637,12 @@ impl Terminal {
         if self.syncterm.hold.is_some_and(|t| now >= t) {
             self.syncterm.hold = None;
             self.music_hold = false;
-            let held = std::mem::take(&mut self.held);
-            self.feed(&held);
+            // It stays where it is while some of it still waits.
+            let (held, from) = (std::mem::take(&mut self.held), std::mem::take(&mut self.let_go));
+            let to = from + self.take_in(&held[from..]);
+            if to < held.len() {
+                (self.held, self.let_go) = (held, to);
+            }
         }
     }
 
@@ -2337,6 +2354,30 @@ mod tests {
         assert_eq!(t.screen.scroll_region(), (4, 9));
         t.feed(b"\x1b[r");
         assert_eq!(t.screen.scroll_region(), (0, 24));
+    }
+
+    /// Text that waits is not copied again each time some of it is let go: it
+    /// may be megabytes, and wait for hundreds of pictures one after another.
+    #[test]
+    fn text_that_waits_stays_where_it_is() {
+        let mut t = Terminal::new(80, 25, 0);
+        let wait = "\x1b_SyncTERM:C;DrawJXLBlob;none\x1b\\";
+        t.feed(format!("{wait}a{wait}b{wait}c{wait}d").as_bytes());
+        t.feed(&[b'.'; 1000]);
+        let at = t.held.as_ptr();
+        for row in ["a", "ab", "abc"] {
+            t.poll(t.next_poll().expect("held") + std::time::Duration::from_secs(1));
+            while Screen::row_text(t.screen.row(0)) != row {
+                std::thread::yield_now();
+                t.poll(std::time::Instant::now());
+            }
+            assert_eq!(t.held.as_ptr(), at);
+        }
+        t.feed(b"more");
+        while t.showing() {
+            t.poll(std::time::Instant::now());
+        }
+        assert_eq!((t.held.len(), t.screen.cursor()), (0, ((4 + 1000 + 4) % 80, 1008 / 80)));
     }
 
     /// RIPscrip keeps the VT wrap, as SyncTERM forces it there.

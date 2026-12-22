@@ -13,7 +13,7 @@
 //! cache.rs): here it is only asked, and what it answers is taken up in
 //! [`SyncTerm::poll`]. The BBS sees everything in the order it said it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -95,8 +95,85 @@ enum Later {
     Report(Option<usize>, Sender<Vec<u8>>),
 }
 
-/// The files an APC needs, as they are found, and their names.
+/// The files an APC needs, as they are found (None: not there), and their
+/// names. One that is there and could not be read is not among them.
 type Found = Vec<(Option<Vec<u8>>, String)>;
+
+/// The cached files pictures were drawn with, to be drawn with again; and the
+/// names of those that are not there (None), which are not looked for again
+/// until the BBS stores them or asks what is here. More than [`KEPT`] of them,
+/// and the ones used longest ago go.
+#[derive(Default)]
+struct Kept {
+    /// By name: the file, and its last use (counting uses).
+    files: HashMap<String, (Option<Arc<Vec<u8>>>, u64)>,
+    /// Their names by their last use.
+    order: BTreeMap<u64, String>,
+    bytes: usize,
+    uses: u64,
+}
+
+impl Kept {
+    /// What one takes: at least a kilobyte, so that there are never too many
+    /// to go through.
+    fn weight(file: &Option<Arc<Vec<u8>>>) -> usize {
+        1024 + file.as_ref().map_or(0, |f| f.len())
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.files.contains_key(name)
+    }
+
+    fn get(&mut self, name: &str) -> Option<Arc<Vec<u8>>> {
+        let (file, used) = self.files.get_mut(name)?;
+        self.uses += 1;
+        if let Some(name) = self.order.remove(&std::mem::replace(used, self.uses)) {
+            self.order.insert(self.uses, name);
+        }
+        file.clone()
+    }
+
+    /// Keep what was found. What had to go for it is returned: letting go of
+    /// it takes time too.
+    fn add(&mut self, found: Found) -> Vec<Arc<Vec<u8>>> {
+        let before = self.uses;
+        for (file, name) in found {
+            self.remove(&name);
+            self.uses += 1;
+            let file = file.map(Arc::new);
+            self.bytes += Kept::weight(&file);
+            self.order.insert(self.uses, name.clone());
+            self.files.insert(name, (file, self.uses));
+        }
+        let mut gone = Vec::new();
+        while self.bytes > KEPT {
+            // (Not what was just found: it is about to be drawn with.)
+            let Some((_, name)) = self.order.first_key_value().filter(|(used, _)| **used <= before) else { break };
+            gone.extend(self.remove(&name.clone()));
+        }
+        gone
+    }
+
+    fn remove(&mut self, name: &str) -> Option<Arc<Vec<u8>>> {
+        let (file, used) = self.files.remove(name)?;
+        self.order.remove(&used);
+        self.bytes -= Kept::weight(&file);
+        file
+    }
+
+    /// The BBS stores `name`: what it was before (also under its name in
+    /// another case, the same file to some systems) is not what it is now.
+    fn forget(&mut self, name: &str) {
+        let same: Vec<String> = self.files.keys().filter(|n| n.eq_ignore_ascii_case(name)).cloned().collect();
+        same.iter().for_each(|n| _ = self.remove(n));
+    }
+
+    /// What was not there may be there now.
+    fn look_again(&mut self) {
+        let missing: Vec<String> = self.files.iter().filter(|(_, f)| f.0.is_none()).map(|(n, _)| n.clone()).collect();
+        missing.iter().for_each(|n| _ = self.remove(n));
+    }
+}
 
 #[derive(Default)]
 pub struct SyncTerm {
@@ -107,8 +184,7 @@ pub struct SyncTerm {
     keeper: Option<Keeper>,
     /// An APC that draws with cached files being read, and the files.
     wanted: Option<(Receiver<Found>, Vec<u8>)>,
-    /// Cached files pictures were drawn with, to be drawn with again.
-    kept: HashMap<String, Arc<Vec<u8>>>,
+    kept: Kept,
     /// What waits for a sound being read or made.
     later: VecDeque<Later>,
     /// Replies still being worked out: how many bytes of the replies so far
@@ -335,7 +411,7 @@ impl SyncTerm {
         if is(&FILES) {
             // (What was drawn with it before is not what it is now.)
             if let Some(name) = data.split(|&b| b == b';').nth(2).and_then(|n| std::str::from_utf8(n).ok()) {
-                self.kept.retain(|kept, _| !kept.eq_ignore_ascii_case(name));
+                self.kept.forget(name);
             }
             let file = std::mem::take(data);
             self.keeper().tell(file.len(), move |cache| cache.take_in(&file));
@@ -360,11 +436,19 @@ impl SyncTerm {
         let kind = fields.remove(0);
         let verb = if fields.is_empty() { "" } else { fields.remove(0) };
         let files: Vec<String> = files_of(kind, verb, &fields).map(str::to_string).collect();
-        if !read && files.iter().any(|name| !self.kept.contains_key(name)) {
+        if !read && files.iter().any(|name| !self.kept.has(name)) {
             // (All it needs: making room for one may have another go.)
-            let files = self
-                .keeper()
-                .ask(0, move |cache| files.into_iter().map(|name| (cache.read(&name), name)).collect::<Found>());
+            use std::io::ErrorKind::{IsADirectory, NotADirectory, NotFound};
+            let read = |cache: &mut cache::Cache, name: String| match cache.read(&name) {
+                Ok(file) => Some((Some(file), name)),
+                Err(e) if matches!(e.kind(), NotFound | IsADirectory | NotADirectory) => Some((None, name)),
+                Err(e) => {
+                    log::warn!("cache: {name}: {e}");
+                    None
+                }
+            };
+            let files =
+                self.keeper().ask(0, move |cache| files.into_iter().filter_map(|name| read(cache, name)).collect());
             self.wanted = Some((files, std::mem::take(data)));
             self.poll(Instant::now(), screen);
             return true;
@@ -372,6 +456,7 @@ impl SyncTerm {
         match (kind, verb) {
             ("C", "L") => {
                 let pattern = fields.first().copied().unwrap_or("*").to_string();
+                self.kept.look_again();
                 let list = self.keeper().ask(0, move |cache| cache.list(&pattern));
                 self.places.push_back((replies.len(), list));
             }
@@ -405,8 +490,8 @@ impl SyncTerm {
             // A cached font into a font slot.
             ("C", "SetFont") => {
                 let (Some(slot), Some(name)) = (fields.first(), fields.get(1)) else { return true };
-                if let (Ok(slot), Some(data)) = (slot.trim().parse::<u8>(), self.kept.get(*name))
-                    && !screen.look.load_font(slot, data)
+                if let (Ok(slot), Some(data)) = (slot.trim().parse::<u8>(), self.kept.get(name))
+                    && !screen.look.load_font(slot, &data)
                 {
                     log::debug!("not loading {name} ({} bytes) into font slot {slot}", data.len());
                 }
@@ -512,11 +597,10 @@ impl SyncTerm {
             match files.try_recv() {
                 Err(TryRecvError::Empty) => {}
                 found => {
-                    if self.kept.values().map(|k| k.len()).sum::<usize>() > KEPT {
-                        self.kept.clear();
+                    let gone = self.kept.add(found.unwrap_or_default());
+                    if !gone.is_empty() {
+                        self.keeper().tell(0, move |_| drop(gone));
                     }
-                    let found = found.unwrap_or_default().into_iter();
-                    self.kept.extend(found.filter_map(|(bytes, name)| Some((name, Arc::new(bytes?)))));
                     if let Some((_, mut apc)) = self.wanted.take() {
                         self.hold = self.hold.map(|_| now);
                         self.run(&mut apc, screen, &mut Vec::new(), true);
@@ -627,12 +711,12 @@ impl SyncTerm {
     }
 
     /// A file by verb: a cached one's name, or a base64 blob.
-    fn bytes(&self, verb: &str, arg: &str) -> Option<Arc<Vec<u8>>> {
-        if verb.ends_with("Blob") { decode_b64(arg).map(Arc::new) } else { self.kept.get(arg).cloned() }
+    fn bytes(&mut self, verb: &str, arg: &str) -> Option<Arc<Vec<u8>>> {
+        if verb.ends_with("Blob") { decode_b64(arg).map(Arc::new) } else { self.kept.get(arg) }
     }
 
     /// The same, a PPM picture.
-    fn load(&self, verb: &str, arg: &str) -> Option<Image> {
+    fn load(&mut self, verb: &str, arg: &str) -> Option<Image> {
         decode_ppm(&self.bytes(verb, arg)?)
     }
 
@@ -665,7 +749,7 @@ impl SyncTerm {
         let mask = if args.flag("MBUF") {
             self.mask.clone()
         } else if let Some(file) = args.text("MFILE") {
-            match self.kept.get(file).and_then(|b| decode_pbm(b)) {
+            match self.kept.get(file).and_then(|b| decode_pbm(&b)) {
                 Some(m) if m.width >= sw && m.height >= sh => Some(m),
                 _ => return log::debug!("not drawing a picture: its mask {file:?} is missing or small"),
             }
@@ -762,6 +846,32 @@ mod tests {
         let m = decode_pbm(b"P1 3 1 1 0 1").unwrap();
         assert_eq!(m.bits, [true, false, true]);
         assert!(decode_ppm(b"P6 99999 1 255 x").is_none());
+    }
+
+    /// What is kept of the files drawn with stays within its bounds, the names
+    /// of files that are not there too, and what goes was used longest ago.
+    #[test]
+    fn what_is_drawn_with_is_kept_within_bounds() {
+        let mut kept = Kept::default();
+        let third = || Some(vec![7; KEPT / 3]);
+        let file = |n: &str| (third(), n.to_string());
+        assert!(kept.add(vec![file("a"), file("b")]).is_empty());
+        assert!(kept.get("a").is_some() && kept.get("none").is_none());
+        assert_eq!(kept.add(vec![file("c")]).len(), 1);
+        assert!(kept.has("a") && !kept.has("b") && kept.has("c"));
+        // What an APC needs is all there, however large.
+        assert_eq!(kept.add(vec![file("d"), file("e"), file("f"), file("g")]).len(), 2);
+        assert!(["d", "e", "f", "g"].iter().all(|n| kept.get(n).is_some()));
+        for i in 0..KEPT / 1000 {
+            kept.add(vec![(None, i.to_string())]);
+        }
+        assert_eq!((kept.bytes, kept.files.len(), kept.order.len()), (KEPT, KEPT / 1024, KEPT / 1024));
+        assert!(!kept.has("g") && kept.has(&(KEPT / 1000 - 1).to_string()));
+        kept.add(vec![file("Here"), (None, "there".into())]);
+        kept.look_again();
+        assert!(kept.has("Here") && !kept.has("there"));
+        kept.forget("hERE");
+        assert_eq!((kept.files.len(), kept.order.len(), kept.bytes), (0, 0, 0));
     }
 
     #[test]

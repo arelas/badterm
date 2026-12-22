@@ -614,8 +614,9 @@ impl Cache {
     }
 
     /// A file of the BBS's, for a picture, a font or a sound: it is used now.
-    pub fn read(&mut self, name: &str) -> Option<Vec<u8>> {
-        let path = self.path(name)?;
+    /// (A name that can be no file here is a file that is not there.)
+    pub fn read(&mut self, name: &str) -> std::io::Result<Vec<u8>> {
+        let path = self.path(name).ok_or(std::io::ErrorKind::NotFound)?;
         let bytes = match self.fresh.iter().find(|f| f.0 == name) {
             Some((_, bytes)) => bytes.clone(),
             None => {
@@ -623,18 +624,18 @@ impl Cache {
                 if self.fresh.iter().any(|f| f.0.eq_ignore_ascii_case(name)) {
                     while self.write_next() {}
                 }
-                std::fs::read(path).ok()?
+                std::fs::read(path)?
             }
         };
         self.used_now(name);
-        Some(bytes)
+        Ok(bytes)
     }
 
     /// `A;Load`, `A;LoadBlob` or `A;Synth`: the sound, worked out as far as
     /// it has to be before it can play, and the slot it is for.
     pub fn sound(&mut self, apc: &[u8]) -> Option<(usize, Sound)> {
         let fields: Vec<&str> = std::str::from_utf8(apc).ok()?.split(';').skip(1).collect();
-        audio::make(&fields, |name| self.read(name))
+        audio::make(&fields, |name| self.read(name).ok())
     }
 
     /// Make room for `need` more bytes (writing over `replacing`): the files
@@ -1254,6 +1255,53 @@ mod tests {
         done(&dir);
     }
 
+    /// A file that is not there is asked for once: drawn again, the text does
+    /// not wait for the disk to say so again, until the BBS stores it or asks
+    /// what is here.
+    #[test]
+    fn a_picture_that_is_not_there_is_looked_for_once() {
+        let (dir, mut t, gate) = stuck("missing", &[]);
+        drop(gate);
+        let ppm = b"P6 1 1 255 \xff\0\0";
+        let draw = |t: &mut Terminal| {
+            t.feed(b"\x1b[2J\x1b[H");
+            say(t, "C;DrawPPM;ZX=640;ZY=400;a.ppm");
+            t.feed(b"x");
+        };
+        let drawn =
+            |t: &mut Terminal| until(t, |t| (!t.showing() && row(t) == "x").then(|| t.screen.pixel_at(100, 100)));
+        let hold = |t: &mut Terminal| {
+            let (gate, shut) = channel::<()>();
+            t.syncterm.keeper().tell(0, move |_| _ = shut.recv());
+            gate
+        };
+        draw(&mut t);
+        assert_eq!(drawn(&mut t), 0);
+        let gate = hold(&mut t);
+        draw(&mut t);
+        assert_eq!(row(&t), "x", "at once");
+        // (Another BadTerm stored it, and the BBS is told so.)
+        std::fs::write(dir.join("a.ppm"), ppm).unwrap();
+        say(&mut t, "C;L");
+        draw(&mut t);
+        assert_eq!(row(&t), "");
+        drop(gate);
+        assert_eq!(drawn(&mut t), 0xFF0000);
+        std::fs::remove_file(dir.join("a.ppm")).unwrap();
+        for store in ["C;S;A.PPM;", "C;Append;a.ppm;0;14;"] {
+            say(&mut t, "C;S;a.ppm;eA==");
+            draw(&mut t);
+            assert_eq!(drawn(&mut t), 0, "no picture");
+            say(&mut t, "C;DrawPPM;b.ppm");
+            say(&mut t, &format!("{store}{}", BASE64.encode(ppm)));
+            draw(&mut t);
+            // (Its name in another case is another file here.)
+            let there = !store.contains("A.PPM") || dir.join("a.ppm").metadata().is_ok_and(|m| m.len() > 1);
+            assert_eq!(drawn(&mut t), if there { 0xFF0000 } else { 0 });
+        }
+        done(&dir);
+    }
+
     /// A picture and its mask are both there, though what was kept of the
     /// pictures before had to go to make room for one of them.
     #[test]
@@ -1268,10 +1316,10 @@ mod tests {
         t.feed(b"\x1b[2J");
         say(&mut t, "C;DrawPPM;MFILE=none.pbm;a.ppm");
         assert_eq!(whole(&mut t), 0);
-        t.syncterm.kept.insert("large".into(), Arc::new(vec![0; super::super::KEPT + 1]));
+        t.syncterm.kept.add(vec![(Some(vec![0; super::super::KEPT + 1]), "large".into())]);
         t.syncterm.kept.remove("a.ppm");
         say(&mut t, "C;DrawPPM;MFILE=none.pbm;a.ppm");
-        assert_eq!((whole(&mut t), t.syncterm.kept.contains_key("large")), (0, false));
+        assert_eq!((whole(&mut t), t.syncterm.kept.has("large")), (0, false));
         done(&dir);
     }
 
@@ -1336,7 +1384,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.join(STAGING)).unwrap().count(), 1);
         drop(t);
         crate::syncterm::finish(Duration::from_secs(10));
-        assert!(read.as_ref() == Some(&file) && std::fs::read(dir.join("a/big.wav")).unwrap() == file);
+        assert!(read.is_ok_and(|read| read == file) && std::fs::read(dir.join("a/big.wav")).unwrap() == file);
         assert_eq!(std::fs::read_dir(dir.join(STAGING)).unwrap().count(), 0);
         done(&dir);
     }
