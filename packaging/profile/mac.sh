@@ -7,6 +7,7 @@
 # $7 = more of BadTerm's environment, as NAME=value words (BADTERM_GPU=0: the CPU draws; BADTERM_GPU_CHECK=1: both, compared).
 # The board: PLAYFROM (s, default 20: what comes before goes at once), PLAYSPEED (default 1), PLAYHOLD (s, the line held after),
 # PLAYJITTER ("5-20": each packet so many ms late), PLAYREC (another recording). TRACED: the seconds paint.py sums up;
+# NOSTATS=1: without BADTERM_STATS, so nothing keeps it out of App Nap (BADTERM_AWAKE in $7 says how much to); NOSAMPLE=1: no `sample`.
 # KEEP=1: the trace itself in the log (xz, base64).
 set -u
 BIN=$1; LABEL=$2; W=${3:-1440}; H=${4:-900}; MAX=${5:-0}; EXTRA=${6:-}; ENVS=${7:-}
@@ -23,6 +24,7 @@ sleep 0.5
 # Started as the owner starts it, as an app by LaunchServices (`open`): an app's own scheduling and its window in front, not
 # a child of the runner's background service. Its log is the --config folder's; LSEnvironment sets BADTERM_STATS.
 A="$D/BadTerm.app"; mkdir -p "$A/Contents/MacOS"; cp "$BIN" "$A/Contents/MacOS/badterm"
+STATS="<key>BADTERM_STATS</key><string>1</string>"; [ -n "${NOSTATS:-}" ] && STATS=""
 MORE=""; for e in $ENVS; do MORE="$MORE<key>${e%%=*}</key><string>${e#*=}</string>"; done
 cat > "$A/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -33,7 +35,7 @@ cat > "$A/Contents/Info.plist" <<PLIST
 <key>CFBundleName</key><string>BadTerm</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>LSEnvironment</key><dict><key>BADTERM_STATS</key><string>1</string><key>BADTERM_TRACE</key><string>$D/trace.txt</string><key>RUST_LOG</key><string>info</string>$MORE</dict>
+<key>LSEnvironment</key><dict>$STATS<key>BADTERM_TRACE</key><string>$D/trace.txt</string><key>RUST_LOG</key><string>info</string>$MORE</dict>
 </dict></plist>
 PLIST
 codesign -s - --force "$A" >/dev/null 2>&1
@@ -57,7 +59,8 @@ for i in $(seq 1 20); do
     "$a0" "$a1" "${w0:-0}" "${w1:-0}" "$t0" "$t1" >> "$D/cpu.txt"
   a0=$a1; w0=$w1; t0=$t1
 done
-sample $APP 8 -file "$D/sample.txt" >/dev/null 2>&1
+echo "at the end: $(ps -o pri=,ni=,stat= -p $APP)  (priority, nice, state)"
+[ -z "${NOSAMPLE:-}" ] && sample $APP 8 -file "$D/sample.txt" >/dev/null 2>&1
 kill $APP $PLAY 2>/dev/null; wait 2>/dev/null
 sleep 0.5
 LOG="$D/conf/logs/badterm.log"
@@ -66,7 +69,7 @@ grep "pictures against" "$LOG" | sed -E "s/^[0-9-]+ [0-9:]+ +//" | tail -4
 grep -E "measuring:|window:|drawn on the|GPU|ERROR|WARN|panick" "$LOG" | grep -v "pictures against" | sed -E "s/^[0-9-]+ [0-9:]+ +//" | head -12
 python3 "$HERE/screen_state.py"
 python3 "$HERE/paint.py" "$D/trace.txt" ${TRACED:-4 23}
-python3 "$HERE/sample.py" "$D/sample.txt" 8
+[ -z "${NOSAMPLE:-}" ] && python3 "$HERE/sample.py" "$D/sample.txt" 8
 [ -n "${KEEP:-}" ] && { echo "trace64 ${LABEL%% *}"; xz -9c "$D/trace.txt" | base64 | fold -w 4000; echo "trace64 end"; }
 grep "^play:" "$D/play.log" | head -6
 rm -rf "$D"

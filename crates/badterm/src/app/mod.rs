@@ -335,6 +335,9 @@ pub struct App {
     /// woke (for a trace).
     pictures: u64,
     woke: f64,
+    /// When a trace was last told how macOS ranks BadTerm.
+    #[cfg(target_os = "macos")]
+    stood: f64,
     /// BadTerm's own screens move: how far their fire has burned, since
     /// when it has been moving, when the next picture is, and whether the
     /// window has the keyboard (they rest when it doesn't).
@@ -478,6 +481,8 @@ impl App {
             pace: pace::Pace::default(),
             pictures: 0,
             woke: 0.0,
+            #[cfg(target_os = "macos")]
+            stood: 0.0,
             fire_shown: Duration::ZERO,
             fire_since: None,
             next_picture: Instant::now(),
@@ -966,9 +971,15 @@ impl ApplicationHandler<UserEvent> for App {
         self.woke = trace::now();
         if let StartCause::ResumeTimeReached { requested_resume, .. } = cause {
             let late = Instant::now().saturating_duration_since(requested_resume).as_secs_f64() * 1000.0;
-            if trace::on() && late >= 1.0 {
+            if trace::on() {
                 trace::say('G', &[self.woke - late, late], "woke");
             }
+        }
+        #[cfg(target_os = "macos")]
+        if trace::on() && self.woke - self.stood >= 1000.0 {
+            self.stood = self.woke;
+            let [role, nap, timers, cpu] = crate::macos_app::standing();
+            trace::say('O', &[self.woke, role, nap, timers, cpu], "");
         }
     }
 
@@ -1055,6 +1066,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if crate::stats::on() {
                     log::info!("measuring: the window is {}", if covered { "covered" } else { "seen" });
                 }
+                trace::say('C', &[began, f64::from(u8::from(covered))], "");
                 self.present_all |= !covered;
                 self.pace.covered(covered);
             }

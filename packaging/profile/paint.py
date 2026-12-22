@@ -9,6 +9,7 @@ end (default 4 and 23). The numbers that say whether motion looks even:
 - how old the newest packet in a picture was when it showed (the delay)."""
 import bisect
 import collections
+import statistics
 import sys
 
 ev = collections.defaultdict(list)
@@ -106,7 +107,23 @@ if len(seen) > 2:
     print("packets a refresh   : " + "  ".join(f"{k}{'+' if k == 6 else ''}: {100 * v / n:.1f}%" for k, v in sorted(steps.items())))
     print(f"off the line, seen  : {spread(age)} (the newest packet in each picture)")
     print(f"handed over, seen   : {spread([p[1] - p[0] for p in shots if p[1] > 0])}")
-print(f"woken late          : {spread([g[1] for g in within(ev['G']) if g[2] == 'woke'])}")
+# Without the screen's word: when pictures were handed over, and how long each packet waited for the one it is in.
+done = sorted(d[0] + d[1] for d in ev["D"] if d[2] > 0)
+mine = [t for t in done if lo <= t < hi]
+print(f"gaps, handed over   : {spread([b - a for a, b in zip(mine, mine[1:])])}")
+begun = sorted((d[0], d[0] + d[1]) for d in ev["D"])
+wait = []
+for a, n in zip(arrived, taken):
+    if lo <= a < hi:
+        i = bisect.bisect_left(begun, (n[0] + n[1], 0))
+        if i < len(begun):
+            wait.append(begun[i][1] - a)
+print(f"in, to handed over  : {spread(wait)}, spread (sd) {statistics.pstdev(wait) if wait else 0:.1f} ms")
+woke = [g[1] for g in within(ev["G"]) if g[2] == "woke"]
+print(f"woken late          : {spread(woke)}, of {len(woke) / secs:.1f} timed wakes/s")
+stood = collections.Counter(tuple(int(x) for x in o[1:5]) for o in within(ev["O"]))
+print("macOS ranks it      : " + (", ".join(f"role {r} nap {n} timers {t} cpu {c} ({k} s)" for (r, n, t, c), k in stood.items()) or "not said"))
+print("covered             : " + (", ".join(f"{int(c[1])} at {(c[0] - first) / 1000:.2f} s" for c in ev["C"]) or "never said"))
 for what, rows in (("away", ev["M"]), ("away", ev["G"])):
     worst = sorted((r for r in within(rows) if r[2] != "woke"), key=lambda r: -r[1])[:4]
     print(f"{what:20}: " + (", ".join(f"{r[1]:.1f} ms {r[2]} at {(r[0] - first) / 1000:.2f} s" for r in worst) or "never 1 ms"))
