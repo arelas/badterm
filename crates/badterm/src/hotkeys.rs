@@ -136,6 +136,18 @@ fn label_of(key: &str) -> String {
     }
 }
 
+/// How a list of keys that opens with "Alt:" or "Cmd:" says it, as the
+/// status bar's does: the letter alone, "D"; but a key that takes Shift too,
+/// as a Mac's Hang up does, is said whole, "Shift-Cmd-H". After "Cmd:" a bare
+/// "Shift-H" was read as Cmd-H, which is macOS's own Hide.
+pub fn in_list(usual: &str) -> String {
+    in_list_of(&key(usual))
+}
+
+fn in_list_of(key: &str) -> String {
+    if key.starts_with("Shift-") { label_of(key) } else { key.to_string() }
+}
+
 /// The action a pressed key is for, by its usual key.
 pub fn action(pressed: &str) -> Option<&'static str> {
     ALL.iter().map(|(k, _)| *k).find(|k| key(k) == pressed)
@@ -312,6 +324,19 @@ pub mod tests {
         let half = ALL.len().div_ceil(2);
         for (i, (_, what)) in ALL.iter().enumerate() {
             assert!(what.len() <= if i < half { 25 } else { 23 }, "{what}");
+        }
+    }
+
+    /// The status bar's list on a Mac: every key that needs Shift says all of
+    /// what to press, and the others stay a letter after the "Cmd:".
+    #[test]
+    fn a_list_says_a_shifted_key_whole() {
+        let cmd = crate::ui::HOTKEY;
+        for (usual, _) in ALL {
+            let mac = in_list_of(&at_first(usual, Os::Mac));
+            let shifted = OF_A_MAC.contains(&usual);
+            assert_eq!(mac, if shifted { format!("Shift-{cmd}-{usual}") } else { usual.to_string() });
+            assert_eq!(in_list_of(&at_first(usual, Os::Unix)), usual);
         }
     }
 
