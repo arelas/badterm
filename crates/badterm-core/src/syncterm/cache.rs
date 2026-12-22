@@ -39,11 +39,23 @@ const WAITING: usize = 64 << 20;
 /// call ends).
 const SAVE_EVERY: Duration = Duration::from_secs(10);
 
+/// How long a call waits for the one before it, to the same BBS, to have its
+/// last files on the disk.
+const LAST_CALL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
 type Job = Box<dyn FnOnce(&mut Cache) + Send>;
 type Wake = Box<dyn Fn() + Send>;
 
-/// The calls that are over, and are still writing their last files.
-static ENDING: Mutex<Vec<(Option<PathBuf>, JoinHandle<()>)>> = Mutex::new(Vec::new());
+/// A call that is over, and is still writing its last files.
+struct Ended {
+    dir: Option<PathBuf>,
+    thread: JoinHandle<()>,
+    /// It was waited for once, for as long as a call waits: its disk may
+    /// stand still for ever, and no call to its BBS waits for it again.
+    late: bool,
+}
+
+static ENDING: Mutex<Vec<Ended>> = Mutex::new(Vec::new());
 
 /// Wait until no call that is over (with the folder `dir`, or with any) still
 /// writes, but no longer than `most`, nor once `over`.
@@ -52,13 +64,15 @@ pub(super) fn wait_for_ended(dir: Option<&Path>, most: Duration, over: &AtomicBo
     while !over.load(Relaxed) {
         {
             let mut ending = ENDING.lock().unwrap_or_else(|e| e.into_inner());
-            ending.retain(|(_, t)| !t.is_finished());
-            if !ending.iter().any(|(d, _)| dir.is_none() || d.as_deref() == dir) {
+            ending.retain(|e| !e.thread.is_finished());
+            let of_it = |e: &Ended| dir.is_none() || e.dir.as_deref() == dir && !e.late;
+            if !ending.iter().any(of_it) {
                 return;
             }
-        }
-        if Instant::now() >= until {
-            return log::warn!("cache: still writing the last call's files");
+            if Instant::now() >= until {
+                ending.iter_mut().filter(|e| dir.is_some() && of_it(e)).for_each(|e| e.late = true);
+                return log::warn!("cache: still writing the last call's files");
+            }
         }
         // (The web has no thread to wait for, nor a way to sleep.)
         #[cfg(not(target_family = "wasm"))]
@@ -150,7 +164,8 @@ impl Drop for Keeper {
         self.over.store(true, Relaxed);
         self.jobs = None;
         if let Some(thread) = self.thread.take() {
-            ENDING.lock().unwrap_or_else(|e| e.into_inner()).push((self.dir.take(), thread));
+            let ended = Ended { dir: self.dir.take(), thread, late: false };
+            ENDING.lock().unwrap_or_else(|e| e.into_inner()).push(ended);
         }
     }
 }
@@ -493,7 +508,7 @@ impl Cache {
         // it still had to write.
         self.save();
         let Some(dir) = &self.dir else { return Vec::new() };
-        wait_for_ended(Some(dir), Duration::from_secs(5), &self.over);
+        wait_for_ended(Some(dir), LAST_CALL, &self.over);
         let found = cached_files(dir);
         let records = {
             let _one = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1364,6 +1379,29 @@ mod tests {
         assert_eq!(apc(&mut next, &mut s, "SyncTERM:C;L"), list(&[("a.wav", &sound)]));
         later.join().unwrap();
         assert_eq!(std::fs::read_dir(dir.join(STAGING)).unwrap().count(), 0);
+        done(&dir);
+    }
+
+    /// A call that never ends its writing (its disk stands still) is waited for
+    /// once, and not again at each list, nor by the call after.
+    #[test]
+    fn a_call_that_never_ends_is_waited_for_once() {
+        let (dir, t, gate) = stuck("never-ends", &[("a", b"a")]);
+        drop(t);
+        let begun = Instant::now();
+        let mut cache = Cache::new(Some(dir.clone()), 1 << 20, None, Default::default());
+        assert!(begun.elapsed() >= LAST_CALL, "{:?}", begun.elapsed());
+        let begun = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(cache.list("*"), list(&[("a", b"a")]));
+        }
+        drop(Cache::new(Some(dir.clone()), 1 << 20, None, Default::default()));
+        assert!(begun.elapsed() < LAST_CALL, "{:?}", begun.elapsed());
+        // (The program's end still waits for it, in case.)
+        let begun = Instant::now();
+        wait_for_ended(None, Duration::from_millis(50), &false.into());
+        assert!(begun.elapsed() >= Duration::from_millis(50));
+        drop(gate);
         done(&dir);
     }
 
