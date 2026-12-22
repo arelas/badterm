@@ -82,6 +82,8 @@ pub struct SyncTerm {
     /// told does not send them again (Synchronet lists its sounds once a
     /// call and from then on only plays them).
     touched: std::collections::HashSet<String>,
+    /// What the cache holds, once it has been asked.
+    held: Option<Held>,
     /// The most the cache may hold, in bytes: 0 for [`MAX_CACHE`].
     pub(crate) limit: u64,
     /// A JPEG XL picture decoding (see [`SyncTerm::finish_decoding`]).
@@ -179,6 +181,7 @@ fn cached_files(dir: &Path) -> Vec<(String, PathBuf, std::fs::Metadata)> {
 
 /// The bytes the BBS's files in the cache `dir` take, but `replacing`, a
 /// file about to be written over.
+#[cfg(test)]
 fn used(dir: &Path, replacing: &Path) -> u64 {
     cached_files(dir).iter().filter(|(_, p, _)| p != replacing).map(|(_, _, m)| m.len()).sum()
 }
@@ -303,6 +306,106 @@ impl Records {
             if std::fs::write(&part, lines.concat()).and_then(|_| std::fs::rename(&part, dir.join(file))).is_err() {
                 let _ = std::fs::remove_file(&part);
             }
+        }
+    }
+}
+
+/// One change of a cache's records at a time: they are read, changed and
+/// written whole.
+static RECORDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// How often a call's uses of its files go to disk, at most (and when it
+/// ends).
+const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a BBS's cache holds, read from the disk once and kept up from then
+/// on. A BBS may send dozens of sounds a second while its picture moves, and
+/// a cache holds thousands: looking at every file for each that came, and
+/// writing the records again, held the window up for longer than a frame.
+/// (Another BadTerm on the same BBS may add or drop files meanwhile: the
+/// count is then off by those until the next `C;L` or call.)
+struct Held {
+    dir: PathBuf,
+    /// Name -> its bytes, and when it was last used (seconds since 1970).
+    files: std::collections::HashMap<String, (u64, u64)>,
+    bytes: u64,
+    /// Uses the records on disk do not have yet.
+    unsaved: std::collections::HashMap<String, u64>,
+    saved: std::time::Instant,
+}
+
+impl Held {
+    /// `files` as [`cached_files`] found them in `dir`.
+    fn new(dir: &Path, files: &[(String, PathBuf, std::fs::Metadata)], records: &Records) -> Held {
+        let files: std::collections::HashMap<_, _> = files
+            .iter()
+            .map(|(name, _, meta)| {
+                let when = records.used.get(name).copied().unwrap_or((stamp(meta).1 / 1_000_000_000) as u64);
+                (name.clone(), (meta.len(), when))
+            })
+            .collect();
+        Held {
+            dir: dir.to_path_buf(),
+            bytes: files.values().map(|f| f.0).sum(),
+            files,
+            unsaved: Default::default(),
+            saved: std::time::Instant::now(),
+        }
+    }
+
+    /// `name` is there now, `len` bytes of it, or is gone.
+    fn set(&mut self, name: &str, len: Option<u64>) {
+        let when = self.files.get(name).map_or(0, |f| f.1);
+        let before = match len {
+            Some(len) => {
+                self.bytes += len;
+                self.files.insert(name.to_string(), (len, when))
+            }
+            None => self.files.remove(name),
+        };
+        self.bytes -= before.map_or(0, |f| f.0);
+    }
+
+    /// `name` was used just now. Noted at most once an hour for a file, as
+    /// a door may play one sound a second.
+    fn used_now(&mut self, name: &str) {
+        let now = now_secs();
+        if let Some(f) = self.files.get_mut(name)
+            && now.saturating_sub(f.1) > 3600
+        {
+            f.1 = now;
+            self.unsaved.insert(name.to_string(), now);
+        }
+        if self.saved.elapsed() >= SAVE_EVERY
+            && let Some(save) = self.save()
+        {
+            // Beside the window, not in its way. (No threads on the web,
+            // and no disk.)
+            #[cfg(not(target_family = "wasm"))]
+            let _ = std::thread::Builder::new().name("cache".into()).spawn(save);
+            #[cfg(target_family = "wasm")]
+            save();
+        }
+    }
+
+    /// What puts the uses the disk does not have there, if there are any.
+    fn save(&mut self) -> Option<impl FnOnce() + Send + 'static> {
+        self.saved = std::time::Instant::now();
+        let uses = std::mem::take(&mut self.unsaved);
+        let dir = self.dir.clone();
+        (!uses.is_empty()).then_some(move || {
+            let _one = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut records = Records::load(&dir);
+            records.used.extend(uses);
+            records.save(&dir);
+        })
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(save) = self.save() {
+            save();
         }
     }
 }
@@ -649,52 +752,62 @@ impl SyncTerm {
         Some(bytes)
     }
 
-    /// `name` was stored or used just now. On disk, at most once an hour
-    /// for a file, as a door may play one sound a second.
+    /// What the cache `dir` holds: read from the disk the first time.
+    fn held(&mut self, dir: &Path) -> &mut Held {
+        if self.held.as_ref().is_some_and(|h| h.dir != dir) {
+            self.held = None;
+        }
+        self.held.get_or_insert_with(|| Held::new(dir, &cached_files(dir), &Records::load(dir)))
+    }
+
+    /// `name` was used just now.
     fn used_now(&mut self, name: &str) {
         self.touched.insert(name.to_string());
-        let Some(dir) = self.cache_dir.clone() else { return };
-        let mut r = Records::load(&dir);
-        let now = now_secs();
-        if r.used.get(name).is_none_or(|&t| now.saturating_sub(t) > 3600) {
-            r.used.insert(name.to_string(), now);
-            r.save(&dir);
+        if let Some(dir) = self.cache_dir.clone() {
+            self.held(&dir).used_now(name);
         }
+    }
+
+    /// `name`, `len` bytes, was stored in the cache `dir` just now.
+    fn stored(&mut self, dir: &Path, name: &str, len: u64) {
+        self.held(dir).set(name, Some(len));
+        self.used_now(name);
     }
 
     /// Make room for `need` more bytes in the cache `dir` (writing over
     /// `replacing`): the files used longest ago go, but never one this call
     /// has stored or used. Whether there is room now.
-    fn make_room(&self, dir: &Path, replacing: &Path, need: u64) -> bool {
-        let mut have = used(dir, replacing);
-        if have + need <= self.max() {
+    fn make_room(&mut self, dir: &Path, replacing: &str, need: u64) -> bool {
+        let max = self.max();
+        self.held(dir);
+        let (Some(held), touched) = (&mut self.held, &self.touched) else { return false };
+        let mut have = held.bytes - held.files.get(replacing).map_or(0, |f| f.0);
+        if have + need <= max {
             return true;
         }
-        let records = Records::load(dir);
-        let when = |name: &str, meta: &std::fs::Metadata| {
-            records.used.get(name).copied().unwrap_or_else(|| {
-                meta.modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs())
-            })
-        };
-        let mut old: Vec<(u64, String, PathBuf, u64)> = cached_files(dir)
-            .into_iter()
-            .filter(|(name, path, _)| path != replacing && !self.touched.contains(name))
-            .map(|(name, path, meta)| (when(&name, &meta), name, path, meta.len()))
+        let mut old: Vec<(u64, String, u64)> = held
+            .files
+            .iter()
+            .filter(|(name, _)| *name != replacing && !touched.contains(*name))
+            .map(|(name, &(len, when))| (when, name.clone(), len))
             .collect();
         old.sort();
-        let freeable: u64 = old.iter().map(|o| o.3).sum();
-        if have + need > self.max() + freeable {
+        let freeable: u64 = old.iter().map(|o| o.2).sum();
+        if have + need > max + freeable {
             return false;
         }
         let mut dropped = 0;
-        for (_, name, path, len) in old {
-            if have + need <= self.max() {
+        for (_, name, len) in old {
+            if have + need <= max {
                 break;
             }
-            if std::fs::remove_file(&path).is_ok() {
+            // (Gone already: another BadTerm dropped it.)
+            let gone = match std::fs::remove_file(dir.join(&name)) {
+                Ok(()) => true,
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            };
+            if gone {
+                held.set(&name, None);
                 have -= len;
                 dropped += 1;
                 log::debug!("cache: dropped {name}, the least lately used, to make room");
@@ -703,7 +816,7 @@ impl SyncTerm {
         if dropped > 0 {
             log::info!("cache: dropped {dropped} files used longest ago, to make room");
         }
-        have + need <= self.max()
+        have + need <= max
     }
 
     /// `C;S;name;base64`: store a file in the cache. An empty one leaves the
@@ -714,15 +827,16 @@ impl SyncTerm {
         else {
             return log::warn!("not caching {name:?}: a bad name or data");
         };
-        if !self.make_room(&dir, &path, bytes.len() as u64) {
+        if !self.make_room(&dir, name, bytes.len() as u64) {
             return log::warn!("not caching {name}: the cache for this BBS is full of what this call uses");
         }
         let folder = path.parent().unwrap_or(&dir);
         if let Err(e) = std::fs::create_dir_all(folder).and_then(|_| std::fs::write(&path, &bytes)) {
             return log::warn!("caching {}: {e}", path.display());
         }
-        self.used_now(name);
+        self.stored(&dir, name, bytes.len() as u64);
     }
+
     /// `C;Append;name;offset;total;base64` (BadTerm's own, 0.4.14): one
     /// piece of a file of `total` bytes, its bytes from `offset`. A file
     /// sent whole in `C;S` is one string, and the screen waits behind all
@@ -784,7 +898,7 @@ impl SyncTerm {
         if offset + (bytes.len() as u64) < total {
             return;
         }
-        if !self.make_room(&dir, &path, total) {
+        if !self.make_room(&dir, name, total) {
             let _ = std::fs::remove_file(&part);
             return log::warn!("not caching {name}: the cache for this BBS is full of what this call uses");
         }
@@ -793,7 +907,7 @@ impl SyncTerm {
             let _ = std::fs::remove_file(&part);
             return log::warn!("caching {}: {e}", path.display());
         }
-        self.used_now(name);
+        self.stored(&dir, name, total);
     }
 
     /// `C;L[;pattern]`: the cached files and their MD5 sums. Each by its
@@ -804,10 +918,14 @@ impl SyncTerm {
     fn list(&mut self, pattern: &str, replies: &mut Vec<u8>) {
         let mut out = b"\x1b_SyncTERM:C;L\n".to_vec();
         if let Some(dir) = &self.cache_dir {
-            let mut files: Vec<_> =
-                cached_files(dir).into_iter().filter(|(n, ..)| glob(pattern.as_bytes(), n.as_bytes())).collect();
-            files.sort_by(|a, b| a.0.cmp(&b.0));
+            // (What was held is let go first: its uses go to disk.)
+            self.held = None;
+            let mut files = cached_files(dir);
+            let _one = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
             let mut records = Records::load(dir);
+            self.held = Some(Held::new(dir, &files, &records));
+            files.retain(|(n, ..)| glob(pattern.as_bytes(), n.as_bytes()));
+            files.sort_by(|a, b| a.0.cmp(&b.0));
             let mut changed = false;
             for (name, path, meta) in files {
                 let (size, time) = stamp(&meta);
@@ -1199,6 +1317,44 @@ mod tests {
         std::fs::create_dir_all(dir.join("RIP")).unwrap();
         std::fs::write(dir.join("RIP/big.icn"), [0; 900]).unwrap();
         assert_eq!(used(&dir, Path::new("")), 800);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cache is looked through once, not for every file that comes: what
+    /// is held is kept count of, right through storing, replacing, pieces and
+    /// making room, and the uses are on disk when the call ends.
+    #[test]
+    fn a_file_that_comes_does_not_have_the_cache_looked_through() {
+        let (dir, mut st) = scratch("held");
+        let mut s = Screen::new(80, 25, 0);
+        st.limit = 1000;
+        std::fs::create_dir_all(dir.join("door/sfx")).unwrap();
+        std::fs::write(dir.join("door/sfx/old"), [0; 200]).unwrap();
+        let count = |st: &SyncTerm| st.held.as_ref().unwrap().bytes;
+        store(&mut st, &mut s, "a", &[1; 300]);
+        assert_eq!((count(&st), used(&dir, Path::new(""))), (500, 500));
+        store(&mut st, &mut s, "a", &[1; 100]);
+        assert_eq!((count(&st), used(&dir, Path::new(""))), (300, 300));
+        for off in [0, 200] {
+            apc(&mut st, &mut s, &format!("SyncTERM:C;Append;b;{off};400;{}", BASE64.encode(&[2; 200])));
+        }
+        assert_eq!((count(&st), used(&dir, Path::new(""))), (700, 700));
+        // Put there by something else, it is not seen until the BBS asks what
+        // is here: nothing looked.
+        std::fs::write(dir.join("stray"), [0; 50]).unwrap();
+        store(&mut st, &mut s, "c", &[3; 100]);
+        assert_eq!(count(&st), 800);
+        apc(&mut st, &mut s, "SyncTERM:C;L;c");
+        assert_eq!((count(&st), used(&dir, Path::new(""))), (850, 850));
+        // Room is made from the count too (what this call has not stored,
+        // used or listed goes), a file already gone among it.
+        std::fs::remove_file(dir.join("stray")).unwrap();
+        store(&mut st, &mut s, "d", &[4; 400]);
+        assert!(!dir.join("door/sfx/old").exists());
+        assert_eq!((count(&st), used(&dir, Path::new(""))), (1000, 1000));
+        drop(st);
+        let used = Records::load(&dir).used;
+        assert!(["a", "b", "c", "d"].iter().all(|n| used.contains_key(*n)), "{used:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
