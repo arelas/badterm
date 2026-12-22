@@ -11,7 +11,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicUsize,
+    Ordering::{AcqRel, Relaxed},
+};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -44,9 +47,25 @@ const SAVE_EVERY: Duration = Duration::from_secs(10);
 const LAST_CALL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
 type Job = Box<dyn FnOnce(&mut Cache) + Send>;
-/// Tells the window that something has an answer. (The keeper has it too, for
-/// the thread after this one: see [`Keeper::go_on`].)
-type Wake = Arc<Mutex<Box<dyn Fn() + Send>>>;
+/// Tells the window that something has an answer: once, until it has looked
+/// ([`Keeper::looked`]), and it then finds all there is. (On Windows each
+/// time is a message in the window's queue, which holds only so many.)
+pub(super) struct Bell {
+    ring: Mutex<Box<dyn Fn() + Send>>,
+    rung: AtomicBool,
+}
+
+impl Bell {
+    pub fn new(ring: impl Fn() + Send + 'static) -> Arc<Bell> {
+        Arc::new(Bell { ring: Mutex::new(Box::new(ring)), rung: AtomicBool::new(false) })
+    }
+
+    fn ring(&self) {
+        if !self.rung.swap(true, AcqRel) {
+            self.ring.lock().unwrap_or_else(|e| e.into_inner())();
+        }
+    }
+}
 
 /// A call that is over, and is still writing its last files.
 struct Ended {
@@ -92,7 +111,7 @@ pub(super) struct Keeper {
     here: Option<Cache>,
     dir: Option<PathBuf>,
     max: u64,
-    wake: Option<Wake>,
+    wake: Option<Arc<Bell>>,
     /// The bytes handed over and not taken up yet.
     waiting: Arc<AtomicUsize>,
     over: Arc<AtomicBool>,
@@ -102,7 +121,7 @@ impl Keeper {
     /// Start on the cache `dir` (none: nothing is kept, and sounds are still
     /// worked out), which may hold `max` bytes: what it holds is read now,
     /// before the BBS asks. `wake` is called when something has an answer.
-    pub fn start(dir: Option<PathBuf>, max: u64, wake: Option<Wake>) -> Keeper {
+    pub fn start(dir: Option<PathBuf>, max: u64, wake: Option<Arc<Bell>>) -> Keeper {
         let (jobs, asked) = channel();
         let (waiting, over) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
         let (d, k, w, o) = (dir.clone(), wake.clone(), waiting.clone(), over.clone());
@@ -131,6 +150,14 @@ impl Keeper {
         if self.thread.as_ref().is_some_and(|t| t.is_finished()) {
             log::warn!("cache: its thread ended: starting another");
             *self = Keeper::start(self.dir.clone(), self.max, self.wake.clone());
+        }
+    }
+
+    /// The window looks for answers now: of those that come from here on it is
+    /// told again.
+    pub fn looked(&self) {
+        if let Some(wake) = &self.wake {
+            wake.rung.swap(false, AcqRel);
         }
     }
 
@@ -165,7 +192,7 @@ impl Keeper {
             if !cache.over.load(Relaxed) {
                 let _ = tx.send(what(cache));
                 if let Some(wake) = &cache.wake {
-                    wake.lock().unwrap_or_else(|e| e.into_inner())();
+                    wake.ring();
                 }
             }
         });
@@ -459,7 +486,7 @@ pub(super) struct Cache {
     dir: Option<PathBuf>,
     /// The most it may hold, in bytes.
     max: u64,
-    wake: Option<Wake>,
+    wake: Option<Arc<Bell>>,
     /// The call is over: only what it sent matters now.
     over: Arc<AtomicBool>,
     /// Which of this BadTerm's calls it is.
@@ -497,7 +524,7 @@ impl Drop for Cache {
 }
 
 impl Cache {
-    fn new(dir: Option<PathBuf>, max: u64, wake: Option<Wake>, over: Arc<AtomicBool>) -> Cache {
+    fn new(dir: Option<PathBuf>, max: u64, wake: Option<Arc<Bell>>, over: Arc<AtomicBool>) -> Cache {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         let mut cache = Cache {
             dir,
@@ -1561,6 +1588,31 @@ mod tests {
             Err(std::io::ErrorKind::NotFound.into())
         });
         assert_eq!((gone.is_err(), tries), (true, 1));
+    }
+
+    /// The window is told once that there are answers, however many come before
+    /// it looks; and again of the next one after it did.
+    #[test]
+    fn the_window_is_told_once_until_it_looks() {
+        let (dir, mut t, _) = stuck("told", &[("a.wav", &wav(80))]);
+        let told = Arc::new(AtomicUsize::new(0));
+        let tell = told.clone();
+        t.syncterm.open(move || _ = tell.fetch_add(1, Relaxed));
+        let round = |t: &mut Terminal| {
+            for _ in 0..100 {
+                say(t, "A;Load;S=1;a.wav");
+            }
+            let (all, asked) = channel();
+            t.syncterm.keeper().tell(0, move |_| all.send(()).unwrap());
+            asked.recv().unwrap();
+        };
+        round(&mut t);
+        assert_eq!(told.load(Relaxed), 1);
+        until(&mut t, |t| (!t.syncterm.sound_to_come()).then_some(()));
+        let before = told.load(Relaxed);
+        round(&mut t);
+        assert_eq!(told.load(Relaxed), before + 1);
+        done(&dir);
     }
 
     /// A call that never ends its writing (its disk stands still) is waited for

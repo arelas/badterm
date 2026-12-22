@@ -15,8 +15,8 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use data_encoding::{BASE64, BASE64_NOPAD};
@@ -26,7 +26,7 @@ use crate::screen::Screen;
 use crate::sixel::{Image, solid};
 
 mod cache;
-use cache::Keeper;
+use cache::{Bell, Keeper};
 
 /// Larger pictures are refused.
 const MAX_SIDE: usize = 4096;
@@ -385,10 +385,10 @@ impl SyncTerm {
     /// Start on the cache now, as the call is dialed, rather than when the
     /// BBS first asks: what it holds is then known by the time it does.
     /// `wake` is called (on another thread) when there is something for
-    /// [`SyncTerm::poll`]; without it that is found at the next poll.
+    /// [`SyncTerm::poll`], once until that is called; without it that is
+    /// found at the next poll.
     pub fn open(&mut self, wake: impl Fn() + Send + 'static) {
-        self.keeper =
-            Some(Keeper::start(self.cache_dir.clone(), self.max(), Some(Arc::new(Mutex::new(Box::new(wake))))));
+        self.keeper = Some(Keeper::start(self.cache_dir.clone(), self.max(), Some(Bell::new(wake))));
     }
 
     /// The call is over: what is not on the disk yet goes there, beside the
@@ -592,6 +592,9 @@ impl SyncTerm {
     /// Text that has to wait for one goes on waiting, a little at a time
     /// (`hold`), until it is there.
     pub fn poll(&mut self, now: Instant, screen: &mut Screen) {
+        if let Some(keeper) = &self.keeper {
+            keeper.looked();
+        }
         self.catch_up(now);
         if let Some((files, _)) = &self.wanted {
             match files.try_recv() {
