@@ -368,14 +368,14 @@ impl Records {
         Records { used, sums }
     }
 
-    fn save(&self, dir: &Path) {
+    fn save(&self, dir: &Path, naming: &mut Naming) {
         let mut used: Vec<String> = self.used.iter().map(|(n, t)| format!("{n}\t{t}\n")).collect();
         let mut sums: Vec<String> = self.sums.iter().map(|(n, (s, t, m))| format!("{n}\t{s}\t{t}\t{m}\n")).collect();
         used.sort();
         sums.sort();
         for (file, lines) in [(USED, used), (SUMS, sums)] {
             let part = dir.join(format!("{file}.new"));
-            if std::fs::write(&part, lines.concat()).and_then(|_| std::fs::rename(&part, dir.join(file))).is_err() {
+            if std::fs::write(&part, lines.concat()).and_then(|_| naming.rename(&part, &dir.join(file))).is_err() {
                 let _ = std::fs::remove_file(&part);
             }
         }
@@ -394,6 +394,47 @@ fn now_secs() -> u64 {
 fn stamp(meta: &std::fs::Metadata) -> (u64, u128) {
     let time = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
     (meta.len(), time.map_or(0, |d| d.as_nanos()))
+}
+
+/// Giving files their names.
+#[derive(Default)]
+struct Naming {
+    /// Trying again was no help the last time: this is no moment's hold, and
+    /// each file that comes would wait as long for nothing.
+    hopeless: bool,
+}
+
+impl Naming {
+    fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.again(cfg!(windows), || std::fs::rename(from, to))
+    }
+
+    /// Do `what`, and (`try_again`: on Windows) again for a third of a second
+    /// if a file is held by another program: one that looks for viruses opens
+    /// each new file, and lets nobody rename it until it has looked.
+    fn again(&mut self, try_again: bool, mut what: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+        // ("Access is denied", and the same said of a file in use.)
+        let held = |e: &std::io::Error| {
+            e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+        };
+        let mut wait = Duration::from_millis(10);
+        loop {
+            match what() {
+                Err(e) if try_again && !self.hopeless && held(&e) => {
+                    if wait > Duration::from_millis(160) {
+                        self.hopeless = true;
+                        return Err(e);
+                    }
+                    std::thread::sleep(wait);
+                    wait *= 2;
+                }
+                done => {
+                    self.hopeless &= done.is_err();
+                    return done;
+                }
+            }
+        }
+    }
 }
 
 /// A file coming in pieces (`C;Append`): its first `staged` bytes are in
@@ -441,6 +482,7 @@ pub(super) struct Cache {
     /// Whole files not on the disk yet, the oldest first.
     fresh: VecDeque<(String, Vec<u8>)>,
     parts: HashMap<String, Part>,
+    naming: Naming,
 }
 
 impl Drop for Cache {
@@ -472,6 +514,7 @@ impl Cache {
             touched: HashSet::new(),
             fresh: VecDeque::new(),
             parts: HashMap::new(),
+            naming: Naming::default(),
         };
         cache.look();
         if let Some(dir) = &cache.dir {
@@ -561,7 +604,7 @@ impl Cache {
         records.used.extend(new.used);
         records.sums.extend(new.sums);
         records.sums.retain(|name, _| self.files.contains_key(name));
-        records.save(dir);
+        records.save(dir, &mut self.naming);
     }
 
     /// `name` is there now, `len` bytes of it, or is gone.
@@ -813,10 +856,10 @@ impl Cache {
     }
 
     /// Give the file written at `aside` its name.
-    fn place(&self, aside: &Path, name: &str) -> std::io::Result<std::fs::Metadata> {
+    fn place(&mut self, aside: &Path, name: &str) -> std::io::Result<std::fs::Metadata> {
         let path = self.path(name).ok_or(std::io::ErrorKind::InvalidInput)?;
         std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
-        std::fs::rename(aside, &path)?;
+        self.naming.rename(aside, &path)?;
         std::fs::metadata(&path)
     }
 
@@ -938,7 +981,7 @@ mod tests {
         // An earlier call's: a used longest ago, then b, then c.
         let mut r = Records::load(&dir);
         r.used.extend([("a".to_string(), 100), ("b".to_string(), 200), ("c".to_string(), 300)]);
-        r.save(&dir);
+        r.save(&dir, &mut Naming::default());
         let mut st = SyncTerm { cache_dir: Some(dir.clone()), limit: 1000, ..Default::default() };
         let names = || {
             let mut n: Vec<String> = cached_files(&dir).into_iter().map(|f| f.0).collect();
@@ -1479,6 +1522,45 @@ mod tests {
         woken.recv_timeout(Duration::from_secs(10)).expect("the window is still told");
         assert_eq!(String::from_utf8(replies(&mut t)), String::from_utf8(both));
         done(&dir);
+    }
+
+    /// On Windows a program that looks at every new file (for viruses) may keep
+    /// it from its name for a moment: it is tried again, for a while. Once that
+    /// was no help, the next is tried once, until one succeeds.
+    #[test]
+    fn a_file_held_for_a_moment_still_gets_its_name() {
+        let held = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let (mut naming, mut tries) = (Naming::default(), 0);
+        let mut third = |naming: &mut Naming, try_again| {
+            tries = 0;
+            let done = naming.again(try_again, || {
+                tries += 1;
+                if tries < 3 { held() } else { Ok(()) }
+            });
+            (done.is_ok(), tries)
+        };
+        assert_eq!(third(&mut naming, true), (true, 3));
+        assert_eq!(third(&mut naming, false), (false, 1), "nothing there holds a file so");
+        let (begun, mut tries) = (Instant::now(), 0);
+        let mut never = |naming: &mut Naming| {
+            tries = 0;
+            let _ = naming.again(true, || {
+                tries += 1;
+                held()
+            });
+            tries
+        };
+        assert_eq!((never(&mut naming), never(&mut naming)), (6, 1));
+        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        assert!(naming.again(true, || Ok(())).is_ok());
+        assert_eq!(never(&mut naming), 6);
+        // Another error is no moment's.
+        let mut tries = 0;
+        let gone = naming.again(true, || {
+            tries += 1;
+            Err(std::io::ErrorKind::NotFound.into())
+        });
+        assert_eq!((gone.is_err(), tries), (true, 1));
     }
 
     /// A call that never ends its writing (its disk stands still) is waited for
