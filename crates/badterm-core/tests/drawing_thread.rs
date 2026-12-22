@@ -1,73 +1,85 @@
 //! The thread that takes in what a BBS sends draws the window too, and a disk
 //! can take longer than a frame: so a BBS's cache and its sounds never have
-//! it touch one. The system itself is asked to say if it does.
+//! it look for a file there. The system itself is asked to say if it does.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use badterm_core::ansi::{TermEvent, Terminal};
 use badterm_core::audio::AudioOp;
 use data_encoding::BASE64;
 
+/// How often something in [`FOLDER`] was asked for, and by which call last.
 static CAUGHT: AtomicUsize = AtomicUsize::new(0);
-static LAST: AtomicI32 = AtomicI32::new(0);
+static LAST: AtomicI64 = AtomicI64::new(0);
+static FOLDER: OnceLock<Vec<u8>> = OnceLock::new();
 
-/// Every way to a file by its name, and a folder's list.
-const FILE_CALLS: [libc::c_long; 32] = [
+/// Every way to a file by its name: first those that begin with the name...
+const BY_NAME: [libc::c_long; 13] = [
     libc::SYS_open,
-    libc::SYS_openat,
-    libc::SYS_openat2,
     libc::SYS_creat,
     libc::SYS_stat,
     libc::SYS_lstat,
-    libc::SYS_newfstatat,
-    libc::SYS_statx,
     libc::SYS_access,
-    libc::SYS_faccessat,
-    libc::SYS_faccessat2,
-    libc::SYS_getdents,
-    libc::SYS_getdents64,
     libc::SYS_mkdir,
-    libc::SYS_mkdirat,
     libc::SYS_rename,
-    libc::SYS_renameat,
-    libc::SYS_renameat2,
     libc::SYS_unlink,
-    libc::SYS_unlinkat,
     libc::SYS_rmdir,
     libc::SYS_link,
-    libc::SYS_linkat,
-    libc::SYS_symlink,
-    libc::SYS_symlinkat,
     libc::SYS_readlink,
-    libc::SYS_readlinkat,
     libc::SYS_truncate,
     libc::SYS_chmod,
+];
+/// ...then those that begin with the folder it is in.
+const IN_FOLDER: [libc::c_long; 14] = [
+    libc::SYS_openat,
+    libc::SYS_openat2,
+    libc::SYS_newfstatat,
+    libc::SYS_statx,
+    libc::SYS_faccessat,
+    libc::SYS_faccessat2,
+    libc::SYS_mkdirat,
+    libc::SYS_renameat,
+    libc::SYS_renameat2,
+    libc::SYS_unlinkat,
+    libc::SYS_linkat,
+    libc::SYS_readlinkat,
     libc::SYS_fchmodat,
     libc::SYS_utimensat,
-    libc::SYS_fsync,
 ];
 
-/// One of them was called: note it, and have it fail.
+/// One of them was called: have it fail, and note it if it was for the cache.
+/// (The C library looks for files of the system's own, for its memory.)
 extern "C" fn caught(_: libc::c_int, _: *mut libc::siginfo_t, context: *mut libc::c_void) {
-    // SAFETY: the system gives the thread's own registers as they were, and
-    // the call's number is where its result goes.
-    let result = unsafe { &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs[libc::REG_RAX as usize] };
-    LAST.store(*result as i32, Relaxed);
-    *result = -i64::from(libc::EPERM);
-    CAUGHT.fetch_add(1, Relaxed);
+    // SAFETY: the system gives the thread's own registers as they were at the
+    // call: its number is where its result goes, and the name ends in a NUL.
+    unsafe {
+        let registers = &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs;
+        let call = registers[libc::REG_RAX as usize];
+        let at = if BY_NAME.contains(&call) { libc::REG_RDI } else { libc::REG_RSI };
+        let name = registers[at as usize] as *const u8;
+        let folder = FOLDER.get().map_or(&[][..], |f| f);
+        if !name.is_null() && folder.iter().enumerate().all(|(i, &b)| b == *name.add(i)) {
+            LAST.store(call, Relaxed);
+            CAUGHT.fetch_add(1, Relaxed);
+        }
+        registers[libc::REG_RAX as usize] = -i64::from(libc::EPERM);
+    }
 }
 
-/// From now on this thread (and those it starts, but no other) is caught at
-/// each of [`FILE_CALLS`].
-fn catch_file_calls() {
+/// From now on this thread (and those it starts, but no other) is caught
+/// whenever it asks for a file by name.
+fn catch_file_calls(folder: &std::path::Path) {
+    FOLDER.set(folder.as_os_str().as_encoded_bytes().to_vec()).unwrap();
     let op = |code: u32, jt, jf, k| libc::sock_filter { code: code as u16, jt, jf, k };
-    let n = FILE_CALLS.len();
+    let calls = [&BY_NAME[..], &IN_FOLDER].concat();
+    let n = calls.len();
     // The call's number; if it is one of them, to the last line.
     let mut filter = vec![op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0)];
     filter.extend(
-        FILE_CALLS
+        calls
             .iter()
             .enumerate()
             .map(|(i, &nr)| op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, (n - i) as u8, 0, nr as u32)),
@@ -101,7 +113,7 @@ fn wav(frames: usize) -> Vec<u8> {
 }
 
 #[test]
-fn the_drawing_thread_never_touches_the_disk() {
+fn the_drawing_thread_never_touches_the_cache() {
     let dir = std::env::temp_dir().join(format!("badterm-nodisk-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("door")).unwrap();
     std::fs::write(dir.join("door/held.wav"), wav(800)).unwrap();
@@ -112,6 +124,8 @@ fn the_drawing_thread_never_touches_the_disk() {
     // (A thread of its own: once caught, a thread stays so.)
     let folder = dir.clone();
     let drawn = std::thread::spawn(move || drawing_thread(&folder)).join();
+    // (The call is over, and its last files are still being written.)
+    badterm_core::syncterm::finish(Duration::from_secs(10));
     std::fs::remove_dir_all(&dir).unwrap();
     drawn.unwrap();
 }
@@ -120,7 +134,7 @@ fn drawing_thread(dir: &std::path::Path) {
     let mut t = Terminal::new(80, 25, 100);
     t.syncterm.cache_dir = Some(dir.to_path_buf());
     t.syncterm.open(|| {});
-    catch_file_calls();
+    catch_file_calls(dir);
 
     let say = |t: &mut Terminal, what: &str| t.feed(format!("\x1b_SyncTERM:{what}\x1b\\").as_bytes());
     say(&mut t, "C;L;*");
@@ -158,11 +172,13 @@ fn drawing_thread(dir: &std::path::Path) {
     let row: String = badterm_core::screen::Screen::row_text(t.screen.row(0));
     drop(t);
     let (times, last) = (CAUGHT.load(Relaxed), LAST.load(Relaxed));
-    assert_eq!(times, 0, "it called the system for a file (call {last})");
+    assert_eq!(times, 0, "it went to the cache itself (system call {last})");
 
     // And it would have been caught.
-    assert!(std::fs::metadata(dir).is_err());
-    assert_eq!(CAUGHT.load(Relaxed), 1);
+    assert!(std::fs::metadata("/").is_err());
+    assert_eq!(CAUGHT.load(Relaxed), 0);
+    assert!(std::fs::metadata(dir).is_err() && std::fs::read(dir.join("a.ppm")).is_err());
+    assert_eq!(CAUGHT.load(Relaxed), 2);
 
     assert_eq!(row, "the end");
     assert!(String::from_utf8_lossy(&replies).contains("held.wav\t"));

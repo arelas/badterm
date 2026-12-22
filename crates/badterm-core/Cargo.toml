@@ -49,5 +49,5 @@ serialport = { workspace = true }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
-# To be told of a thread that touches the disk (tests/no_disk.rs).
+# To be told of a thread that asks for a file (tests/drawing_thread.rs).
 libc = "0.2"

@@ -356,14 +356,12 @@ impl SyncTerm {
         let mut fields: Vec<&str> = rest.split(';').collect();
         let kind = fields.remove(0);
         let verb = if fields.is_empty() { "" } else { fields.remove(0) };
-        let missing: Vec<String> = files_of(kind, verb, &fields)
-            .filter(|name| !read && !self.kept.contains_key(*name))
-            .map(str::to_string)
-            .collect();
-        if !missing.is_empty() {
+        let files: Vec<String> = files_of(kind, verb, &fields).map(str::to_string).collect();
+        if !read && files.iter().any(|name| !self.kept.contains_key(name)) {
+            // (All it needs: making room for one may have another go.)
             let files = self
                 .keeper()
-                .ask(0, move |cache| missing.into_iter().map(|name| (cache.read(&name), name)).collect::<Found>());
+                .ask(0, move |cache| files.into_iter().map(|name| (cache.read(&name), name)).collect::<Found>());
             self.wanted = Some((files, std::mem::take(data)));
             self.poll(Instant::now(), screen);
             return true;

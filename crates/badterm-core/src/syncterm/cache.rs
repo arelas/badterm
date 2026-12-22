@@ -60,6 +60,8 @@ pub(super) fn wait_for_ended(dir: Option<&Path>, most: Duration, over: &AtomicBo
         if Instant::now() >= until {
             return log::warn!("cache: still writing the last call's files");
         }
+        // (The web has no thread to wait for, nor a way to sleep.)
+        #[cfg(not(target_family = "wasm"))]
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -563,7 +565,9 @@ impl Cache {
     /// BBS, or another BadTerm's, may be sent the same file now.
     fn staged(&self, name: &str, kind: &str) -> PathBuf {
         let flat = name.replace('%', "%25").replace('/', "%2F");
-        let flat = format!("{flat}%{kind}-{}-{}", std::process::id(), self.call);
+        // (Asking for the web's process would end it: it has none.)
+        let process = if cfg!(target_family = "wasm") { 0 } else { std::process::id() };
+        let flat = format!("{flat}%{kind}-{process}-{}", self.call);
         self.dir.clone().unwrap_or_default().join(STAGING).join(flat)
     }
 
@@ -1193,6 +1197,27 @@ mod tests {
         send(&mut t, "a.ppm", &red(b"\x00\x00\xff"));
         say(&mut t, "C;DrawPPM;ZX=640;ZY=400;a.ppm");
         until(&mut t, |t| (t.screen.pixel_at(100, 100) == 0x0000FF).then_some(()));
+        done(&dir);
+    }
+
+    /// A picture and its mask are both there, though what was kept of the
+    /// pictures before had to go to make room for one of them.
+    #[test]
+    fn a_picture_and_its_mask_are_read_together() {
+        let ppm = b"P6 1 1 255 \xff\0\0";
+        let (dir, mut t, gate) =
+            stuck("mask", &[("a.ppm", ppm), ("none.pbm", b"P4 1 1 \x00"), ("all.pbm", b"P4 1 1 \x80")]);
+        drop(gate);
+        let whole = |t: &mut Terminal| until(t, |t| (!t.showing()).then(|| t.screen.pixel_at(0, 0)));
+        say(&mut t, "C;DrawPPM;MFILE=all.pbm;a.ppm");
+        assert_eq!(whole(&mut t), 0xFF0000);
+        t.feed(b"\x1b[2J");
+        say(&mut t, "C;DrawPPM;MFILE=none.pbm;a.ppm");
+        assert_eq!(whole(&mut t), 0);
+        t.syncterm.kept.insert("large".into(), Arc::new(vec![0; super::super::KEPT + 1]));
+        t.syncterm.kept.remove("a.ppm");
+        say(&mut t, "C;DrawPPM;MFILE=none.pbm;a.ppm");
+        assert_eq!((whole(&mut t), t.syncterm.kept.contains_key("large")), (0, false));
         done(&dir);
     }
 
