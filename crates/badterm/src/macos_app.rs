@@ -41,7 +41,9 @@ pub fn awake_while_measured() {
 
 /// How the system ranks BadTerm just now, for a trace: its role (1 in front,
 /// 2 an app's, 4 an app behind, 5 napping, 6 in the background), and whether
-/// it is napping, its timers held back, its CPU use lowered (-1: not told).
+/// it is napping, the kernel's word for how exact its timers are (16711681
+/// is tier 0, the most exact), and whether its CPU use is lowered (-1: not
+/// told).
 pub fn standing() -> [f64; 4] {
     unsafe extern "C" {
         static mach_task_self_: u32;

@@ -3,7 +3,12 @@
 argv: the recording, the one to write, the second to begin at, the cache folder BadTerm will keep them in, and how many files
 that folder holds beforehand, as a caller's does who has called for a while. Between the board's frames, about 26 times a
 second, goes either a small file whole (`C;S`, 6 KB) or 8 KB of a larger one (`C;Append`, 48 KB in all): some 7 files and
-200 KB a second. Nothing is played: no `A;Queue` is ever sent."""
+200 KB a second. Nothing is played: no `A;Queue` is ever sent.
+
+A sixth argument, a file of `milliseconds bytes` lines, says instead when each file is whole and how large it is (a real
+call's, say; over 64 KB is cut to that, so it is the files' number that is measured and not the line).
+
+(The files' names are made up, and what is in them is one letter.)"""
 import base64
 import os
 import struct
@@ -41,6 +46,20 @@ def uploads():
             yield apc(b"C;Append;large%04d.opus;%d;%d;" % (n, at, WHOLE) + base64.b64encode(b"l" * PIECE))
 
 
+def theirs():
+    """The sixth argument's files: whole up to 32 KB, else in two pieces."""
+    for n, line in enumerate(open(sys.argv[6])):
+        t, size = map(int, line.split())
+        size = min(size, 65536)
+        if size <= 32768:
+            yield t, apc(b"C;S;call%04d.opus;" % n + base64.b64encode(b"c" * size))
+            continue
+        for at in range(0, size, 32768):
+            piece = base64.b64encode(b"c" * min(32768, size - at))
+            yield t, apc(b"C;Append;call%04d.opus;%d;%d;" % (n, at, size) + piece)
+
+
+call = list(theirs()) if len(sys.argv) > 6 else []
 d = open(src, "rb").read()
 i, frames, up, made = 0, 0, uploads(), bytearray()
 while i + 8 <= len(d):
@@ -51,8 +70,13 @@ while i + 8 <= len(d):
     # (Not inside an escape sequence the packet leaves open: only after one that ends in a letter.)
     if m >= start and data[-1:].isalpha() and b"\x1b_" not in data[-200:]:
         frames += 1
+        while call and m >= start + 1000 + call[0][0]:
+            u = call.pop(0)[1]
+            made += struct.pack("<II", m, len(u)) + u
+        if len(sys.argv) > 6:
+            continue
         if frames % 4 == 0:
             u = next(up)
             made += struct.pack("<II", m, len(u)) + u
 open(out, "wb").write(bytes(made))
-print(f"mksound: {frames} frames, {frames // 4} uploads or pieces, {held} files held beforehand")
+print(f"mksound: {frames} frames, {frames // 4 if len(sys.argv) < 7 else "a call's"} uploads or pieces, {held} files held beforehand")
