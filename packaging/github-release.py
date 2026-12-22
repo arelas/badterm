@@ -12,7 +12,8 @@ a test one (prerelease) as ours are, with the same files and notes.
 The first is the release job's last step (DIR is its dist/release). The
 second copies a release that is already on Forgejo, downloading its files
 first, such as one made before the mirror. Run either again and it fills in
-the same release, replacing files of the same name.
+the same release, replacing files of the same name. The highest version that is
+no test is GitHub's "Latest", in whatever order they are copied.
 
 GH_RELEASE_TOKEN is a fine-grained GitHub token for that one repository,
 with Contents read and write. Without it this says so and does nothing, so a
@@ -88,7 +89,35 @@ def wait_for(sha, token, repo, minutes=10):
     sys.exit(f"github-release: {sha} isn't on GitHub after {minutes} minutes: is the push mirror working?")
 
 
+def number(tag):
+    """v1.2.6 as (1, 2, 6), to compare; None for a tag that is no version."""
+    parts = tag.removeprefix("v").split(".")
+    return tuple(map(int, parts)) if all(p.isascii() and p.isdigit() for p in parts) else None
+
+
+def is_newest(tag, test, token, repo):
+    """Whether `tag` is GitHub's "Latest": the highest version there that is
+    no test. Left alone, GitHub gives it to the release that came last, and
+    a copy made late is an older one."""
+    mine, page = number(tag), 1
+    if test or mine is None:
+        return False
+    while True:
+        status, rels = call("GET", f"{API}/repos/{repo}/releases?per_page=100&page={page}", token)
+        if status != 200:
+            fail("listing the releases", status, rels)
+        for rel in rels:
+            other = None if rel["draft"] or rel["prerelease"] else number(rel["tag_name"])
+            if other is not None and other > mine:
+                return False
+        if len(rels) < 100:
+            return True
+        page += 1
+
+
 def copy(tag, sha, folder, token, repo, test=None):
+    test = "-" in tag if test is None else test
+    newest = is_newest(tag, test, token, repo)
     status, rel = call("GET", f"{API}/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}", token)
     if status == 404:
         wait_for(sha, token, repo)
@@ -111,13 +140,18 @@ def copy(tag, sha, folder, token, repo, test=None):
             body += ("\n\nNo macOS package in this release - the macOS build machine is offline. "
                      "On a Mac, stay on the last release that has one until the next.")
         new = {"tag_name": tag, "target_commitish": sha, "name": f"BadTerm {version}", "body": body,
-               "prerelease": ("-" in version) if test is None else test, "draft": False}
+               "prerelease": test, "draft": False, "make_latest": "true" if newest else "false"}
         status, rel = call("POST", f"{API}/repos/{repo}/releases", token, json.dumps(new).encode())
         if status != 201:
             fail(f"creating the release {tag}", status, rel)
         print(f"made the release {tag}")
     elif status != 200:
         fail(f"looking for the release {tag}", status, rel)
+    elif newest:
+        status, reply = call("PATCH", f"{API}/repos/{repo}/releases/{rel['id']}", token, b'{"make_latest": "true"}')
+        if status != 200:
+            fail(f"making {tag} the latest", status, reply)
+        print(f"{tag} is the latest")
     there = {a["name"]: a["id"] for a in rel.get("assets", [])}
     for name in sorted(os.listdir(folder)):
         path = os.path.join(folder, name)
