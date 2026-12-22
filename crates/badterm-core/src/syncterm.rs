@@ -15,8 +15,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use data_encoding::{BASE64, BASE64_NOPAD};
@@ -311,7 +311,8 @@ impl SyncTerm {
     /// `wake` is called (on another thread) when there is something for
     /// [`SyncTerm::poll`]; without it that is found at the next poll.
     pub fn open(&mut self, wake: impl Fn() + Send + 'static) {
-        self.keeper = Some(Keeper::start(self.cache_dir.clone(), self.max(), Some(Box::new(wake))));
+        self.keeper =
+            Some(Keeper::start(self.cache_dir.clone(), self.max(), Some(Arc::new(Mutex::new(Box::new(wake))))));
     }
 
     /// The call is over: what is not on the disk yet goes there, beside the
@@ -322,7 +323,9 @@ impl SyncTerm {
 
     fn keeper(&mut self) -> &mut Keeper {
         let (dir, max) = (&self.cache_dir, self.max());
-        self.keeper.get_or_insert_with(|| Keeper::start(dir.clone(), max, None))
+        let keeper = self.keeper.get_or_insert_with(|| Keeper::start(dir.clone(), max, None));
+        keeper.go_on();
+        keeper
     }
 
     /// Handle an APC string (without `ESC _` and `ESC \`), which may be taken

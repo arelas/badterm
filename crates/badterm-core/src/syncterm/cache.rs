@@ -44,7 +44,9 @@ const SAVE_EVERY: Duration = Duration::from_secs(10);
 const LAST_CALL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
 type Job = Box<dyn FnOnce(&mut Cache) + Send>;
-type Wake = Box<dyn Fn() + Send>;
+/// Tells the window that something has an answer. (The keeper has it too, for
+/// the thread after this one: see [`Keeper::go_on`].)
+type Wake = Arc<Mutex<Box<dyn Fn() + Send>>>;
 
 /// A call that is over, and is still writing its last files.
 struct Ended {
@@ -89,6 +91,8 @@ pub(super) struct Keeper {
     /// Where no thread can be had (the web), the cache itself, asked here.
     here: Option<Cache>,
     dir: Option<PathBuf>,
+    max: u64,
+    wake: Option<Wake>,
     /// The bytes handed over and not taken up yet.
     waiting: Arc<AtomicUsize>,
     over: Arc<AtomicBool>,
@@ -101,14 +105,14 @@ impl Keeper {
     pub fn start(dir: Option<PathBuf>, max: u64, wake: Option<Wake>) -> Keeper {
         let (jobs, asked) = channel();
         let (waiting, over) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
-        let (d, w, o) = (dir.clone(), waiting.clone(), over.clone());
+        let (d, k, w, o) = (dir.clone(), wake.clone(), waiting.clone(), over.clone());
         let thread = std::thread::Builder::new()
             .name("cache".into())
-            .spawn(move || Cache::new(d, max, wake, o).run(&asked, &w))
+            .spawn(move || Cache::new(d, max, k, o).run(&asked, &w))
             .map_err(|e| log::debug!("cache: no thread of its own: {e}"))
             .ok();
         match thread {
-            Some(_) => Keeper { jobs: Some(jobs), thread, here: None, dir, waiting, over },
+            Some(_) => Keeper { jobs: Some(jobs), thread, here: None, dir, max, wake, waiting, over },
             None => Keeper::here(dir, max),
         }
     }
@@ -117,7 +121,17 @@ impl Keeper {
     pub fn here(dir: Option<PathBuf>, max: u64) -> Keeper {
         let over = Arc::new(AtomicBool::new(false));
         let here = Some(Cache::new(dir.clone(), max, None, over.clone()));
-        Keeper { jobs: None, thread: None, here, dir, waiting: Default::default(), over }
+        Keeper { jobs: None, thread: None, here, dir, max, wake: None, waiting: Default::default(), over }
+    }
+
+    /// Should its thread have ended with the call still on, which nothing it
+    /// is asked makes it do, start another: the call is not without its cache
+    /// for that.
+    pub fn go_on(&mut self) {
+        if self.thread.as_ref().is_some_and(|t| t.is_finished()) {
+            log::warn!("cache: its thread ended: starting another");
+            *self = Keeper::start(self.dir.clone(), self.max, self.wake.clone());
+        }
     }
 
     /// Have `what` done, in its turn. `bytes`: what it carries, which counts
@@ -151,7 +165,7 @@ impl Keeper {
             if !cache.over.load(Relaxed) {
                 let _ = tx.send(what(cache));
                 if let Some(wake) = &cache.wake {
-                    wake();
+                    wake.lock().unwrap_or_else(|e| e.into_inner())();
                 }
             }
         });
@@ -466,12 +480,19 @@ impl Cache {
         cache
     }
 
+    /// Do `what`. If that goes wrong (a sound its decoder was not ready for),
+    /// it is not done, and that is all: the log has why, and the rest of the
+    /// call its cache.
+    fn guarded<T>(&mut self, what: impl FnOnce(&mut Cache) -> T) -> Option<T> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| what(self))).ok()
+    }
+
     /// Do what is asked, until the call is over; and in between, what can
     /// wait.
     fn run(mut self, asked: &Receiver<(usize, Job)>, waiting: &AtomicUsize) {
         loop {
             let next = match asked.try_recv() {
-                Err(TryRecvError::Empty) if self.write_next() || self.sum_next() => continue,
+                Err(TryRecvError::Empty) if self.guarded(|c| c.write_next() || c.sum_next()) != Some(false) => continue,
                 Err(TryRecvError::Empty) => {
                     let rest = if self.unsaved.is_empty() { STAGING_AGE } else { SAVE_EVERY };
                     match asked.recv_timeout(rest) {
@@ -486,13 +507,15 @@ impl Cache {
             };
             let Some((bytes, job)) = next else { return };
             waiting.fetch_sub(bytes, Relaxed);
-            job(&mut self);
-            while self.unwritten() > UNWRITTEN {
-                if !self.write_next() {
-                    self.stage_largest();
+            self.guarded(job);
+            self.guarded(|cache| {
+                while cache.unwritten() > UNWRITTEN {
+                    if !cache.write_next() {
+                        cache.stage_largest();
+                    }
                 }
-            }
-            self.save_in_time();
+                cache.save_in_time();
+            });
         }
     }
 
@@ -1379,6 +1402,34 @@ mod tests {
         assert_eq!(apc(&mut next, &mut s, "SyncTERM:C;L"), list(&[("a.wav", &sound)]));
         later.join().unwrap();
         assert_eq!(std::fs::read_dir(dir.join(STAGING)).unwrap().count(), 0);
+        done(&dir);
+    }
+
+    /// Something that goes wrong on the cache's thread costs only what it was
+    /// for: what was asked after it is done, and the cache is still there. And
+    /// should the thread be gone all the same, there is another.
+    #[test]
+    fn the_cache_outlives_what_goes_wrong_in_it() {
+        let (dir, mut t, gate) = stuck("goes-wrong", &[("old", b"old")]);
+        let wrong = t.syncterm.keeper().ask(0, |_| panic!("on purpose"));
+        send(&mut t, "new", b"new");
+        say(&mut t, "C;L");
+        drop(gate);
+        let replies = |t: &mut Terminal| until(t, |t| Some(t.take_replies()).filter(|r| !r.is_empty()));
+        let both = list(&[("new", b"new"), ("old", b"old")]);
+        assert_eq!(String::from_utf8(replies(&mut t)), String::from_utf8(both.clone()));
+        assert!(wrong.recv().is_err());
+
+        let (wake, woken) = channel();
+        t.syncterm.open(move || wake.send(()).unwrap());
+        t.syncterm.keeper().jobs = None;
+        let begun = Instant::now();
+        while !t.syncterm.keeper.as_ref().unwrap().thread.as_ref().unwrap().is_finished() {
+            assert!(begun.elapsed() < Duration::from_secs(10));
+        }
+        say(&mut t, "C;L");
+        woken.recv_timeout(Duration::from_secs(10)).expect("the window is still told");
+        assert_eq!(String::from_utf8(replies(&mut t)), String::from_utf8(both));
         done(&dir);
     }
 
