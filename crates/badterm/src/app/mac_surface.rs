@@ -91,6 +91,13 @@ struct Plane {
     stale: Vec<Range<usize>>,
 }
 
+/// The first of `planes`, from `next` round, that the window server does not
+/// hold.
+fn free(planes: &[Plane], next: usize) -> Option<usize> {
+    let n = planes.len();
+    (0..n).map(|i| (next + i) % n).find(|&i| !planes[i].surface.is_in_use())
+}
+
 pub struct MacSurface {
     root: Retained<CALayer>,
     layer: Retained<CALayer>,
@@ -228,8 +235,7 @@ impl MacSurface {
             let held = self.planes.iter().filter(|p| p.surface.is_in_use()).count();
             crate::trace::say('U', &[crate::trace::now(), held as f64, n as f64], "");
         }
-        let free = (0..n).map(|i| (self.next + i) % n).find(|&i| !self.planes[i].surface.is_in_use());
-        let at = match free {
+        let at = match free(&self.planes, self.next) {
             Some(i) => i,
             None if (1..3).contains(&n) => {
                 let plane = self.plane(self.width, self.height)?;
@@ -261,5 +267,29 @@ impl MacSurface {
         }
         CATransaction::commit();
         self.next = (at + 1) % self.planes.len();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A surface somebody holds (as the window server does while it shows
+    /// it) is passed over; with all of them held, there is none.
+    #[test]
+    fn a_held_surface_is_passed_over() {
+        let planes: Vec<Plane> =
+            (0..3).map(|_| Plane { surface: test_surface(64, 32).unwrap(), stale: Vec::new() }).collect();
+        assert_eq!((free(&planes, 0), free(&planes, 2)), (Some(0), Some(2)));
+        planes[2].surface.increment_use_count();
+        assert_eq!(free(&planes, 2), Some(0));
+        planes[0].surface.increment_use_count();
+        assert_eq!((free(&planes, 2), free(&planes, 0)), (Some(1), Some(1)));
+        planes[1].surface.increment_use_count();
+        assert_eq!(free(&planes, 1), None);
+        planes[1].surface.decrement_use_count();
+        assert_eq!(free(&planes, 0), Some(1));
+        planes[0].surface.decrement_use_count();
+        planes[2].surface.decrement_use_count();
     }
 }

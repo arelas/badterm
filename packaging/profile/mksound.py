@@ -79,4 +79,5 @@ while i + 8 <= len(d):
             u = next(up)
             made += struct.pack("<II", m, len(u)) + u
 open(out, "wb").write(bytes(made))
-print(f"mksound: {frames} frames, {frames // 4 if len(sys.argv) < 7 else "a call's"} uploads or pieces, {held} files held beforehand")
+sent = "a call's" if len(sys.argv) > 6 else frames // 4
+print(f"mksound: {frames} frames, {sent} uploads or pieces, {held} files held beforehand")
