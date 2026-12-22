@@ -29,7 +29,7 @@ sleep 3; echo "Measuring for ten seconds..."
 BEGAN=$(date '+%Y-%m-%d %H:%M:%S')
 sample "$PID" 10 -file "$D/sample.txt" >/dev/null 2>&1 & S=$!
 WS=$(pgrep -x WindowServer | head -1)
-for _ in 1 2 3 4 5 6 7 8 9 10; do ps -o time= -p "$PID" -p "$WS" | tr '\n' ' '; echo; sleep 1; done > "$D/cpu.txt"
+for _ in 1 2 3 4 5 6 7 8 9 10; do echo "$(ps -o time= -p "$PID") $(ps -o time= -p "$WS")"; sleep 1; done > "$D/cpu.txt"
 wait $S; ENDED=$(date '+%Y-%m-%d %H:%M:%S')
 {
   echo "== the Mac"; sysctl -n hw.model machdep.cpu.brand_string; sw_vers -productVersion
