@@ -23,6 +23,10 @@
 //! height less one (16-bit, little-endian), then each row as four bit
 //! planes, the intensity plane first.
 //!
+//! The disk is another thread's (see [`Want`]): a command that needs a file
+//! waits for it, and what the BBS sent after it waits with it, so all is
+//! drawn in the order it came.
+//!
 //! Text variables (see [`crate::ripvars`]): the built-in ones and the
 //! user's own fill in what buttons and mouse areas send, and the BBS's
 //! queries (`1 ESC`); `1D` defines one, asking the user when it must.
@@ -30,11 +34,15 @@
 //! Block-mode file transfers (`9 ESC`) are started by the session (see
 //! [`BlockTransfer`]): files come to (and go from) the RIP folder.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::task::Poll;
 
 use crate::palette::Rgb;
 use crate::screen::{Cell, Screen};
+use crate::syncterm::SyncTerm;
 
 pub const WIDTH: usize = 640;
 pub const HEIGHT: usize = 350;
@@ -58,10 +66,17 @@ const MAX_SCENE_DEPTH: usize = 4;
 /// The largest icon file read, or scene played.
 const MAX_FILE: u64 = 4 << 20;
 
-/// What RIP needs from outside: where its files are, and a way to answer.
+/// How many icons are read ahead of the commands that draw them, and how
+/// large one may be: enough for the whole screen.
+const AHEAD: usize = 32;
+const MAX_AHEAD: u64 = 128 << 10;
+
+/// What RIP needs from outside: where its files are, who reads and writes
+/// them, and a way to answer.
 pub struct Io<'a> {
-    /// The BBS's file cache; RIP's own files are in `RIP` in it.
-    pub cache: Option<&'a Path>,
+    /// The BBS's file cache (RIP's own files are in `RIP` in it), and its
+    /// thread.
+    pub syncterm: &'a mut SyncTerm,
     /// Where downloads go, also searched for icons and scenes.
     pub downloads: Option<&'a Path>,
     /// The user's fonts: BGI's stroked fonts are looked for there.
@@ -70,15 +85,81 @@ pub struct Io<'a> {
 }
 
 impl Io<'_> {
+    fn files(&self) -> Files {
+        Files {
+            cache: self.syncterm.cache_dir.clone(),
+            downloads: self.downloads.map(Path::to_path_buf),
+            fonts: self.fonts.map(Path::to_path_buf),
+        }
+    }
+
+    /// Have it fetched. (With no folders at all there is nothing to look for,
+    /// and nothing to wait for.)
+    fn ask(&mut self, want: Want) -> Receiver<Got> {
+        let files = self.files();
+        if files.cache.is_none() && files.downloads.is_none() && files.fonts.is_none() {
+            let (tx, got) = channel();
+            let _ = tx.send(files.get(want));
+            return got;
+        }
+        self.syncterm.have_found(move || files.get(want))
+    }
+}
+
+/// A picture: its width and height, and a color a pixel.
+type Icon = (usize, usize, Vec<u8>);
+
+/// What a command needs from the disk before it can run.
+enum Want {
+    /// An icon, if its file is no larger than this.
+    Icon(String, u64),
+    Scene(String),
+    /// Whether a file is there, its size and its time.
+    About(String),
+    /// One of BGI's stroked fonts.
+    Font(usize),
+    /// The user's saved text variables.
+    Vars,
+    /// That all that was to be written is: a transfer may send it.
+    Written,
+}
+
+/// What came of it, ready to be used: None is a file that is not there.
+enum Got {
+    /// (None inside: it is no icon.)
+    Icon(Option<Option<Icon>>),
+    /// The icon is larger than was asked for.
+    Larger,
+    Scene(Option<Vec<u8>>),
+    About(Option<std::fs::Metadata>),
+    Font(Option<StrokeFont>),
+    Vars(BTreeMap<String, String>),
+    Written,
+}
+
+/// What a click (or a button's key) is to send once its variables are known,
+/// and where it was.
+struct Click {
+    sends: Vec<u8>,
+    at: Option<(usize, usize)>,
+}
+
+/// The folders RIP's files are in. All it does is for the disk's thread.
+struct Files {
+    cache: Option<PathBuf>,
+    downloads: Option<PathBuf>,
+    fonts: Option<PathBuf>,
+}
+
+impl Files {
     fn rip_dir(&self) -> Option<PathBuf> {
-        Some(self.cache?.join("RIP"))
+        Some(self.cache.as_ref()?.join("RIP"))
     }
 
     /// An existing file, by name in any case, in the RIP folder or the
     /// downloads.
     fn find(&self, name: &str) -> Option<PathBuf> {
-        let dirs = [self.rip_dir(), self.downloads.map(Path::to_path_buf)];
-        dirs.into_iter().flatten().find_map(|dir| {
+        [self.rip_dir(), self.downloads.clone()].into_iter().flatten().find_map(|dir| {
             let exact = dir.join(name);
             if exact.is_file() {
                 return Some(exact);
@@ -88,6 +169,85 @@ impl Io<'_> {
             })
         })
     }
+
+    /// The file whole, if it is not too large.
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
+        let path = self.find(name)?;
+        let small = std::fs::metadata(&path).is_ok_and(|m| m.len() <= MAX_FILE);
+        small.then(|| std::fs::read(path).ok())?
+    }
+
+    fn get(&self, want: Want) -> Got {
+        match want {
+            Want::Icon(name, most) => {
+                let large = |p: PathBuf| std::fs::metadata(p).is_ok_and(|m| m.len() > most);
+                if most < MAX_FILE && self.find(&name).is_some_and(large) {
+                    return Got::Larger;
+                }
+                Got::Icon(self.read(&name).map(|data| decode_icon(&data)))
+            }
+            Want::Scene(name) => Got::Scene(self.read(&name)),
+            Want::About(name) => Got::About(self.find(&name).and_then(|p| std::fs::metadata(p).ok())),
+            Want::Font(n) => Got::Font(self.fonts.as_ref().and_then(|dir| StrokeFont::find(dir, n))),
+            Want::Vars => {
+                Got::Vars(self.rip_dir().map(|dir| crate::ripvars::load(&dir.join(VARS_FILE))).unwrap_or_default())
+            }
+            Want::Written => Got::Written,
+        }
+    }
+
+    fn save_icon(&self, name: &str, (w, h, px): &Icon) -> anyhow::Result<()> {
+        let data = encode_icon(*w, *h, px);
+        let dir = self.rip_dir().ok_or_else(|| anyhow::anyhow!("no file cache"))?;
+        // The BBS's whole folder counts, less the file this one replaces.
+        let path = dir.join(name);
+        let replacing = std::fs::metadata(&path).map_or(0, |m| m.len());
+        let used = self.cache.as_deref().map_or(0, folder_size).saturating_sub(replacing);
+        anyhow::ensure!(used + data.len() as u64 <= MAX_FOLDER, "the folder for this BBS is full");
+        std::fs::create_dir_all(&dir)?;
+        Ok(std::fs::write(path, data)?)
+    }
+
+    fn save_var(&self, name: String, value: String) -> std::io::Result<()> {
+        let Some(dir) = self.rip_dir() else { return Ok(()) };
+        let path = dir.join(VARS_FILE);
+        let mut saved = crate::ripvars::load(&path);
+        saved.insert(name, value);
+        crate::ripvars::save(&path, &saved)
+    }
+}
+
+/// A command's level, its letter, and what follows that.
+fn parts(cmd: &[u8]) -> Option<(u8, u8, Args<'_>)> {
+    match cmd {
+        [d @ b'1'..=b'9', op, args @ ..] => Some((d - b'0', *op, Args(args))),
+        [op, args @ ..] => Some((0, *op, Args(args))),
+        [] => None,
+    }
+}
+
+/// The icon file `1I` or `1U` names, given what follows its letter.
+fn icon_of(op: u8, mut args: Args) -> Option<String> {
+    args.skip(if op == b'I' { 9 } else { 12 });
+    let name = if op == b'I' { Some(args.0) } else { split_on(args.0, b"<>").next() };
+    icon_file(name?)
+}
+
+fn icon_file(name: &[u8]) -> Option<String> {
+    file_name(name).map(|n| if n.contains('.') { n } else { format!("{n}.ICN") })
+}
+
+/// The icons that RIP lines yet to come may draw, in their order: they are
+/// read ahead, or each would be waited for in its turn.
+fn icons_in(lines: &[u8]) -> Vec<String> {
+    lines
+        .split(|b| matches!(b, b'|' | b'\r' | b'\n'))
+        .filter_map(|cmd| match parts(cmd)? {
+            (1, op @ (b'I' | b'U'), args) => icon_of(op, args),
+            _ => None,
+        })
+        .take(AHEAD)
+        .collect()
 }
 
 /// A file name the BBS gave, if it is only a name: no folders, no `..`, no
@@ -100,7 +260,7 @@ fn file_name(text: &[u8]) -> Option<String> {
 }
 
 /// An icon file: BGI's `getimage` layout, 16 colors in four planes.
-fn decode_icon(data: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+fn decode_icon(data: &[u8]) -> Option<Icon> {
     let w = u16::from_le_bytes([*data.first()?, *data.get(1)?]) as usize + 1;
     let h = u16::from_le_bytes([*data.get(2)?, *data.get(3)?]) as usize + 1;
     let row = w.div_ceil(8);
@@ -311,11 +471,22 @@ pub struct Rip {
     stroke_fonts: [Option<Option<Arc<StrokeFont>>>; 11],
     button: ButtonStyle,
     regions: Vec<MouseRegion>,
-    clipboard: Option<(usize, usize, Vec<u8>)>,
+    clipboard: Option<Icon>,
     text_block: Option<TextBlock>,
-    /// User text variables, the saved ones read in once.
-    vars: std::collections::BTreeMap<String, String>,
+    /// User text variables, the saved ones read in once: those are on their
+    /// way.
+    vars: BTreeMap<String, String>,
     vars_loaded: bool,
+    vars_to_come: Option<Receiver<Got>>,
+    /// Clicks from before then.
+    clicks: Vec<Click>,
+    /// Commands yet to run: the first waits for this.
+    todo: VecDeque<Vec<u8>>,
+    waiting: Option<Receiver<Got>>,
+    /// Icons read ahead, in the order they will be drawn.
+    ahead: VecDeque<(String, Receiver<Got>)>,
+    /// Something is being written that a file transfer may send.
+    writing: bool,
     /// Where the graphics were clicked, while what the click sends is
     /// filled in (`$X$` and the like); otherwise they say where the pointer
     /// is.
@@ -432,6 +603,12 @@ impl Default for Rip {
             text_block: None,
             vars: Default::default(),
             vars_loaded: false,
+            vars_to_come: None,
+            clicks: Vec::new(),
+            todo: VecDeque::new(),
+            waiting: None,
+            ahead: VecDeque::new(),
+            writing: false,
             mouse: None,
             pointer: (0, 0),
             held: None,
@@ -628,32 +805,43 @@ impl Rip {
         self.pending = Some(pending);
     }
 
-    fn load_vars(&mut self, io: &Io) {
-        if !self.vars_loaded {
-            self.vars_loaded = true;
-            if let Some(dir) = io.rip_dir() {
-                self.vars = crate::ripvars::load(&dir.join(VARS_FILE));
-            }
+    /// The saved variables read in, once: true when they are here.
+    fn load_vars(&mut self, io: &mut Io) -> bool {
+        if self.vars_loaded {
+            return true;
         }
+        match self.vars_to_come.get_or_insert_with(|| io.ask(Want::Vars)).try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Ok(Got::Vars(vars)) => self.vars = vars,
+            _ => {}
+        }
+        (self.vars_loaded, self.vars_to_come) = (true, None);
+        true
     }
 
-    fn set_var(&mut self, name: &str, value: &str, save: bool, io: &Io) {
+    fn set_var(&mut self, name: &str, value: &str, save: bool, io: &mut Io) {
         self.vars.insert(name.to_string(), value.to_string());
-        if save && let Some(dir) = io.rip_dir() {
-            let path = dir.join(VARS_FILE);
-            let mut saved = crate::ripvars::load(&path);
-            saved.insert(name.to_string(), value.to_string());
-            if let Err(e) = crate::ripvars::save(&path, &saved) {
-                log::warn!("saving RIP variables: {e}");
-            }
+        if save && io.syncterm.cache_dir.is_some() {
+            let (files, name, value) = (io.files(), name.to_string(), value.to_string());
+            self.writing = true;
+            io.syncterm.have_done(name.len() + value.len(), move || {
+                if let Err(e) = files.save_var(name, value) {
+                    log::warn!("saving RIP variables: {e}");
+                }
+            });
         }
     }
 
     /// `text` with its variables filled in; if one is the user's and not
     /// yet known, None, and a question for the user, after which the text
-    /// is sent.
+    /// is sent. (None too while the saved ones are still being read: it is
+    /// sent then.)
     fn expand_or_ask(&mut self, s: &mut Screen, text: Vec<u8>, io: &mut Io) -> Option<Vec<u8>> {
-        match self.expand(s, &text, io) {
+        if !self.load_vars(io) {
+            self.clicks.push(Click { sends: text, at: self.mouse });
+            return None;
+        }
+        match self.expand(s, &text) {
             Ok(out) => Some(out),
             Err(name) => {
                 let q =
@@ -666,8 +854,7 @@ impl Rip {
 
     /// Fill in `$NAME$`s: built-in values, actions (done, and gone), and
     /// user variables; Err with the name of one not yet known.
-    fn expand(&mut self, s: &mut Screen, text: &[u8], io: &mut Io) -> Result<Vec<u8>, String> {
-        self.load_vars(io);
+    fn expand(&mut self, s: &mut Screen, text: &[u8]) -> Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(text.len());
         let mut i = 0;
         while i < text.len() {
@@ -854,19 +1041,118 @@ impl Rip {
             }
             i += 1;
         }
-        for cmd in cmds.iter().filter(|c| !c.is_empty()) {
-            self.command(s, cmd, io);
-        }
+        // (Read in good time for the first click.)
+        self.load_vars(io);
+        self.todo.extend(cmds.into_iter().filter(|c| !c.is_empty()));
+        self.go_on(s, io);
         self.dirty = true;
     }
 
-    fn command(&mut self, s: &mut Screen, cmd: &[u8], io: &mut Io) {
-        let (level, op, args) = match cmd {
-            [d @ b'1'..=b'9', op, args @ ..] => (d - b'0', *op, args),
-            [op, args @ ..] => (0, *op, args),
-            [] => return,
-        };
-        let mut a = Args(args);
+    /// Whether a command waits for the disk: nothing more is to be read from
+    /// the BBS, or shown, until [`Rip::poll`] has run it.
+    pub fn waits(&self) -> bool {
+        !self.todo.is_empty()
+    }
+
+    /// Go on with what waited, as far as what it waited for is here.
+    /// Whether a command did.
+    pub fn poll(&mut self, s: &mut Screen, io: &mut Io) -> bool {
+        if !self.clicks.is_empty() && self.load_vars(io) {
+            for Click { sends, at } in std::mem::take(&mut self.clicks) {
+                self.mouse = at;
+                let out = self.expand_or_ask(s, sends, io);
+                self.mouse = None;
+                io.replies.extend(out.unwrap_or_default());
+            }
+        }
+        let waited = self.waits();
+        self.go_on(s, io);
+        waited
+    }
+
+    /// Run the commands there are, up to one that has to wait.
+    fn go_on(&mut self, s: &mut Screen, io: &mut Io) {
+        while let Some(cmd) = self.todo.pop_front() {
+            let Poll::Ready(got) = self.needs(&cmd, io) else { return self.todo.push_front(cmd) };
+            self.command(s, &cmd, got, io);
+            self.dirty = true;
+        }
+    }
+
+    /// What `cmd` needs from the disk, if anything, once it is here. (None too
+    /// if it could not be had.)
+    fn needs(&mut self, cmd: &[u8], io: &mut Io) -> Poll<Option<Got>> {
+        let Some((level, op, args)) = parts(cmd) else { return Poll::Ready(None) };
+        if matches!((level, op), (1, b'D' | b'U' | 0x1B)) && !self.load_vars(io) {
+            return Poll::Pending;
+        }
+        loop {
+            let waiting = match self.waiting.take() {
+                Some(waiting) => waiting,
+                None => {
+                    let Some(want) = self.want(level, op, Args(args.0)) else { return Poll::Ready(None) };
+                    self.read_ahead(&want).unwrap_or_else(|| io.ask(want))
+                }
+            };
+            match waiting.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    self.waiting = Some(waiting);
+                    return Poll::Pending;
+                }
+                // (Too large to be read ahead, it is asked for now.)
+                Ok(Got::Larger) => self.ahead.clear(),
+                got => return Poll::Ready(got.ok()),
+            }
+        }
+    }
+
+    /// What from the disk a command needs before it runs.
+    fn want(&self, level: u8, op: u8, mut a: Args) -> Option<Want> {
+        match (level, op) {
+            (0, b'Y') => {
+                Some(a.n2()).filter(|n| (1..=10).contains(n) && self.stroke_fonts[*n].is_none()).map(Want::Font)
+            }
+            (1, b'I') => icon_of(op, a).map(|n| Want::Icon(n, MAX_FILE)),
+            (1, b'U') if self.button.flags & button::ICON != 0 => icon_of(op, a).map(|n| Want::Icon(n, MAX_FILE)),
+            (1, b'R') if self.scene_depth < MAX_SCENE_DEPTH => {
+                a.skip(8);
+                file_name(a.rest()).map(Want::Scene)
+            }
+            (1, b'F') => {
+                a.skip(6);
+                file_name(a.rest()).map(Want::About)
+            }
+            (9, 0x1B) if self.writing => Some(Want::Written),
+            _ => None,
+        }
+    }
+
+    /// An icon that was read ahead. (Those before it were not drawn after
+    /// all.)
+    fn read_ahead(&mut self, want: &Want) -> Option<Receiver<Got>> {
+        let Want::Icon(name, _) = want else { return None };
+        let at = self.ahead.iter().position(|(n, _)| n == name)?;
+        self.ahead.drain(..=at).next_back().map(|(_, icon)| icon)
+    }
+
+    /// A command waits, and `lines` come after it: have the icons they draw
+    /// read now, or each would have what is after it wait. (Not while there
+    /// are some still to be drawn.)
+    pub fn look_ahead(&mut self, lines: &[u8], io: &mut Io) {
+        if self.waits() && self.ahead.is_empty() {
+            let icons = icons_in(&lines[..lines.len().min(MAX_LINE)]);
+            self.ahead = icons.into_iter().map(|n| (n.clone(), io.ask(Want::Icon(n, MAX_AHEAD)))).collect();
+        }
+    }
+
+    /// All there is has been drawn: what is read from here on is as it is then.
+    pub fn caught_up(&mut self) {
+        self.ahead.clear();
+    }
+
+    /// Run a command: `got` is what it needed ([`Rip::want`]).
+    fn command(&mut self, s: &mut Screen, cmd: &[u8], got: Option<Got>, io: &mut Io) {
+        let Some((level, op, mut a)) = parts(cmd) else { return };
         match (level, op) {
             (0, b'w') => {
                 let (x0, y0, x1, y1) = (a.n2(), a.n2(), a.n2(), a.n2());
@@ -952,7 +1238,7 @@ impl Rip {
                 self.vertical = dir == 1;
                 self.font_size = size.clamp(1, 10);
                 if self.font > 0 && self.stroke_fonts[self.font].is_none() {
-                    let found = io.fonts.and_then(|dir| StrokeFont::find(dir, self.font));
+                    let found = if let Some(Got::Font(found)) = got { found } else { None };
                     if found.is_none() {
                         log::info!("RIP font {} is not in the fonts folder: drawn in the 8x8 font", self.font);
                     }
@@ -1111,9 +1397,10 @@ impl Rip {
                 a.skip(1);
                 let text = a.rest().to_vec();
                 let selected = flags & 1 != 0;
+                let icon = if let Some(Got::Icon(Some(icon))) = got { icon } else { None };
                 // A radio button or a check box drawn selected has its host
                 // command processed at once (RIPscrip 1.54, as SyncTERM).
-                if let Some(command) = self.draw_button((x0, y0, x1, y1), hotkey.min(255) as u8, selected, &text, io)
+                if let Some(command) = self.draw_button((x0, y0, x1, y1), hotkey.min(255) as u8, selected, &text, icon)
                     && let Some(out) = self.expand_or_ask(s, command, io)
                 {
                     io.replies.extend(out);
@@ -1122,36 +1409,30 @@ impl Rip {
             (1, b'I') => {
                 let (x, y, mode, clip) = (a.i2(), a.i2(), a.n2(), a.n1() == 1);
                 a.skip(2);
-                if let Some(name) = file_name(a.rest()) {
-                    let name = if name.contains('.') { name } else { format!("{name}.ICN") };
-                    self.load_icon(x, y, mode, clip, &name, io);
+                if let Some(name) = icon_file(a.rest()) {
+                    let icon = if let Some(Got::Icon(icon)) = got { icon } else { None };
+                    self.draw_icon(x, y, mode, clip, &name, icon);
                 }
             }
             (1, b'W') => {
                 a.skip(1);
-                if let (Some(name), Some((w, h, px))) = (file_name(a.rest()), &self.clipboard) {
-                    let data = encode_icon(*w, *h, px);
-                    let saved = io.rip_dir().ok_or_else(|| anyhow::anyhow!("no file cache")).and_then(|dir| {
-                        // The BBS's whole folder counts, less the file this
-                        // one replaces.
-                        let path = dir.join(&name);
-                        let replacing = std::fs::metadata(&path).map_or(0, |m| m.len());
-                        let used = io.cache.map_or(0, folder_size).saturating_sub(replacing);
-                        anyhow::ensure!(used + data.len() as u64 <= MAX_FOLDER, "the folder for this BBS is full");
-                        std::fs::create_dir_all(&dir)?;
-                        Ok(std::fs::write(path, data)?)
+                if let (Some(name), Some(icon)) = (file_name(a.rest()), self.clipboard.clone()) {
+                    // (It may be one that was read ahead.)
+                    self.ahead.clear();
+                    self.writing = true;
+                    let files = io.files();
+                    io.syncterm.have_done(icon.2.len(), move || {
+                        if let Err(e) = files.save_icon(&name, &icon) {
+                            log::warn!("RIP icon {name}: {e:#}");
+                        }
                     });
-                    if let Err(e) = saved {
-                        log::warn!("RIP icon {name}: {e:#}");
-                    }
                 }
             }
             (1, b'R') => {
                 a.skip(8);
-                let found = file_name(a.rest()).and_then(|n| io.find(&n));
-                match found.map(std::fs::read) {
+                match got {
                     _ if self.scene_depth >= MAX_SCENE_DEPTH => log::warn!("RIP scenes nested too deep"),
-                    Some(Ok(data)) if data.len() as u64 <= MAX_FILE => self.scene = Some(data),
+                    Some(Got::Scene(Some(data))) => self.scene = Some(data),
                     _ => log::info!("RIP scene {:?} not found", String::from_utf8_lossy(a.rest())),
                 }
             }
@@ -1160,6 +1441,7 @@ impl Rip {
                 a.skip(4);
                 let rest = a.rest();
                 let name = rest.strip_suffix(b"<>").unwrap_or(rest);
+                self.writing = false;
                 self.block = Some(BlockTransfer {
                     upload: mode == 1,
                     protocol: protocol.min(7) as u8,
@@ -1171,7 +1453,6 @@ impl Rip {
                 let flags = a.digits(3);
                 a.skip(2);
                 let Some(d) = crate::ripvars::Define::parse(a.rest()) else { return };
-                self.load_vars(io);
                 let now = self.vars.get(&d.name).cloned();
                 let (save, required, quiet) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
                 // Not asking: a known variable takes the default, if any.
@@ -1203,7 +1484,7 @@ impl Rip {
                 let mode = a.n2();
                 a.skip(4);
                 let Some(name) = file_name(a.rest()) else { return };
-                let meta = io.find(&name).and_then(|p| std::fs::metadata(p).ok());
+                let meta = if let Some(Got::About(meta)) = got { meta } else { None };
                 let reply = match (mode, meta) {
                     (0, m) => if m.is_some() { "1" } else { "0" }.to_string(),
                     (1, m) => if m.is_some() { "1\r\n" } else { "0\r\n" }.to_string(),
@@ -1235,6 +1516,11 @@ impl Rip {
             scene_depth: self.scene_depth,
             vars: std::mem::take(&mut self.vars),
             vars_loaded: self.vars_loaded,
+            vars_to_come: self.vars_to_come.take(),
+            clicks: std::mem::take(&mut self.clicks),
+            todo: std::mem::take(&mut self.todo),
+            ahead: std::mem::take(&mut self.ahead),
+            writing: self.writing,
             color: self.color,
             fill_color: self.fill_color,
             fill: self.fill,
@@ -1412,11 +1698,10 @@ impl Rip {
     /// `1I`: an icon file stamped at (x, y) as [`Rip::paste`] does, and
     /// put on the clipboard too if asked. An icon that would not fit in
     /// the viewport is not drawn; a missing one is a box saying so.
-    fn load_icon(&mut self, x: i32, y: i32, mode: usize, clip: bool, name: &str, io: &Io) {
-        let file = io.find(name).filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= MAX_FILE));
-        match file.and_then(|p| std::fs::read(p).ok()) {
-            Some(data) => {
-                let Some((w, h, px)) = decode_icon(&data) else {
+    fn draw_icon(&mut self, x: i32, y: i32, mode: usize, clip: bool, name: &str, icon: Option<Option<Icon>>) {
+        match icon {
+            Some(icon) => {
+                let Some((w, h, px)) = icon else {
                     log::warn!("RIP icon {name}: not an icon file");
                     return;
                 };
@@ -1480,32 +1765,22 @@ impl Rip {
 
     /// `1U`: a button in the current style (see [`ButtonStyle`]), with a
     /// mouse area when it has a host command. Its text is
-    /// `icon<>label<>command`. Drawn as icy_engine and SyncTERM draw them.
-    /// A radio button or a check box (the style's group) may be drawn
-    /// `selected`, inverted; then its command is returned, to be processed
-    /// at once. (Other buttons ignore `selected`, as RIPscrip says.)
+    /// `icon<>label<>command`, and `icon` the icon it names. Drawn as
+    /// icy_engine and SyncTERM draw them. A radio button or a check box (the
+    /// style's group) may be drawn `selected`, inverted; then its command is
+    /// returned, to be processed at once. (Other buttons ignore `selected`,
+    /// as RIPscrip says.)
     fn draw_button(
         &mut self,
         (x0, y0, x1, y1): (i32, i32, i32, i32),
         hotkey: u8,
         selected: bool,
         text: &[u8],
-        io: &Io,
+        icon: Option<Icon>,
     ) -> Option<Vec<u8>> {
         let st = self.button;
-        let mut parts = split_on(text, b"<>");
-        let (icon_name, label, command) =
-            (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
-        let icon = if st.flags & button::ICON != 0 {
-            file_name(icon_name)
-                .map(|n| if n.contains('.') { n } else { format!("{n}.ICN") })
-                .and_then(|n| io.find(&n))
-                .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= MAX_FILE))
-                .and_then(|p| std::fs::read(p).ok())
-                .and_then(|d| decode_icon(&d))
-        } else {
-            None
-        };
+        let mut parts = split_on(text, b"<>").skip(1);
+        let (label, command) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
         let clip = if st.flags & button::CLIPBOARD != 0 {
             // A clipboard button with nothing on the clipboard is not drawn.
             Some(self.clipboard.clone()?)
@@ -1827,6 +2102,19 @@ mod tests {
         t
     }
 
+    /// Fed, and all that came of it done: read, drawn and written.
+    fn feed(t: &mut Terminal, data: &[u8]) {
+        t.feed(data);
+        let begun = std::time::Instant::now();
+        while t.showing() {
+            assert!(begun.elapsed().as_secs() < 20, "it never came");
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            t.poll(std::time::Instant::now());
+        }
+        t.syncterm.have_found(|| ()).recv().unwrap();
+        t.poll(std::time::Instant::now());
+    }
+
     fn px(t: &Terminal, x: usize, y: usize) -> u8 {
         t.rip().expect("RIP is on").pixels()[y * WIDTH + x]
     }
@@ -1886,36 +2174,36 @@ mod tests {
         t.syncterm.cache_dir = Some(dir.clone());
         // A 10x3 bar of color 9 (odd width: planes pad to a byte), copied
         // and written out as an icon.
-        t.feed(b"!|S0109|B00000902|1C00000902|1W0BAR.ICN\r\n");
+        feed(&mut t, b"!|S0109|B00000902|1C00000902|1W0BAR.ICN\r\n");
         let icn = std::fs::read(dir.join("RIP/BAR.ICN")).unwrap();
         assert_eq!(icn.len(), 4 + 2 * 4 * 3);
         assert_eq!(decode_icon(&icn), Some((10, 3, vec![9; 30])));
         // Loaded elsewhere (any case, the extension added), XORed.
-        t.feed(b"!|*|S0103|B0K0K0K0K|1I0K0K01000bar\r\n");
+        feed(&mut t, b"!|*|S0103|B0K0K0K0K|1I0K0K01000bar\r\n");
         assert_eq!((px(&t, 20, 20), px(&t, 21, 20), px(&t, 29, 22), px(&t, 30, 22)), (3 ^ 9, 9, 9, 0));
         // Too near the edge: not drawn.
-        t.feed(b"!|1IHN0000000BAR\r\n");
+        feed(&mut t, b"!|1IHN0000000BAR\r\n");
         assert_eq!(px(&t, 636, 0), 0);
         // A missing icon is a dashed red box (a dash starts two pixels in).
-        t.feed(b"!|*|1I0A0A00000NONE\r\n");
+        feed(&mut t, b"!|*|1I0A0A00000NONE\r\n");
         assert_eq!((px(&t, 10, 10), px(&t, 12, 10), px(&t, 10, 12)), (0, 12, 12));
         // File queries.
         let _ = t.take_replies();
-        t.feed(b"!|1F000000BAR.ICN|1F010000nope.icn|1F020000bar.icn\r\n");
+        feed(&mut t, b"!|1F000000BAR.ICN|1F010000nope.icn|1F020000bar.icn\r\n");
         assert_eq!(t.take_replies(), b"10\r\n1.28\r\n");
-        t.feed(b"!|1F040000BAR.ICN|1F000000../x\r\n");
+        feed(&mut t, b"!|1F040000BAR.ICN|1F000000../x\r\n");
         let r = String::from_utf8(t.take_replies()).unwrap();
         assert!(r.starts_with("1.BAR.ICN.28.") && r.ends_with("\r\n") && r.len() == 13 + 17 + 2, "{r}");
         // A scene file plays inline, text and graphics, and what follows
         // comes after it.
         std::fs::write(dir.join("RIP/HELLO.RIP"), b"!|c0E|L00000500\r\nfrom the scene\r\n").unwrap();
-        t.feed(b"!|*|1R00000000hello.rip\r\nafter\r\n");
+        feed(&mut t, b"!|*|1R00000000hello.rip\r\nafter\r\n");
         assert_eq!(px(&t, 3, 0), 14);
         assert_eq!(Screen::row_text(t.screen.row(0)).trim_end(), "from the scene");
         assert_eq!(Screen::row_text(t.screen.row(1)).trim_end(), "after");
         // One that plays itself stops.
         std::fs::write(dir.join("RIP/LOOP.RIP"), b"!|1R00000000LOOP.RIP\r\n").unwrap();
-        t.feed(b"!|1R00000000LOOP.RIP\r\n");
+        feed(&mut t, b"!|1R00000000LOOP.RIP\r\n");
         let _ = std::fs::remove_dir_all(&dir);
         // Local time: whatever the zone, its shape, and the minutes and
         // seconds (zones differ by whole quarter hours).
@@ -1924,6 +2212,68 @@ mod tests {
         assert_eq!(file_name(b"a/b"), None);
         assert_eq!((file_name(b"COM1.ICN"), file_name(b"aux .icn")), (None, None));
         assert_eq!(file_name(b" x.icn "), Some("x.icn".into()));
+    }
+
+    /// What comes after an icon or a scene waits while that is read, wherever it
+    /// is from, and is drawn over it: at the end all is as if it had been read
+    /// at once.
+    #[test]
+    fn what_follows_a_file_waits_for_it() {
+        let dir = std::env::temp_dir().join(format!("badterm-rip-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("RIP")).unwrap();
+        let nine = encode_icon(8, 8, &[9; 64]);
+        std::fs::write(dir.join("RIP/NINE.ICN"), &nine).unwrap();
+        std::fs::write(dir.join("RIP/LARGE.ICN"), encode_icon(640, 500, &[3; 640 * 500])).unwrap();
+        std::fs::write(dir.join("RIP/variables.ini"), "NAME=Ann\n").unwrap();
+        // A scene in a scene, each with a line over its icon, and text.
+        let inner = b"in\r\n!|1I0K0000000NINE|c04|L0K000R00\r\nout\r\n";
+        let outer = b"!|1I0A0000000NINE|1R00000000INNER.RIP\r\n!|c02|L0A000H00\r\nouter\r\n";
+        std::fs::write(dir.join("RIP/INNER.RIP"), inner).unwrap();
+        std::fs::write(dir.join("RIP/OUTER.RIP"), outer).unwrap();
+        let script: &[&[u8]] = &[
+            b"first\r\n!|1M000A0A10101000000hi $NAME$|1I000000000NINE|c01|L00000700\r\n",
+            b"!|1R00000000OUTER.RIP\r\nafter\x1b[6n\r\n",
+            // Written, then read; and what was there before is not what is.
+            b"!|1C0A000H07|1W0NEW.ICN|1I100000000NEW|1C00000707|1W0NEW.ICN|1I1A0000000NEW|1F020000NEW.ICN\r\n",
+            b"!|1I000000100LARGE|1I001000100LARGE|1R00000000NONE.RIP\r\nend",
+        ];
+        for at_once in [true, false] {
+            let mut t = Terminal::new(COLS, ROWS, 0);
+            t.encoding = Encoding::Rip;
+            t.start_emulation();
+            t.syncterm.cache_dir = Some(dir.clone());
+            t.syncterm.at_once = at_once;
+            let (gate, shut) = channel::<()>();
+            if at_once {
+                drop(gate);
+            } else {
+                t.syncterm.have_done(0, move || _ = shut.recv());
+                script.iter().for_each(|s| t.feed(s));
+                t.poll(std::time::Instant::now());
+                // The first icon is not here: nothing after it is, either. A
+                // click is not sent without the user's name.
+                assert_eq!((px(&t, 0, 0), px(&t, 0, 1)), (0, 0));
+                assert!(t.showing() && Screen::row_text(t.screen.row(1)).trim_end().is_empty());
+                assert_eq!(t.rip_press(12, 12), None);
+                assert!(t.take_replies().is_empty() && t.take_events().is_empty());
+                drop(gate);
+            }
+            for s in script.iter().filter(|_| at_once) {
+                t.feed(s);
+            }
+            feed(&mut t, b"");
+            let rows: Vec<String> = (0..6).map(|y| Screen::row_text(t.screen.row(y)).trim_end().to_string()).collect();
+            assert_eq!(rows, ["first", "in", "out", "outer", "after", "end"], "{at_once}");
+            let colors = [(0, 0), (0, 1), (10, 0), (10, 1), (20, 0), (20, 1), (36, 0), (36, 1), (46, 0), (46, 1)];
+            assert_eq!(colors.map(|(x, y)| px(&t, x, y)), [1, 9, 2, 9, 4, 9, 2, 9, 1, 9], "{at_once}");
+            let replies = String::from_utf8(t.take_replies()).unwrap();
+            let clicked = if at_once { "" } else { "hi Ann" };
+            assert_eq!(replies, format!("{clicked}\x1b[5;6R1.{}\r\n", nine.len()), "{at_once}");
+            assert_eq!(t.rip_press(12, 12), Some(b"hi Ann".to_vec()));
+            assert_eq!(t.rip().unwrap().scene_depth, 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1936,23 +2286,24 @@ mod tests {
         t.start_emulation();
         t.syncterm.cache_dir = Some(dir.clone());
         // A query of built-in variables, answered at once.
-        t.feed(b"!|1\x1b0000$RIPVER$ at $XY$^m\r\n");
+        feed(&mut t, b"!|1\x1b0000$RIPVER$ at $XY$^m\r\n");
         assert_eq!(t.take_replies(), b"RIPSCRIP015400 at 0000:0000\r");
         // A defined variable, saved, asked about first.
-        t.feed(b"!|1D00100NAME,20:?Your name?Ann\r\n");
+        feed(&mut t, b"!|1D00100NAME,20:?Your name?Ann\r\n");
         let q = match t.take_events().pop() {
             Some(TermEvent::RipQuestion(q)) => q,
             other => panic!("{other:?}"),
         };
         assert_eq!((q.name.as_str(), q.prompt.as_str(), q.value.as_str(), q.width), ("NAME", "Your name", "Ann", 20));
         t.rip_answer(Some("Bob".into()));
+        feed(&mut t, b"");
         assert!(std::fs::read_to_string(dir.join("RIP/variables.ini")).unwrap().contains("NAME=Bob"));
         // A button sends it, and the mouse position; it beeps.
-        t.feed(b"!|1M00000010101100000hi $name$ $X$$BEEP$\r\n");
+        feed(&mut t, b"!|1M00000010101100000hi $name$ $X$$BEEP$\r\n");
         assert_eq!(t.rip_press(5, 7), Some(b"hi Bob 0005".to_vec()));
         assert!(matches!(&t.take_events()[..], [TermEvent::Audio(crate::audio::AudioOp::Queue { channel: 1, .. })]));
         // One not known yet is asked for, and the query sent after.
-        t.feed(b"!|1\x1b0000age=$AGE$\r\n");
+        feed(&mut t, b"!|1\x1b0000age=$AGE$\r\n");
         assert!(t.take_replies().is_empty());
         assert!(matches!(t.take_events().pop(), Some(TermEvent::RipQuestion(q)) if q.name == "AGE"));
         t.rip_answer(Some("42".into()));
@@ -1962,10 +2313,10 @@ mod tests {
         t.encoding = Encoding::Rip;
         t.start_emulation();
         t.syncterm.cache_dir = Some(dir.clone());
-        t.feed(b"!|1D00400NAME:\r\n!|1\x1b0000$NAME$\r\n");
+        feed(&mut t, b"!|1D00400NAME:\r\n!|1\x1b0000$NAME$\r\n");
         assert_eq!(t.take_replies(), b"Bob");
         // A deferred query goes with a click outside the buttons.
-        t.feed(b"!|1\x1b1000clicked $XY$\r\n");
+        feed(&mut t, b"!|1\x1b1000clicked $XY$\r\n");
         assert_eq!(t.rip_press(300, 200), Some(b"clicked 0300:0200".to_vec()));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1994,7 +2345,7 @@ mod tests {
         t.start_emulation();
         // 'A' is a caret 10 wide and 20 high (25 with the descender), 'B'
         // a bar; at size 4 they are their own size, from (10, 10).
-        t.feed(b"!|Y020004|@0A0AAB\r\n");
+        feed(&mut t, b"!|Y020004|@0A0AAB\r\n");
         assert_eq!((px(&t, 10, 35), px(&t, 15, 15), px(&t, 20, 35), px(&t, 15, 30)), (15, 15, 15, 0));
         assert_eq!((px(&t, 22, 25), px(&t, 34, 25)), (15, 15));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2135,12 +2486,12 @@ mod tests {
         // Not there yet: the 8x8 stand-in (a solid block of an 'A' has
         // pixels where the caret's thin lines have none).
         let scene = b"!|*|Y020004|@0A0AA\r\n";
-        t.feed(scene);
+        feed(&mut t, scene);
         let caret = |t: &Terminal| (px(t, 10, 35), px(t, 15, 15), px(t, 20, 35), px(t, 15, 30));
         assert_ne!(caret(&t), (15, 15, 15, 0));
         // The user copies the font in; the BBS's next scene uses it.
         std::fs::write(dir.join("LITT.CHR"), font::tests::sample_font()).unwrap();
-        t.feed(scene);
+        feed(&mut t, scene);
         assert_eq!(caret(&t), (15, 15, 15, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2354,11 +2705,11 @@ mod tests {
         t.encoding = Encoding::Rip;
         t.start_emulation();
         t.syncterm.cache_dir = Some(dir.clone());
-        t.feed(b"!|S0109|B00000902|1C00000902|1W0ONE.ICN\r\n");
+        feed(&mut t, b"!|S0109|B00000902|1C00000902|1W0ONE.ICN\r\n");
         assert!(dir.join("RIP/ONE.ICN").exists());
         // The BBS's folder full (a sparse file, in a folder of its own).
         std::fs::File::create(dir.join("music/big")).unwrap().set_len(MAX_FOLDER).unwrap();
-        t.feed(b"!|1W0TWO.ICN\r\n");
+        feed(&mut t, b"!|1W0TWO.ICN\r\n");
         assert!(!dir.join("RIP/TWO.ICN").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

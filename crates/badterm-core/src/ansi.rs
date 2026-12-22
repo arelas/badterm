@@ -132,6 +132,15 @@ const LAST_BUILT_IN_FONT: u32 = 42;
 /// A DCS string (a sixel picture) can be large; longer ones are cut off.
 const MAX_DCS: usize = 32 << 20;
 
+/// A scene file (RIP) playing.
+struct Scene {
+    text: Vec<u8>,
+    /// How much of it has.
+    at: usize,
+    /// The LF after the line that asked for it is still to come.
+    eat_lf: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Ground,
@@ -243,6 +252,9 @@ pub struct Terminal {
     /// A RIP file transfer just started, and what came after it (the
     /// protocol's first bytes), for the session.
     rip_block: Option<(crate::rip::BlockTransfer, Vec<u8>)>,
+    /// The RIP scene files that are playing, one inside the other: they go
+    /// before the rest of what the BBS sent.
+    scenes: Vec<Scene>,
     /// The Atari ST screen, when the encoding is IGS.
     igs: Option<Box<crate::igs::Igs>>,
     /// The Amiga screen, when the encoding is SkyPix.
@@ -323,6 +335,7 @@ impl Terminal {
             download_dir: None,
             fonts_dir: None,
             rip_block: None,
+            scenes: Vec::new(),
             igs: None,
             skypix: None,
             line_start: true,
@@ -594,7 +607,13 @@ impl Terminal {
     /// Show `data`, up to where the rest of it has to wait: how much that is.
     fn take_in(&mut self, data: &[u8]) -> usize {
         let mut at = 0;
-        while at < data.len() {
+        while self.play_scenes() {
+            // A RIP file transfer: the rest is the protocol's.
+            if let Some(block) = self.rip.as_mut().and_then(|r| r.block.take()) {
+                let rest = data[at..].strip_prefix(b"\n").unwrap_or(&data[at..]);
+                self.rip_block = Some((block, rest.to_vec()));
+                at = data.len();
+            }
             // The inside of a string all at once: it may be a sound, or a
             // picture.
             if matches!(self.state, State::Dcs | State::Apc) {
@@ -603,23 +622,48 @@ impl Terminal {
                 self.dcs.extend_from_slice(&data[at..end]);
                 at = end;
             }
-            let Some(&b) = data.get(at) else { break };
+            let Some(&b) = data.get(at) else {
+                self.rip.iter_mut().for_each(|rip| rip.caught_up());
+                return at;
+            };
             self.byte(b);
             at += 1;
-            if self.syncterm.hold.is_some() {
-                if !self.syncterm.at_once {
-                    break;
-                }
-                self.syncterm.hold = None;
-            }
-            // A RIP file transfer: the rest is the protocol's.
-            if let Some(block) = self.rip.as_mut().and_then(|r| r.block.take()) {
-                let rest = data[at..].strip_prefix(b"\n").unwrap_or(&data[at..]);
-                self.rip_block = Some((block, rest.to_vec()));
-                return data.len();
-            }
         }
+        let scene = self.scenes.pop();
+        if let Some((rip, _, mut io)) = self.rip_io() {
+            rip.look_ahead(scene.as_ref().map_or(&data[at..], |s| &s.text[s.at..]), &mut io);
+        }
+        self.scenes.extend(scene);
         at
+    }
+
+    /// Whether what follows has to wait: for a picture, a file, or music.
+    fn holds(&mut self) -> bool {
+        if self.syncterm.at_once {
+            self.syncterm.hold = None;
+        }
+        self.syncterm.hold.is_some()
+    }
+
+    /// The scene files that are playing, to their end: false if something in
+    /// one has to be waited for, or already is.
+    fn play_scenes(&mut self) -> bool {
+        while !self.holds() {
+            let Some(scene) = self.scenes.last_mut() else { return true };
+            let Some(&b) = scene.text.get(scene.at) else {
+                let eat_lf = scene.eat_lf;
+                self.scenes.pop();
+                if let Some(rip) = self.rip.as_mut() {
+                    rip.scene_depth = rip.scene_depth.saturating_sub(1);
+                    rip.eat_lf = eat_lf;
+                }
+                self.line_start = true;
+                continue;
+            };
+            scene.at += 1;
+            self.byte(b);
+        }
+        false
     }
 
     /// Time passing: sound reports the BBS asked for, what came of what the
@@ -637,6 +681,14 @@ impl Terminal {
         }
         self.syncterm.poll(now, &mut self.screen);
         self.events.extend(self.syncterm.audio_ops.drain(..).map(TermEvent::Audio));
+        if let Some((rip, screen, mut io)) = self.rip_io() {
+            let waited = rip.poll(screen, &mut io);
+            let waits = rip.waits();
+            self.rip_done();
+            if waited {
+                self.syncterm.hold = Some(if waits { now + crate::syncterm::LOOK } else { now });
+            }
+        }
         if self.syncterm.hold.is_some_and(|t| now >= t) {
             self.syncterm.hold = None;
             self.music_hold = false;
@@ -805,7 +857,7 @@ impl Terminal {
     fn rip_io(&mut self) -> Option<(&mut crate::rip::Rip, &mut Screen, crate::rip::Io<'_>)> {
         let rip = self.rip.as_deref_mut()?;
         let io = crate::rip::Io {
-            cache: self.syncterm.cache_dir.as_deref(),
+            syncterm: &mut self.syncterm,
             downloads: self.download_dir.as_deref(),
             fonts: self.fonts_dir.as_deref(),
             replies: &mut self.replies,
@@ -813,9 +865,31 @@ impl Terminal {
         Some((rip, &mut self.screen, io))
     }
 
+    /// Whether a RIP command waits for a file, and all after it does.
+    pub(crate) fn rip_waits(&self) -> bool {
+        self.rip.as_ref().is_some_and(|r| r.waits())
+    }
+
     /// A file transfer RIP started, and the bytes after it.
     pub fn take_rip_block(&mut self) -> Option<(crate::rip::BlockTransfer, Vec<u8>)> {
         self.rip_block.take()
+    }
+
+    /// What came of a RIP command: a scene file plays here, as if the BBS had
+    /// sent it; and what is after one that waits for a file waits.
+    fn rip_done(&mut self) {
+        let Some(rip) = self.rip.as_deref_mut() else { return };
+        if rip.waits() {
+            self.syncterm.hold = Some(std::time::Instant::now());
+        }
+        if let Some(text) = rip.take_scene() {
+            rip.scene_depth += 1;
+            self.scenes.push(Scene { text, at: 0, eat_lf: std::mem::take(&mut rip.eat_lf) });
+            self.line_start = true;
+        }
+        if !rip.audio.is_empty() || rip.has_question() {
+            self.rip_events();
+        }
     }
 
     /// A RIP question or sound, as an event. Its sounds are the BBS's, so
@@ -886,39 +960,16 @@ impl Terminal {
     /// RIP lines, which start a line with `!|` (see [`crate::rip`]).
     fn rip_byte(&mut self, b: u8) -> bool {
         use crate::rip::Feed;
-        let Some(rip) = self.rip.as_mut() else { return false };
-        let mut io = crate::rip::Io {
-            cache: self.syncterm.cache_dir.as_deref(),
-            downloads: self.download_dir.as_deref(),
-            fonts: self.fonts_dir.as_deref(),
-            replies: &mut self.replies,
-        };
+        let Some(left) = self.rip.as_ref().map(|r| r.text_left()) else { return false };
         // A line starts after CR or LF, and also wherever the cursor is
         // where a CR would put it: a BBS clears the screen or moves the
         // cursor to column 1 and then sends its menu (SyncTERM does the same).
-        let at_line_start = self.line_start || self.screen.cursor().0 == rip.text_left();
-        match rip.byte(&mut self.screen, b, at_line_start, &mut io) {
+        let at_line_start = self.line_start || self.screen.cursor().0 == left;
+        let Some((rip, screen, mut io)) = self.rip_io() else { return false };
+        match rip.byte(screen, b, at_line_start, &mut io) {
             Feed::Pass => false,
             Feed::Done => {
-                let ask = !rip.audio.is_empty();
-                // A scene file plays here, as if the BBS had sent it.
-                if let Some(scene) = rip.take_scene() {
-                    rip.scene_depth += 1;
-                    // The LF after the line that asked for it is still to come.
-                    let eat_lf = std::mem::take(&mut rip.eat_lf);
-                    self.line_start = true;
-                    for b in scene {
-                        self.byte(b);
-                    }
-                    if let Some(rip) = self.rip.as_mut() {
-                        rip.scene_depth = rip.scene_depth.saturating_sub(1);
-                        rip.eat_lf = eat_lf;
-                    }
-                    self.line_start = true;
-                }
-                if ask || self.rip.as_ref().is_some_and(|r| r.has_question()) {
-                    self.rip_events();
-                }
+                self.rip_done();
                 true
             }
             Feed::Text(bytes) => {

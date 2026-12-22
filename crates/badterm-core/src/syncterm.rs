@@ -43,8 +43,8 @@ const MAX_CACHE: u64 = 256 << 20;
 /// How much of what pictures were drawn with stays here, ready to be drawn
 /// with again: 64 pictures of 640x400.
 const KEPT: usize = 64 << 20;
-/// A picture sent inline (in base64) of up to this is worked out at once: it
-/// takes less than a millisecond's third. A larger one is on a thread.
+/// A picture sent inline (in base64) of up to this is worked out at once: that
+/// takes a few tenths of a millisecond. A larger one has a thread.
 const AT_ONCE: usize = 128 << 10;
 /// How much of what is said about sound may wait for one that is being read or
 /// made. Past it the rest is dropped, until all that waits has been done.
@@ -53,7 +53,7 @@ const SAID: usize = 16 << 20;
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 /// How long to wait before looking again whether what the text after it waits
 /// for (a picture being decoded, a file being read) is there.
-const LOOK: Duration = Duration::from_millis(2);
+pub(crate) const LOOK: Duration = Duration::from_millis(2);
 /// The answer to `C;L`: a line for each file between these.
 const LIST: &[u8] = b"\x1b_SyncTERM:C;L\n";
 const LIST_END: &[u8] = b"\x1b\\";
@@ -477,6 +477,18 @@ impl SyncTerm {
         if !gone.is_empty() {
             self.keeper().tell(0, move |_| drop(gone));
         }
+    }
+
+    /// Have something of another emulation's done on the cache's thread, after
+    /// all that was asked before it. It counts for `bytes` of what may wait.
+    pub(crate) fn have_done(&mut self, bytes: usize, what: impl FnOnce() + Send + 'static) {
+        self.keeper().tell(bytes, move |_| what());
+    }
+
+    /// The same, and what comes of it is to be had (or never is, if it could
+    /// not be done): [`Terminal::poll`](crate::Terminal::poll) is due then.
+    pub(crate) fn have_found<T: Send + 'static>(&mut self, what: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+        self.keeper().ask(0, move |_| what())
     }
 
     fn keeper(&mut self) -> &mut Keeper {

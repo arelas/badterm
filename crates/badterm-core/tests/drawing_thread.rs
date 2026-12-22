@@ -1,13 +1,14 @@
 //! The thread that takes in what a BBS sends draws the window too, and a disk
-//! can take longer than a frame: so a BBS's cache and its sounds never have
-//! it look for a file there. The system itself is asked to say if it does.
+//! can take longer than a frame: so a BBS's cache, its sounds, and what its
+//! RIP screens are made of never have it look for a file there. The system
+//! itself is asked to say if it does.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use badterm_core::ansi::{TermEvent, Terminal};
+use badterm_core::ansi::{Encoding, TermEvent, Terminal};
 use badterm_core::audio::AudioOp;
 use data_encoding::BASE64;
 
@@ -113,7 +114,7 @@ fn wav(frames: usize) -> Vec<u8> {
 }
 
 #[test]
-fn the_drawing_thread_never_touches_the_cache() {
+fn the_drawing_thread_never_touches_the_files_of_a_bbs() {
     let dir = std::env::temp_dir().join(format!("badterm-nodisk-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("door")).unwrap();
     std::fs::write(dir.join("door/held.wav"), wav(800)).unwrap();
@@ -121,6 +122,15 @@ fn the_drawing_thread_never_touches_the_cache() {
     std::fs::write(dir.join("a.pbm"), b"P4 1 1 \x80").unwrap();
     std::fs::write(dir.join("a.fnt"), vec![0u8; 4096]).unwrap();
     std::fs::write(dir.join("a.jxl"), b"no picture").unwrap();
+    // RIP's: an icon of 8x2, one to be found among the downloads, and a scene
+    // with both.
+    let icon = [&[7u8, 0, 1, 0][..], &[0xFF; 8]].concat();
+    std::fs::create_dir_all(dir.join("RIP")).unwrap();
+    std::fs::create_dir_all(dir.join("downloads")).unwrap();
+    std::fs::write(dir.join("RIP/ICON.ICN"), &icon).unwrap();
+    std::fs::write(dir.join("downloads/other.icn"), &icon).unwrap();
+    std::fs::write(dir.join("RIP/SCENE.RIP"), b"!|1I0A0000000ICON|1I0K0000000OTHER\r\n").unwrap();
+    std::fs::write(dir.join("RIP/variables.ini"), "NAME=Ann\n").unwrap();
     // (A thread of its own: once caught, a thread stays so.)
     let folder = dir.clone();
     let drawn = std::thread::spawn(move || drawing_thread(&folder)).join();
@@ -134,7 +144,19 @@ fn drawing_thread(dir: &std::path::Path) {
     let mut t = Terminal::new(80, 25, 100);
     t.syncterm.cache_dir = Some(dir.to_path_buf());
     t.syncterm.open(|| {});
+    let mut rip = Terminal::new(80, 43, 0);
+    rip.encoding = Encoding::Rip;
+    rip.start_emulation();
+    rip.syncterm.cache_dir = Some(dir.to_path_buf());
+    rip.download_dir = Some(dir.join("downloads"));
+    rip.fonts_dir = Some(dir.join("fonts"));
+    rip.syncterm.open(|| {});
     catch_file_calls(dir);
+
+    rip.feed(b"!|1I000000000ICON|1R00000000SCENE.RIP\r\n!|1B000000003K000F0F08070000000000\r\n");
+    rip.feed(b"!|1U000A0F0L0000ICON.ICN<><>x|1C00000701|1W0NEW.ICN|1I0U0000000NEW|Y010001|T no such font\r\n");
+    rip.feed(b"!|1F020000NEW.ICN|1D00100TOWN,20:?Where?York\r\n!|1\x1b0000$NAME$\r\n");
+    rip.feed(b"!|1M00000010101100000to $TOWN$\r\n!|9\x1b06010000<>\r\n");
 
     let say = |t: &mut Terminal, what: &str| t.feed(format!("\x1b_SyncTERM:{what}\x1b\\").as_bytes());
     say(&mut t, "C;L;*");
@@ -169,6 +191,18 @@ fn drawing_thread(dir: &std::path::Path) {
         assert!(begun.elapsed() < Duration::from_secs(20), "{plays} sounds, {}", String::from_utf8_lossy(&replies));
         std::thread::sleep(Duration::from_millis(1));
     }
+    let mut said = Vec::new();
+    while rip.showing() || !said.ends_with(b"Ann") {
+        rip.poll(Instant::now());
+        said.extend(rip.take_replies());
+        assert!(begun.elapsed() < Duration::from_secs(20), "{}", String::from_utf8_lossy(&said));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    rip.rip_answer(Some("Leeds".into()));
+    let clicked = rip.rip_press(5, 5);
+    let drawn: Vec<u8> = [0, 10, 20, 30, 6400].map(|at| rip.rip().unwrap().pixels()[at]).to_vec();
+    let transfer = rip.take_rip_block().is_some();
+    drop(rip);
     let row: String = badterm_core::screen::Screen::row_text(t.screen.row(0));
     drop(t);
     let (times, last) = (CAUGHT.load(Relaxed), LAST.load(Relaxed));
@@ -181,5 +215,8 @@ fn drawing_thread(dir: &std::path::Path) {
     assert_eq!(CAUGHT.load(Relaxed), 2);
 
     assert_eq!(row, "the end");
+    assert_eq!((drawn, transfer), (vec![15; 5], true));
+    assert_eq!(String::from_utf8_lossy(&said), "1.12\r\nAnn");
+    assert_eq!(clicked, Some(b"to Leeds".to_vec()));
     assert!(String::from_utf8_lossy(&replies).contains("held.wav\t"));
 }
