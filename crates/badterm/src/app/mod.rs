@@ -1200,14 +1200,14 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             // Sound reports and waits for sounds (SyncTERM's audio).
+            if self.tabs[t].session.next_tick().is_some_and(|at| now >= at) {
+                self.tabs[t].session.tick();
+                self.session_events(t);
+                self.request_redraw();
+            }
+            // (Due again at once, when what waited is shown a little at a time.)
             if let Some(at) = self.tabs[t].session.next_tick() {
-                if now >= at {
-                    self.tabs[t].session.tick();
-                    self.session_events(t);
-                    self.request_redraw();
-                } else {
-                    wake = wake.min(at);
-                }
+                wake = wake.min(at);
             }
             if self.tabs[t].session.pacing() {
                 self.tabs[t].session.pump();

@@ -132,6 +132,12 @@ const LAST_BUILT_IN_FONT: u32 = 42;
 /// A DCS string (a sixel picture) can be large; longer ones are cut off.
 const MAX_DCS: usize = 32 << 20;
 
+/// How long what waited is shown at a time, in parts of this many bytes: it
+/// may be all a fast line brought in seconds, and a frame is due every few
+/// milliseconds.
+const AT_A_TIME: std::time::Duration = std::time::Duration::from_millis(3);
+const PART: usize = 4 << 10;
+
 /// A scene file (RIP) playing.
 struct Scene {
     text: Vec<u8>,
@@ -591,7 +597,7 @@ impl Terminal {
             }
             _ => {
                 if self.syncterm.hold.is_none() {
-                    let taken = self.take_in(data);
+                    let taken = self.take_in(data, usize::MAX);
                     self.held.extend_from_slice(&data[taken..]);
                     return;
                 }
@@ -604,8 +610,9 @@ impl Terminal {
         }
     }
 
-    /// Show `data`, up to where the rest of it has to wait: how much that is.
-    fn take_in(&mut self, data: &[u8]) -> usize {
+    /// Show `data`, up to where the rest of it has to wait, or about `most` of
+    /// it: how much that is.
+    fn take_in(&mut self, data: &[u8], most: usize) -> usize {
         let mut at = 0;
         while self.play_scenes() {
             // A RIP file transfer: the rest is the protocol's.
@@ -613,6 +620,9 @@ impl Terminal {
                 let rest = data[at..].strip_prefix(b"\n").unwrap_or(&data[at..]);
                 self.rip_block = Some((block, rest.to_vec()));
                 at = data.len();
+            }
+            if at >= most && at < data.len() {
+                return at;
             }
             // The inside of a string all at once: it may be a sound, or a
             // picture.
@@ -692,11 +702,21 @@ impl Terminal {
         if self.syncterm.hold.is_some_and(|t| now >= t) {
             self.syncterm.hold = None;
             self.music_hold = false;
-            // It stays where it is while some of it still waits.
-            let (held, from) = (std::mem::take(&mut self.held), std::mem::take(&mut self.let_go));
-            let to = from + self.take_in(&held[from..]);
-            if to < held.len() {
-                (self.held, self.let_go) = (held, to);
+            // It stays where it is while some of it still waits, or has yet to
+            // have its turn: the window draws in between.
+            let (held, mut at) = (std::mem::take(&mut self.held), std::mem::take(&mut self.let_go));
+            loop {
+                at += self.take_in(&held[at..], PART);
+                if at == held.len() || self.syncterm.hold.is_some() {
+                    break;
+                }
+                if now.elapsed() >= AT_A_TIME {
+                    self.syncterm.hold = Some(now);
+                    break;
+                }
+            }
+            if at < held.len() {
+                (self.held, self.let_go) = (held, at);
             }
         }
     }

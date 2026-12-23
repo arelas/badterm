@@ -1613,6 +1613,27 @@ mod tests {
         done(&dir);
     }
 
+    /// What waited for a picture may be all a fast line brought meanwhile: it
+    /// is shown a few milliseconds at a time, to its end.
+    #[test]
+    fn what_waited_is_shown_a_little_at_a_time() {
+        let (dir, mut t, gate) = stuck("backlog", &[("red", &pictures(8)[0].1)]);
+        say(&mut t, "C;DrawPPM;red");
+        let lines: Vec<String> = (0..30_000).map(|i| format!("{i}\r\n")).collect();
+        t.feed(lines.concat().as_bytes());
+        t.feed(b"end");
+        drop(gate);
+        let turns = std::cell::Cell::new(0);
+        until(&mut t, |t| {
+            turns.set(turns.get() + usize::from(!row(t).trim().is_empty()));
+            (!t.showing()).then_some(())
+        });
+        assert!(turns.get() > 1, "all at once");
+        let last = |y| Screen::row_text(t.screen.row(y)).trim_end().to_string();
+        assert_eq!((last(0), last(23), last(24)), ("29976".into(), "29999".into(), "end".into()));
+        done(&dir);
+    }
+
     /// What may wait is bounded: a disk that stands still has the newest
     /// dropped, and what came before is kept.
     #[test]

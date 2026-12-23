@@ -2276,6 +2276,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A file transfer that starts behind an icon gets all that came after it,
+    /// however much that is.
+    #[test]
+    fn a_transfer_has_all_that_came_after_it() {
+        let mut t = Terminal::new(COLS, ROWS, 0);
+        t.encoding = Encoding::Rip;
+        t.start_emulation();
+        t.syncterm.cache_dir = Some(std::env::temp_dir().join(format!("badterm-rip-rest-{}", std::process::id())));
+        let (gate, shut) = channel::<()>();
+        t.syncterm.have_done(0, move || _ = shut.recv());
+        t.feed(b"text\r\n!|1I000000000NONE|9\x1b07000000<>\r\n");
+        let rest: Vec<u8> = (0..50_000u32).flat_map(u32::to_le_bytes).collect();
+        rest.chunks(9000).for_each(|part| t.feed(part));
+        assert!(t.take_rip_block().is_none());
+        drop(gate);
+        feed(&mut t, b"");
+        let (block, after) = t.take_rip_block().expect("it starts");
+        assert!(!block.upload && after == rest, "{} of {}", after.len(), rest.len());
+    }
+
     #[test]
     fn text_variables() {
         use crate::ansi::TermEvent;
