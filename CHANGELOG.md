@@ -3,6 +3,39 @@
 What changed in each release, for the people who use BadTerm. The newest is
 first. Each release's section is also its release notes.
 
+## 1.2.7
+
+- **Pictures come ready to draw.** 1.2.6 took the sounds out of the way of
+  the picture; this takes out the work on the pictures a BBS sends. One it
+  draws from what BadTerm keeps was still worked out between two frames, and
+  again each time it was drawn. Now that is done once, beside the window,
+  and the picture is kept ready in memory. One of 640 x 400 held the window
+  for 8 ms, and one sent as it is drawn for 11 to 16; now both 1 to 3 ms
+  (measured on Linux). What a BBS sends after a picture waits until it is
+  drawn, so text written over a picture is over it, as before.
+- **So do RIP's.** Icons, scenes, fonts, and the variables BadTerm saves for
+  a BBS are read and written beside the window, and the icons a screen has
+  yet to draw are read meanwhile. Ten icons held the window for 1.9 ms; now
+  for about 1, and a slow disk does not hold it at all.
+- What had to wait for a picture is shown a few milliseconds at a time, so
+  the window goes on drawing however much came meanwhile.
+- **A disk that stands still is waited for once.** Calling a BBS again while
+  the last call's files could not be written (a network drive that went
+  away, say) waited five seconds at each thing the BBS asked about them.
+  What such a BBS goes on asking no longer piles up without end, either.
+- One damaged sound or picture could cost the rest of the call its sounds
+  and pictures. Now only that one is missing.
+- A picture a BBS draws again and again though it never sent it is looked
+  for once, not at every draw, so the text around it comes without a wait.
+- A sound that had to be left out because the disk was too far behind is
+  silent. The one before it in the same place played again.
+- On Windows, a file that a virus scanner is just looking at gets its name a
+  moment later, instead of being given up and sent again by the BBS; and a
+  name such as `COM1 .wav`, which Windows takes for a serial port, is
+  refused, as `COM1.wav` was.
+- ANSI art opened from a file shows whole: after a JPEG XL picture, or a
+  tune of the kind the screen waits for, the rest of it was missing.
+
 ## 1.2.6
 
 - **A sound never costs the picture a frame.** Looking through what BadTerm
