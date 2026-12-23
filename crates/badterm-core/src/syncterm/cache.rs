@@ -702,15 +702,15 @@ impl Cache {
     /// (A name that can be no file here is a file that is not there.)
     pub fn read(&mut self, name: &str) -> std::io::Result<Vec<u8>> {
         let path = self.path(name).ok_or(std::io::ErrorKind::NotFound)?;
-        let bytes = match self.fresh.iter().find(|f| f.0 == name) {
-            Some((_, bytes)) => bytes.clone(),
-            None => {
-                // (The same file under another name, to some systems.)
-                if self.fresh.iter().any(|f| f.0.eq_ignore_ascii_case(name)) {
-                    while self.write_next() {}
-                }
+        // (Under its name in another case it is the same file to some systems:
+        // the last to come is what it is, and the disk knows if it is one.)
+        let bytes = match self.fresh.iter().rev().find(|f| f.0.eq_ignore_ascii_case(name)) {
+            Some((last, bytes)) if last == name => bytes.clone(),
+            Some(_) => {
+                while self.write_next() {}
                 std::fs::read(path)?
             }
+            None => std::fs::read(path)?,
         };
         self.used_now(name);
         Ok(bytes)
@@ -849,6 +849,10 @@ impl Cache {
         // A large one: it is on the disk already, but for its end.
         let aside = self.staged(name, "part");
         self.fresh.retain(|f| f.0 != name);
+        // (What came before it goes there before it: see `read`.)
+        if self.fresh.iter().any(|f| f.0.eq_ignore_ascii_case(name)) {
+            while self.write_next() {}
+        }
         match stage(&aside, &part).and_then(|_| self.place(&aside, name)) {
             Ok(_) => self.set(name, Some(total)),
             Err(e) => log::warn!("caching {name}: {e}"),
@@ -1383,6 +1387,21 @@ mod tests {
             say(&mut t, "C;DrawPPM;ZX=640;ZY=400;a.ppm");
             assert_eq!(until(&mut t, |t| (!t.showing()).then(|| t.screen.pixel_at(100, 100))), seen);
         }
+        done(&dir);
+    }
+
+    /// Stored under two names that differ in their case only, and neither on
+    /// the disk yet: it is what it will be there, the last one if the disk
+    /// takes them for one.
+    #[test]
+    fn a_name_in_another_case_is_what_the_disk_makes_of_it() {
+        let (dir, mut t, gate) = stuck("case", &[]);
+        let last = if ignores_case(&dir) { 0xFF0000 } else { 0x0000FF };
+        send(&mut t, "a.ppm", b"P6 1 1 255 \0\0\xff");
+        send(&mut t, "A.PPM", b"P6 1 1 255 \xff\0\0");
+        say(&mut t, "C;DrawPPM;ZX=640;ZY=400;a.ppm");
+        drop(gate);
+        assert_eq!(until(&mut t, |t| (!t.showing()).then(|| t.screen.pixel_at(100, 100))), last);
         done(&dir);
     }
 
