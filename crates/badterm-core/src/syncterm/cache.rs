@@ -1370,6 +1370,22 @@ mod tests {
         same
     }
 
+    /// Another BadTerm stored a picture anew, and the BBS is told so: it is the
+    /// new one that is drawn.
+    #[test]
+    fn a_picture_another_call_stored_is_the_new_one() {
+        let of = |rgb: &[u8]| [b"P6 1 1 255 ", rgb].concat();
+        let (dir, mut t, gate) = stuck("two-calls", &[("a.ppm", &of(b"\xff\0\0"))]);
+        drop(gate);
+        for (rgb, seen) in [(b"\xff\0\0", 0xFF0000), (b"\0\0\xff", 0x0000FF)] {
+            std::fs::write(dir.join("a.ppm"), of(rgb)).unwrap();
+            say(&mut t, "C;L");
+            say(&mut t, "C;DrawPPM;ZX=640;ZY=400;a.ppm");
+            assert_eq!(until(&mut t, |t| (!t.showing()).then(|| t.screen.pixel_at(100, 100))), seen);
+        }
+        done(&dir);
+    }
+
     /// A file that is not there is asked for once: drawn again, the text does
     /// not wait for the disk to say so again, until the BBS stores it or asks
     /// what is here.

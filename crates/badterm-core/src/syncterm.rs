@@ -167,9 +167,9 @@ type Found = Vec<(Option<Ready>, File)>;
 type File = (Kind, String);
 
 /// What the cached files pictures were drawn with are, to be drawn with again;
-/// and the names of those that are not there (None), which are not looked for
-/// again until the BBS stores them or asks what is here. More than [`KEPT`] of
-/// it, and what was used longest ago goes.
+/// and the names of those that are not there (None). None is looked for again
+/// until the BBS stores it or asks what is here. More than [`KEPT`] of it, and
+/// what was used longest ago goes.
 #[derive(Default)]
 struct Kept {
     /// By name: the file, and its last use (counting uses).
@@ -238,9 +238,10 @@ impl Kept {
         self.remove_all(|(_, n), _| n.eq_ignore_ascii_case(name))
     }
 
-    /// What was not there may be there now.
-    fn look_again(&mut self) {
-        self.remove_all(|_, ready| ready.is_none());
+    /// The BBS asks what is here, and goes by the answer: what was not there
+    /// may be there now, and another call to it may have stored the rest anew.
+    fn look_again(&mut self) -> Vec<Ready> {
+        self.remove_all(|_, _| true)
     }
 }
 
@@ -560,7 +561,8 @@ impl SyncTerm {
         match (kind, verb) {
             ("C", "L") => {
                 let pattern = fields.first().copied().unwrap_or("*").to_string();
-                self.kept.look_again();
+                let gone = self.kept.look_again();
+                self.let_go(gone);
                 let list = self.keeper().ask(0, move |cache| cache.list(&pattern));
                 // (Not taken in: it is told at once that nothing is here.)
                 match list.try_recv() {
@@ -1020,9 +1022,10 @@ mod tests {
         assert_eq!((kept.bytes, kept.files.len(), kept.order.len()), (KEPT, KEPT / 1024, KEPT / 1024));
         assert!(!kept.has(&named("g")) && kept.has(&named(&(KEPT / 1000 - 1).to_string())));
         kept.add(vec![file("Here"), (None, named("there"))]);
-        kept.look_again();
-        assert!(kept.has(&named("Here")) && !kept.has(&named("there")));
         kept.forget("hERE");
+        assert!(!kept.has(&named("Here")) && kept.has(&named("there")));
+        kept.add(vec![file("Here")]);
+        kept.look_again();
         assert_eq!((kept.files.len(), kept.order.len(), kept.bytes), (0, 0, 0));
     }
 
