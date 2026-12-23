@@ -3,7 +3,9 @@
 What changed in each release, for the people who use BadTerm. The newest is
 first. Each release's section is also its release notes.
 
-## 1.2.7
+## 1.2.8
+
+(There is no 1.2.7: it was not released.)
 
 - **Pictures come ready to draw.** 1.2.6 took the sounds out of the way of
   the picture; this takes out the work on the pictures a BBS sends. One it
@@ -27,6 +29,10 @@ first. Each release's section is also its release notes.
   and pictures. Now only that one is missing.
 - A picture a BBS draws again and again though it never sent it is looked
   for once, not at every draw, so the text around it comes without a wait.
+- With two windows on the same BBS, a picture one of them was sent anew could
+  still be drawn as it was before in the other. And on Windows and the Mac,
+  of two pictures whose names differ only in upper and lower case, the first
+  could be drawn where the last was meant.
 - A sound that had to be left out because the disk was too far behind is
   silent. The one before it in the same place played again.
 - On Windows, a file that a virus scanner is just looking at gets its name a
