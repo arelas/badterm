@@ -207,6 +207,40 @@ fn rip_block_transfer_shows_the_scene() {
     assert_eq!(rip.pixels()[5], 14, "the scene was drawn");
 }
 
+/// A file for RIP's folder, sent with ZMODEM right behind a screen that takes a
+/// while to show: one transfer, into that folder and not among the downloads.
+#[test]
+fn rip_zmodem_behind_a_long_screen() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (file, contents) = test_file(&temp_dir("ripz-src"), "LOGO.ICN", 60_000);
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let bars = b"!|B00000HR9P\r\n".repeat(400);
+        sock.write_all(&[b"!|1I000000000NONE\r\n", &bars[..], b"!|9\x1b07000000<>\r\n"].concat()).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        let outcome = bbs_transfer(&mut sock, Transfer::Upload(Upload::new(vec![file]).unwrap()));
+        thread::sleep(Duration::from_millis(300));
+        outcome
+    });
+    let cfg = config("ripz");
+    let downloads = cfg.download_dir.clone();
+    let cache = downloads.with_file_name("cache");
+    let mut entry = telnet_entry(port);
+    entry.encoding = badterm_core::Encoding::Rip;
+    let (mut session, rx) = dial(entry, cfg);
+    session.term.syncterm.cache_dir = Some(cache.clone());
+    let mut events = Vec::new();
+    pump_until(&mut session, &rx, &mut events, |_, ev| {
+        ev.iter().any(|e| matches!(e, SessionEvent::TransferFinished(_)))
+    });
+    let outcome = server.join().unwrap();
+    assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}; {events:?}");
+    assert_eq!(events.iter().filter(|e| **e == SessionEvent::TransferStarted).count(), 1, "{events:?}");
+    assert_eq!(std::fs::read(cache.join("RIP/LOGO.ICN")).unwrap(), contents);
+    assert!(!downloads.join("LOGO.ICN").exists());
+}
+
 #[test]
 fn skypix_brush_by_xmodem() {
     use badterm_core::transfer::{XyProtocol, XySend};

@@ -885,9 +885,10 @@ impl Terminal {
         Some((rip, &mut self.screen, io))
     }
 
-    /// Whether a RIP command waits for a file, and all after it does.
+    /// Whether RIP has commands yet to run: one waits for a file, or some of
+    /// what came is still to have its turn.
     pub(crate) fn rip_waits(&self) -> bool {
-        self.rip.as_ref().is_some_and(|r| r.waits())
+        self.rip.as_ref().is_some_and(|r| r.waits() || self.held.len() > self.let_go || !self.scenes.is_empty())
     }
 
     /// A file transfer RIP started, and the bytes after it.

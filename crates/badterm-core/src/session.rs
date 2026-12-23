@@ -110,8 +110,9 @@ pub struct Session {
     transfer: Option<Transfer>,
     /// The transfer is a RIP one whose RIP files are shown as they come.
     rip_shows: bool,
-    /// What came while the terminal waited for one of RIP's files. It may be a
-    /// transfer, which a command still to be run says all about.
+    /// What came while RIP had commands yet to run (see
+    /// [`Terminal::rip_waits`]). It may be a transfer, which one of them says
+    /// all about.
     unread: Vec<u8>,
     /// The transfer is SkyPix's, of a brush or sample of this mode.
     skypix_load: Option<u32>,
@@ -480,10 +481,35 @@ impl Session {
     /// Route decoded data to an active transfer, or detect a new one, or
     /// show it on the terminal.
     fn process(&mut self, mut data: Vec<u8>) {
-        if self.transfer.is_none() && self.upload_wait.is_none() && self.term.rip_waits() {
+        if !self.unread.is_empty() || self.rip_first() {
             self.unread.append(&mut data);
-            return;
+            if self.rip_first() {
+                return;
+            }
+            data = std::mem::take(&mut self.unread);
         }
+        self.read(data);
+    }
+
+    /// Whether what comes has to wait for the commands RIP has yet to run.
+    fn rip_first(&self) -> bool {
+        self.transfer.is_none() && self.upload_wait.is_none() && self.term.rip_waits()
+    }
+
+    /// The user begins a transfer: all that came before it is the screen's.
+    /// Not if the BBS has begun one in it, unless that asks for files too.
+    fn catch_up(&mut self) -> Result<()> {
+        let unread = std::mem::take(&mut self.unread);
+        if !unread.is_empty() {
+            self.read(unread);
+        }
+        if !self.unread.is_empty() && !self.unread.starts_with(transfer::ZRINIT) {
+            anyhow::bail!("a transfer is already in progress");
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, mut data: Vec<u8>) {
         if let Some(f) = &mut self.trailer
             && !f.strip(&mut data)
         {
@@ -599,8 +625,11 @@ impl Session {
         }
         self.events.extend(self.term.take_events().into_iter().map(SessionEvent::Term));
         if let Some((block, rest)) = self.term.take_rip_block() {
+            // (What waited came after it: it is the transfer's too.)
+            let unread = std::mem::take(&mut self.unread);
             self.start_rip_block(&block);
             self.process(rest);
+            self.process(unread);
         }
         if let Some((t, rest)) = self.term.take_skypix_transfer() {
             // To the BBS's folder in the cache (BRU:, on the Amiga).
@@ -785,6 +814,7 @@ impl Session {
     /// Send files with ZMODEM. If a batch is already being sent, the files
     /// are added to it.
     pub fn start_upload(&mut self, paths: Vec<PathBuf>) -> Result<()> {
+        self.catch_up()?;
         if let Some(t) = &mut self.transfer {
             for p in paths {
                 t.enqueue(p)?;
@@ -814,6 +844,7 @@ impl Session {
 
     /// Send files with XMODEM or YMODEM, once the BBS's receiver starts.
     pub fn start_xy_upload(&mut self, proto: XyProtocol, paths: Vec<PathBuf>) -> Result<()> {
+        self.catch_up()?;
         if self.transfer.is_some() {
             anyhow::bail!("a transfer is already in progress");
         }
@@ -836,6 +867,7 @@ impl Session {
     /// Receive with XMODEM or YMODEM: asks the BBS's sender to start.
     /// `name` is what an XMODEM file is saved as (YMODEM sends names).
     pub fn start_xy_download(&mut self, proto: XyProtocol, name: Option<String>) -> Result<()> {
+        self.catch_up()?;
         self.start_xy_download_to(proto, self.config.download_dir.clone(), name)
     }
 
@@ -854,6 +886,7 @@ impl Session {
 
     /// Send files with Kermit to the BBS's Kermit, once it is receiving.
     pub fn start_kermit_upload(&mut self, paths: Vec<PathBuf>) -> Result<()> {
+        self.catch_up()?;
         if self.transfer.is_some() {
             anyhow::bail!("a transfer is already in progress");
         }
@@ -870,6 +903,7 @@ impl Session {
     /// Receive with Kermit: for a BBS whose Kermit is already sending (one
     /// that starts afterwards is picked up by itself).
     pub fn start_kermit_download(&mut self) -> Result<()> {
+        self.catch_up()?;
         if self.transfer.is_some() {
             anyhow::bail!("a transfer is already in progress");
         }
@@ -908,9 +942,12 @@ impl Session {
         // Sound reports, and reading again after waiting for a sound.
         self.term.poll(Instant::now());
         self.shown();
-        if !self.unread.is_empty() && !self.term.rip_waits() {
-            let unread = std::mem::take(&mut self.unread);
-            self.process(unread);
+        if !self.unread.is_empty() {
+            self.process(Vec::new());
+        }
+        // One that came to light after the BBS had hung up.
+        if self.state == State::Closed && self.transfer.is_some() {
+            self.end_transfer(Some(Outcome::Failed("the connection closed".into())));
         }
         if let Some(t) = &mut self.transfer {
             let mut out = Vec::new();
@@ -1291,6 +1328,151 @@ mod tests {
         let mut s = Session::new(Entry { encoding: Encoding::Rip, ..Entry::default() }, 80, 43, config);
         s.process([begin, transfer::ZRQINIT].concat());
         assert!(s.transfer.is_some() && s.rip_shows);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A RIP session with its folders under `dir`, for the tests below.
+    fn rip_session(dir: &Path) -> Session {
+        let config = SessionConfig {
+            scrollback: 10,
+            known_hosts: dir.join("known"),
+            download_dir: dir.join("downloads"),
+            ssh_agent: false,
+            ssh_key_dir: None,
+            modem: Default::default(),
+        };
+        let mut s = Session::new(Entry { encoding: Encoding::Rip, ..Entry::default() }, 80, 43, config);
+        s.term.syncterm.cache_dir = Some(dir.join("cache"));
+        s
+    }
+
+    /// Tick until `done`: how many transfers began, and whether the first was
+    /// RIP's own.
+    fn tick_until(s: &mut Session, done: impl Fn(&Session) -> bool) -> (usize, Option<bool>) {
+        let (mut starts, mut rips) = (0, None);
+        let begun = Instant::now();
+        loop {
+            s.tick();
+            for e in s.take_events() {
+                assert!(e != SessionEvent::UploadRequested, "RIP says which file");
+                if e == SessionEvent::TransferStarted {
+                    starts += 1;
+                    // (Nothing else sends a file unasked, or shows what came.)
+                    rips.get_or_insert(s.rip_shows || matches!(s.transfer, Some(Transfer::Upload(_))));
+                }
+            }
+            if done(s) {
+                return (starts, rips);
+            }
+            assert!(begun.elapsed() < Duration::from_secs(60), "it never came to that");
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// A transfer RIP begins behind a long screen, which is shown a part at a
+    /// time: the protocol's first bytes come before the line that says where
+    /// the files go has had its turn. So whatever the screen waited for, and
+    /// whichever way and by whatever protocol the file goes.
+    #[test]
+    fn a_transfer_behind_a_long_rip_screen_is_the_one_rip_begins() {
+        let dir = std::env::temp_dir().join(format!("badterm-rip-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cache/RIP")).unwrap();
+        std::fs::write(dir.join("cache/RIP/MINE.ICN"), b"an icon").unwrap();
+        let bars = b"!|B00000HR9P\r\n".repeat(400);
+        std::fs::write(dir.join("cache/RIP/LONG.RIP"), [b"!|1I000000000NONE\r\n", &bars[..]].concat()).unwrap();
+        let waits: [&[u8]; 4] =
+            [b"!|1I000000000NONE\r\n", b"!|1R00000000LONG.RIP\r\n", b"!|1F020000NONE.ICN\r\n", b"!|Y01000400\r\n"];
+        let starts: [(&[u8], &[u8]); 3] = [
+            (b"!|9\x1b07000000<>\r\n", transfer::ZRQINIT),
+            (b"!|9\x1b17000000MINE.ICN<>\r\n", transfer::ZRINIT),
+            (b"!|9\x1b04000000<>\r\n", b"\x01) S"),
+        ];
+        for wait in waits {
+            for (begin, first) in starts {
+                let mut s = rip_session(&dir);
+                s.process([wait, &bars, begin].concat());
+                s.process(first.to_vec());
+                let began = tick_until(&mut s, |s| s.transfer.is_some() && !s.term.showing());
+                let of = (String::from_utf8_lossy(wait), String::from_utf8_lossy(begin));
+                assert_eq!(began, (1, Some(true)), "{of:?}: transfers begun, and whether the first was RIP's");
+                assert!(s.unread.is_empty() && s.upload_wait.is_none(), "{of:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With no RIP there is nothing to say where the files go: a transfer
+    /// begins at once, whatever the text before it waits for.
+    #[test]
+    fn a_plain_boards_transfer_does_not_wait() {
+        let dir = std::env::temp_dir().join(format!("badterm-plain-then-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for first in [transfer::ZRQINIT, transfer::ZRINIT, b"\x01) S"] {
+            let mut s = rip_session(&dir);
+            s = Session::new(Entry::default(), 80, 25, s.config.clone());
+            s.process(b"\x1b[|MFT60L1CDE\x0eand then".to_vec());
+            assert!(s.term.showing());
+            s.process(first.to_vec());
+            assert!(s.transfer.is_some() || s.upload_wait.is_some(), "{first:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A BBS that hung up while a RIP screen waited: what comes to light of a
+    /// transfer then is over as it begins.
+    #[test]
+    fn no_transfer_is_left_on_a_call_that_ended() {
+        let dir = std::env::temp_dir().join(format!("badterm-rip-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for begin in [&b"!|9\x1b07000000<>\r\n"[..], b"text\r\n"] {
+            let mut s = rip_session(&dir);
+            let (gate, shut) = std::sync::mpsc::channel::<()>();
+            s.term.syncterm.have_done(0, move || _ = shut.recv());
+            s.state = State::Connected;
+            s.handle(NetEvent::Data([b"!|1I000000000NONE\r\n", begin].concat()));
+            s.handle(NetEvent::Data(transfer::ZRQINIT.to_vec()));
+            s.handle(NetEvent::Closed(None));
+            drop(gate);
+            tick_until(&mut s, |s| !s.showing());
+            assert!(s.transfer.is_none() && s.unread.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A transfer the user begins while a RIP screen waits: what came before
+    /// it is shown, and the BBS's ask at the end of that is answered.
+    #[test]
+    fn a_transfer_the_user_begins_while_rip_waits() {
+        let dir = std::env::temp_dir().join(format!("badterm-rip-user-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a file").unwrap();
+        for upload in [true, false] {
+            let mut s = rip_session(&dir);
+            let (gate, shut) = std::sync::mpsc::channel::<()>();
+            s.term.syncterm.have_done(0, move || _ = shut.recv());
+            s.process(b"!|1I000000000NONE\r\n".to_vec());
+            s.process(b"Start your transfer now\r\nC".to_vec());
+            assert!(s.term.rip_waits());
+            if upload {
+                s.start_xy_upload(XyProtocol::Ymodem, vec![dir.join("a.txt")]).unwrap();
+                assert!(s.last_shown.is_none(), "the ask was heard");
+            } else {
+                s.start_kermit_download().unwrap();
+            }
+            drop(gate);
+            tick_until(&mut s, |s| !s.showing());
+            assert_eq!(Screen::row_text(s.term.screen.row(0)).trim_end(), "Start your transfer now", "{upload}");
+            assert!(s.unread.is_empty());
+        }
+        // The BBS has begun one already: that is the one.
+        let mut s = rip_session(&dir);
+        s.process(b"!|1I000000000NONE\r\n".to_vec());
+        s.process([b"Sending\r\n", transfer::ZRQINIT].concat());
+        assert!(s.start_kermit_download().is_err());
+        tick_until(&mut s, |s| s.transfer.is_some());
+        assert!(matches!(s.transfer, Some(Transfer::Download(_))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
