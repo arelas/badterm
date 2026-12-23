@@ -962,6 +962,7 @@ fn copy(screen: &Screen, args: &Args) -> Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     thread_local! {
         /// How many files this thread got ready.
@@ -1133,8 +1134,12 @@ mod tests {
         f
     }
 
+    /// A cache of a test's own: no other's, whatever they are called (they run
+    /// side by side, and one that is over takes its folder away).
     pub(super) fn scratch(name: &str) -> (PathBuf, SyncTerm) {
-        let dir = std::env::temp_dir().join(format!("badterm-cache-{name}-{}", std::process::id()));
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let nth = MADE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("badterm-cache-{name}-{}-{nth}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let st = SyncTerm { cache_dir: Some(dir.clone()), ..Default::default() };

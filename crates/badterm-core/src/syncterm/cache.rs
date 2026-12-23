@@ -1361,12 +1361,22 @@ mod tests {
         done(&dir);
     }
 
+    /// Whether the disk takes a name in another case for the same (Windows's
+    /// and the Mac's do).
+    fn ignores_case(dir: &Path) -> bool {
+        std::fs::write(dir.join("case"), "").unwrap();
+        let same = dir.join("CASE").exists();
+        std::fs::remove_file(dir.join("case")).unwrap();
+        same
+    }
+
     /// A file that is not there is asked for once: drawn again, the text does
     /// not wait for the disk to say so again, until the BBS stores it or asks
     /// what is here.
     #[test]
     fn a_picture_that_is_not_there_is_looked_for_once() {
         let (dir, mut t, gate) = stuck("missing", &[]);
+        let one_name = ignores_case(&dir);
         drop(gate);
         let ppm = b"P6 1 1 255 \xff\0\0";
         let draw = |t: &mut Terminal| {
@@ -1396,8 +1406,8 @@ mod tests {
             say(&mut t, "C;DrawPPM;b.ppm");
             say(&mut t, &format!("{store}{}", BASE64.encode(ppm)));
             draw(&mut t);
-            // (Its name in another case is another file here.)
-            let there = !store.contains("A.PPM") || dir.join("a.ppm").metadata().is_ok_and(|m| m.len() > 1);
+            // (Its name in another case is another file to some disks.)
+            let there = !store.contains("A.PPM") || one_name;
             assert_eq!(drawn(&mut t), if there { 0xFF0000 } else { 0 });
         }
         done(&dir);
