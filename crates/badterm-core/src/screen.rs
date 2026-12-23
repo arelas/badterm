@@ -1047,16 +1047,17 @@ impl Screen {
         let (tw, th) = self.cell_px();
         let (left, top) = ((x0 * tw) as isize, (y * th) as isize);
         let rect = (left, top, cols * tw, th);
-        self.draw_pixels(rect, |px, py| {
+        self.draw_pixels(rect, |px, py, to| {
             let (ix, iy) = ((px - left) as usize, (py - top) as usize + r * th);
-            if ix < img.width && iy < img.height { img.pixels[iy * img.width + ix] } else { 0 }
+            ix < img.width && iy < img.height && draw_over(to, &img.pixels[iy * img.width..][ix..img.width])
         });
     }
 
     /// Draw pixels over the screen in `rect` (x, y, w, h, in screen pixels;
-    /// it may go off the screen, and that part is clipped): `pixel(x, y)`
-    /// is each one's color, 0xFFRRGGBB, or 0 to leave it as it is.
-    pub fn draw_pixels(&mut self, rect: (isize, isize, usize, usize), pixel: impl Fn(isize, isize) -> u32) {
+    /// it may go off the screen, and that part is clipped): `run(x, y, to)`
+    /// draws those from (x, y) on to the right over the ones in `to`
+    /// (0xFFRRGGBB each), and says whether it drew any.
+    pub fn draw_pixels(&mut self, rect: (isize, isize, usize, usize), run: impl Fn(isize, isize, &mut [u32]) -> bool) {
         let (tw, th) = self.cell_px();
         let (sw, sh) = self.size_px();
         let (x0, y0) = (rect.0.max(0) as usize, rect.1.max(0) as usize);
@@ -1069,26 +1070,16 @@ impl Screen {
             for cx in x0 / tw..x1.div_ceil(tw) {
                 let idx = cy * self.cols + cx;
                 let mut px = match self.tiles.get(self.cells[idx].tile) {
-                    Some(t) if (t.width, t.height) == (tw, th) => t.pixels.to_vec(),
-                    _ => vec![0; tw * th],
+                    Some(t) if (t.width, t.height) == (tw, th) => t.pixels.clone(),
+                    _ => vec![0; tw * th].into(),
                 };
+                // The part of the cell that is in `rect`.
+                let (left, top) = (cx * tw, cy * th);
+                let (from, to) = (x0.max(left), x1.min(left + tw));
                 let mut any = false;
-                for ty in 0..th {
-                    let y = cy * th + ty;
-                    if y < y0 || y >= y1 {
-                        continue;
-                    }
-                    for tx in 0..tw {
-                        let x = cx * tw + tx;
-                        if x < x0 || x >= x1 {
-                            continue;
-                        }
-                        let p = pixel(x as isize, y as isize);
-                        if p != 0 {
-                            px[ty * tw + tx] = p;
-                            any = true;
-                        }
-                    }
+                let rows = px.chunks_exact_mut(tw).enumerate();
+                for (ty, row) in rows.take(y1 - top).skip(y0.saturating_sub(top)) {
+                    any |= run(from as isize, (top + ty) as isize, &mut row[from - left..to - left]);
                 }
                 if !any {
                     continue;
@@ -1096,7 +1087,7 @@ impl Screen {
                 if self.tiles.full() {
                     self.collect_tiles();
                 }
-                self.cells[idx].tile = self.tiles.add(Tile { width: tw, height: th, pixels: px.into() });
+                self.cells[idx].tile = self.tiles.add(Tile { width: tw, height: th, pixels: px });
             }
         }
         self.limit_tiles();
@@ -1411,6 +1402,17 @@ mod tests {
         assert_eq!(c.resolve(false), (VGA[9], VGA[4], true));
         assert_eq!(c.resolve(true), (VGA[9], VGA[12], false));
     }
+}
+
+/// Draw `from`, pixels of a picture, over those in `to`: 0 leaves what is
+/// there. Whether any was drawn.
+pub fn draw_over(to: &mut [u32], from: &[u32]) -> bool {
+    let mut any = 0;
+    for (to, &p) in to.iter_mut().zip(from) {
+        *to = if p != 0 { p } else { *to };
+        any |= p;
+    }
+    any != 0
 }
 
 /// One cell's pixel graphics: 0xFFRRGGBB pixels, 0 where the cell's own

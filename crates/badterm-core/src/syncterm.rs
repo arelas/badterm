@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use data_encoding::{BASE64, BASE64_NOPAD};
 
 use crate::audio::{self, Audio, AudioOp, FIRST_APC_CHANNEL, Sound};
-use crate::screen::Screen;
+use crate::screen::{Screen, draw_over};
 use crate::sixel::{Image, solid};
 
 mod cache;
@@ -899,12 +899,19 @@ impl SyncTerm {
         };
         let (left, columns) = shown(dx, sw, zx, fx, across);
         let (top, rows) = shown(dy, sh, zy, fy, down);
-        screen.draw_pixels((dx, dy, sw * zx, sh * zy), |x, y| {
-            let (i, j) = (columns[(x - left) as usize], rows[(y - top) as usize]);
-            if mask.as_ref().is_some_and(|m| !m.get(mx + i, my + j)) {
-                return 0;
+        screen.draw_pixels((dx, dy, sw * zx, sh * zy), |x, y, to| {
+            let (columns, j) = (&columns[(x - left) as usize..], rows[(y - top) as usize]);
+            let row = &img.pixels[(sy + j) * img.width + sx..][..sw];
+            if zx == 1 && !fx && mask.is_none() {
+                return draw_over(to, &row[columns[0]..]);
             }
-            img.pixels[(sy + j) * img.width + sx + i]
+            let mut any = false;
+            for (to, &i) in to.iter_mut().zip(columns) {
+                if row[i] != 0 && mask.as_ref().is_none_or(|m| m.get(mx + i, my + j)) {
+                    (*to, any) = (row[i], true);
+                }
+            }
+            any
         });
     }
 }
