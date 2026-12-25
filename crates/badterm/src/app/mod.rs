@@ -365,8 +365,8 @@ pub struct App {
     last_id: u64,
     /// The dialer was opened with Alt-N: what is dialed goes in a new tab.
     new_tab_dial: bool,
-    /// The dialer was opened with Ctrl-I, for one address: Esc goes back to
-    /// what was on screen, not to the list.
+    /// The dialer was opened for one address (quick dial, or a link clicked
+    /// in a call): Esc goes back to what was on screen, not to the list.
     quick_only: bool,
     mods: ModifiersState,
     /// A character being typed by its number (Alt and the keypad).
@@ -687,9 +687,8 @@ impl App {
     /// The new tab's BBS (or quick dial's) is chosen, or no longer being
     /// chosen.
     fn end_new_tab_dial(&mut self) {
-        if std::mem::take(&mut self.quick_only) {
-            self.dialer.end_quick_dial();
-        }
+        self.quick_only = false;
+        self.dialer.end_box();
         if std::mem::take(&mut self.new_tab_dial) {
             self.withdraw(NEW_TAB_NOTICE);
         }

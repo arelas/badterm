@@ -985,6 +985,95 @@ fn quick_dial_and_the_directory() {
     assert!(s.page().contains("Half a name"));
 }
 
+/// Whose call an address is: none of an entry's names and passwords go with
+/// another account's; its login to SSH is not another account's; and a
+/// password in the address is the one to try.
+#[test]
+fn an_address_logs_in_as_who_it_says() {
+    let mut s = Seat::new("quickwho");
+    s.app.settings.entry_screen = (80, 50);
+    let mut e = Entry::from_address("ssh://alice:hers@bbs.example.org").unwrap();
+    (e.ssh_user, e.system_password, e.keychain, e.system_keychain) = ("bbs".into(), "sysop's".into(), true, true);
+    s.app.directory = Directory::default();
+    s.app.directory.merge(vec![e], true);
+    s.app.directory.entries[0].password = "hers".into();
+    s.app.directory.entries[0].system_password = "sysop's".into();
+    let who = |s: &Seat, a: &str| {
+        let (e, i) = s.app.entry_for_address(Entry::from_address(a).unwrap());
+        (e, i.is_some())
+    };
+    let (e, known) = who(&s, "ssh://guest@bbs.example.org");
+    assert_eq!((e.username.as_str(), known, e.rows), ("guest", false, 25));
+    let theirs = [&e.password, &e.system_password, &e.ssh_user, &e.id];
+    assert!(theirs.iter().all(|x| x.is_empty()) && !e.keychain && !e.system_keychain, "{e:?}");
+    let (e, known) = who(&s, "ssh://bbs@bbs.example.org");
+    assert_eq!((e.username.as_str(), e.ssh_user.as_str(), known), ("alice", "bbs", true));
+    let (e, known) = who(&s, "ssh://Alice:new@bbs.example.org");
+    assert_eq!((e.password.as_str(), e.keychain, known), ("new", false, true));
+    let (e, known) = who(&s, "ssh://bbs.example.org");
+    assert_eq!((e.password.as_str(), known), ("hers", true));
+    // One nobody has is as a new entry would be.
+    let (e, known) = who(&s, "ssh://other.example.org");
+    assert_eq!((e.rows, known), (50, false));
+}
+
+/// Over Settings with Help on top, the box is in front, and what is typed is
+/// typed there; over the art, the key only closes Help.
+#[test]
+fn quick_dial_from_help() {
+    let mut s = Seat::new("quickhelp");
+    s.key(HOT, ch('o'));
+    s.key(HOT, ch('z'));
+    s.key(CTRL, ch('i'));
+    assert!(s.app.front() == Front::Dialer && s.page().contains("Quick Dial"));
+    s.key(NONE, named(NamedKey::Escape, KeyCode::Escape));
+    assert_eq!(s.app.front(), Front::Terminal);
+    s.key(HOT, ch('f'));
+    assert_eq!(s.app.front(), Front::Picker);
+    s.key(HOT, ch('z'));
+    s.key(CTRL, ch('i'));
+    assert_eq!(s.app.front(), Front::Picker);
+}
+
+/// An entry half written is there after a call made over it has ended, and
+/// after a link's question; Alt-N at that question is the new tab.
+#[test]
+fn a_call_leaves_the_entry_being_written() {
+    let mut s = Seat::new("quickhalf");
+    s.app.settings.offer_to_save = true;
+    s.key(HOT, ch('d'));
+    s.key(NONE, ch('a'));
+    s.app.type_text("Half a name");
+    let (door, at) = another();
+    // A link, and no to it: back to the form it came over.
+    s.app.dial_address(Entry::from_address(&at).unwrap());
+    assert!(s.page().contains("still connected"));
+    s.key(NONE, ch('n'));
+    assert!(s.app.front() == Front::Dialer && s.page().contains("Half a name"));
+    // From the call, no is back to the call.
+    s.key(HOT, ch('d'));
+    s.app.dial_address(Entry::from_address(&at).unwrap());
+    s.key(NONE, ch('n'));
+    assert_eq!(s.app.front(), Front::Terminal);
+    s.quick_dial(&at);
+    s.key(HOT, ch('n'));
+    door.accept().unwrap();
+    s.until(|app| app.in_call());
+    assert_eq!((s.app.front(), s.app.tabs.len()), (Front::Terminal, 2));
+    s.app.hang_up();
+    s.key(HOT, ch('d'));
+    let page = s.page();
+    assert!(page.contains("Half a name"), "{page}");
+}
+
+/// On an Atari's BBS Ctrl-I is a character of its own, and Tab another.
+#[test]
+fn ctrl_i_is_an_ataris() {
+    let mut s = Seat::with("quickatari", |e| e.encoding = Encoding::Atascii);
+    s.key(CTRL, ch('i'));
+    assert_eq!((s.app.front(), s.heard()), (Front::Terminal, b"\x09".to_vec()));
+}
+
 /// The BBS starts a file while an address is being typed: the file has the
 /// screen, and the directory is itself again after.
 #[test]

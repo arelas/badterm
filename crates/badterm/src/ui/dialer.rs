@@ -380,7 +380,7 @@ pub struct DialerUi {
     /// The settings' macros, shown where an entry has none of its own.
     pub global_macros: Vec<String>,
     mode: Mode,
-    /// What quick dial came in front of: an entry half filled in, say.
+    /// What a box came in front of: an entry half filled in, say.
     under: Option<Mode>,
     /// The line about a newer version, if there is one, and whether U does
     /// something about it.
@@ -426,21 +426,29 @@ impl DialerUi {
         } else {
             format!("Hang up {current} and dial {next}?")
         };
-        self.mode = Mode::ConfirmHangUp(msg, room);
+        self.box_up(Mode::ConfirmHangUp(msg, room));
     }
 
     /// Quick dial (Ctrl-I, or Q in the list): the box for an address. What
     /// was being done here meanwhile waits under it.
     pub fn quick_dial(&mut self) {
-        let was = std::mem::replace(&mut self.mode, Mode::Prompt(PromptKind::QuickDial, TextField::new("", 200), None));
-        if !matches!(was, Mode::List | Mode::Message(_) | Mode::Prompt(..) | Mode::ConfirmHangUp(..)) {
+        self.box_up(Mode::Prompt(PromptKind::QuickDial, TextField::new("", 200), None));
+    }
+
+    /// Put a box in front of what is being done here.
+    fn box_up(&mut self, front: Mode) {
+        let was = std::mem::replace(&mut self.mode, front);
+        if matches!(was, Mode::Edit(_) | Mode::Macros(..) | Mode::Pick(..)) {
             self.under = Some(was);
         }
     }
 
-    /// Quick dial is over: back to what it came in front of.
-    pub fn end_quick_dial(&mut self) {
-        self.mode = self.under.take().unwrap_or(Mode::List);
+    /// The box is answered, or nobody will: back to what it came in front
+    /// of. (Anything else that is up stays.)
+    pub fn end_box(&mut self) {
+        if matches!(self.mode, Mode::List | Mode::Prompt(PromptKind::QuickDial, ..) | Mode::ConfirmHangUp(..)) {
+            self.mode = self.under.take().unwrap_or(Mode::List);
+        }
     }
 
     /// Whether the list has the keys, and no box is in front of it.
@@ -1039,8 +1047,14 @@ impl DialerUi {
     }
 
     /// Ask whether to add a BBS that was called by its address.
-    pub fn offer_to_save(&mut self, e: Entry) {
-        self.mode = Mode::OfferSave(Box::new(Entry { id: String::new(), ..e }));
+    /// Not over an entry that is being written, which it would take the
+    /// place of; false then.
+    pub fn offer_to_save(&mut self, e: Entry) -> bool {
+        let writing = matches!(self.mode, Mode::Edit(_) | Mode::Macros(..) | Mode::Pick(..));
+        if !writing {
+            self.mode = Mode::OfferSave(Box::new(Entry { id: String::new(), ..e }));
+        }
+        !writing
     }
 
     /// Import a list: after asking, if it says where files go or what runs,

@@ -172,23 +172,29 @@ impl App {
 
     /// Quick dial (Ctrl-I): the box for an address to call at once, from the
     /// start screen, the directory or a call. False if the key is somebody
-    /// else's: a box of BadTerm's that is being typed in, or a BBS (a game,
+    /// else's: a box of BadTerm's that is being typed in, a BBS (a game,
     /// mostly) that asked to hear of the keys themselves, where Ctrl is held
-    /// to fire and I steers.
+    /// to fire and I steers, or an Atari's, where Tab is another character.
     pub(super) fn quick_dial(&mut self) -> bool {
         let front = self.front();
         let over = matches!(
             front,
             Front::Idle | Front::Terminal | Front::Failure | Front::Transfer | Front::Help | Front::Dialer
         );
-        let theirs = |t: &Tab| t.session.term.keys.on() || t.session.term.keys.kitty() != 0;
-        if !over || self.typing() && self.tab().is_some_and(theirs) {
+        let theirs = |t: &Tab| {
+            let term = &t.session.term;
+            term.keys.on() || term.keys.kitty() != 0 || term.encoding == Encoding::Atascii
+        };
+        // (Help can be on top of the art or a list of files, which stay.)
+        let under_help = self.art.is_some() || self.art_picker.is_some();
+        if !over || under_help || self.typing() && self.tab().is_some_and(theirs) {
             return false;
         }
         if self.dialer_open && !self.dialer.can_quick_dial() {
             return front == Front::Dialer;
         }
         self.help_open = false;
+        self.settings_open = false;
         self.quick_only |= !self.dialer_open;
         self.dialer_open = true;
         self.pending_dial = None;
@@ -379,9 +385,13 @@ impl App {
         self.dialer.font_files = font_files(&self.paths.fonts);
         let action = self.dialer.handle_key(key, mods, &mut self.directory);
         self.dialer_action(action);
-        // Quick dial from outside the directory goes back there.
-        if self.quick_only && self.dialer_open && self.dialer.is_listing() {
-            self.dialer_action(Action::Close);
+        // The box is answered: back to what it came in front of, there or
+        // outside the directory.
+        if self.dialer_open && self.dialer.is_listing() {
+            match self.quick_only {
+                true => self.dialer_action(Action::Close),
+                false => self.dialer.end_box(),
+            }
         }
     }
 
@@ -552,7 +562,10 @@ impl App {
             // The dialing directory, to call a BBS in a tab of its own; the
             // calls open stay connected.
             KeyCode::KeyN => {
-                if self.tabs.len() >= tabs::MAX_TABS {
+                if self.dialer_open && self.pending_dial.is_some() && self.tabs.len() < tabs::MAX_TABS {
+                    // "In a new tab, or hang up and dial it?": in a new tab.
+                    self.dialer_action(Action::NewTab);
+                } else if self.tabs.len() >= tabs::MAX_TABS {
                     self.notify(format!("{} calls are open, the most there can be", tabs::MAX_TABS));
                 } else {
                     self.dialer_open = true;

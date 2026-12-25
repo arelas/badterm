@@ -10,11 +10,16 @@ first. Each release's section is also its release notes.
   entry in the dialing directory is needed. `Esc` goes back to where you were.
   It takes what the directory's `Q` (Quick connect) took, and that is the same
   box now: a host, `host:port`, `ssh://guest@bbs.example.org`. The `Tab` key
-  still sends a Tab, and a game that asks for held keys keeps its `Ctrl-I`.
+  still sends a Tab, and a game that asks for held keys keeps its `Ctrl-I`,
+  as an Atari BBS does.
 - A mistyped address stays in the box to be put right. It was thrown away.
 - An address the directory has is called with that entry's settings and
-  login. One that names another account (`ssh://guest@...`) is called as that
-  account: from a link or the command line, the entry's was used instead.
+  login. One that names another account (`ssh://guest@...`), or has a password
+  in it, is called with those: from a link or the command line, the entry's
+  were used instead.
+- An entry half filled in is still there after a call was made or ended over
+  it. "Call in a new tab, or hang up?" takes Alt-N for the new tab, and No
+  goes back to the call.
 
 ## 1.2.8
 

@@ -388,7 +388,8 @@ To call a BBS that is not in it, press `Ctrl-I`, on the start screen or in the
 middle of a call: type its address and press `Enter`, and `Esc` goes back to
 where you were. The address can be a host, `host:port`, or a link with the
 protocol and a user name in it, such as `ssh://guest@bbs.example.org`; one the
-directory has is called with that entry's settings and login.
+directory has is called with that entry's settings and login, or with its
+settings alone if the address names somebody else.
 
 | Key | Action |
 | --- | --- |
@@ -401,7 +402,7 @@ directory has is called with that entry's settings and login.
 | `S` | Sort by name, last called, or number of calls |
 | `G` | Show one group of entries, then the next, then all |
 | `M` | The entry's own keyboard macros |
-| `Q`, `Ctrl-I` | Quick dial: call an address that is typed (`Ctrl-I` does it from anywhere) |
+| `Q`, `Ctrl-I` | Quick dial: call an address that is typed (`Ctrl-I` on the start screen and in a call too) |
 | `I` / `X` | Import / export a directory file |
 | `O` | Settings |
 | any other letter, or a digit | Jump to the next entry starting with it (to find a name that starts with one of the letters above, use `/`) |
@@ -432,7 +433,8 @@ Every client command is on `Alt` (on macOS, `Cmd`, since Option types
 characters there). Every `Ctrl` key, `Ctrl-D` included, goes to the BBS, but
 for one: `Ctrl-I` is quick dial, on a Mac too. To a BBS that key is Tab, and
 the `Tab` key still sends it. A game that asks for the keys themselves, to have
-them held down, gets `Ctrl-I` as well.
+them held down, gets `Ctrl-I` as well, and so does an Atari BBS (ATASCII),
+where it is a character no other key has.
 A hotkey is the letter on your own keyboard: `Alt-Z` is the key marked Z on a
 German one too. `Ctrl-Alt` is no hotkey, as on Windows it is `AltGr`, which
 types characters. Hold `Alt` and type a number on the keypad for a character
@@ -672,7 +674,7 @@ entry's system password, the one a sysop is asked for. An SSH entry with an
 "SSH login" of its own (a BBS where everybody logs in to SSH as, say, `bbs`)
 answers the BBS's own prompts the same way.
 
-A BBS called by its address (a link, the command line or `Q`) is offered a
+A BBS called by its address (a link, the command line or quick dial) is offered a
 place in the directory when the call ends: `Y` adds it and opens its form,
 for a name and the user name and password you just made there (`Esc` keeps
 it as it is). `Ins` in the directory adds it during the call. "Offer to keep

@@ -153,27 +153,62 @@ impl App {
     }
 
     /// Dial an address that was typed (quick dial, the command line) or in a
-    /// link, with the directory's settings for that system if it has an entry
-    /// for it. Where the address names an account the directory has none for,
-    /// it is that one's call, not the entry's.
+    /// link: with the directory's settings for that system, if it has an
+    /// entry for it.
     pub(super) fn dial_address(&mut self, e: Entry) {
-        let id = e.system_id();
-        let named = !e.username.is_empty();
-        let at = |own: bool| {
-            let of = |x: &Entry| x.system_id() == id && (!own || x.username.eq_ignore_ascii_case(&e.username));
-            self.directory.entries.iter().position(of)
-        };
-        let index = at(named);
-        let e = match index.or_else(|| at(false)).map(|i| self.directory.entries[i].clone()) {
-            None => e,
-            Some(entry) if index.is_some() => entry,
-            Some(entry) => {
-                Entry { id: String::new(), name: e.name, username: e.username, password: e.password, ..entry }
-            }
-        };
-        // Where the hang-up question shows, if one is needed.
+        let (e, index) = self.entry_for_address(e);
+        // Where the hang-up question shows, if one is needed; no to it is
+        // back to the call.
+        self.quick_only |= !self.dialer_open;
         self.dialer_open = true;
         self.dial(e, index);
+    }
+
+    /// The entry to call an address with, and its index if it is one of the
+    /// directory's. An address that names an account the directory has none
+    /// for is shown as that system is, and logs in as nobody else: none of
+    /// the entry's names and passwords go with it.
+    pub(super) fn entry_for_address(&self, mut e: Entry) -> (Entry, Option<usize>) {
+        let id = e.system_id();
+        let of_system = |x: &&(usize, &Entry)| x.1.system_id() == id;
+        let all: Vec<(usize, &Entry)> = self.directory.entries.iter().enumerate().collect();
+        let Some((first, look)) = all.iter().find(of_system) else {
+            // One not in the directory gets the settings' font and screen
+            // mode, as a new entry would.
+            self.new_entry_defaults(&mut e);
+            return (e, None);
+        };
+        if e.username.is_empty() {
+            return ((*look).clone(), Some(*first));
+        }
+        let is = |name: &str| name.trim().eq_ignore_ascii_case(e.username.trim());
+        if let Some((i, x)) = all.iter().filter(of_system).find(|(_, x)| is(&x.username)) {
+            let mut x = (*x).clone();
+            // A password in the address is the one to try.
+            if !e.password.is_empty() {
+                (x.password, x.keychain) = (e.password, false);
+            }
+            return (x, Some(*i));
+        }
+        // The login to SSH, where the BBS has a login of its own after it.
+        if let Some((i, x)) =
+            all.iter().filter(of_system).find(|(_, x)| e.protocol == dialer::Protocol::Ssh && is(&x.ssh_user))
+        {
+            return ((*x).clone(), Some(*i));
+        }
+        let other = Entry {
+            id: String::new(),
+            name: e.name,
+            username: e.username,
+            password: e.password,
+            keychain: false,
+            system_password: String::new(),
+            system_keychain: false,
+            ssh_user: String::new(),
+            pinned: false,
+            ..(*look).clone()
+        };
+        (other, None)
     }
 
     /// The entry's font file, in place of its built-in font.
@@ -201,17 +236,12 @@ impl App {
     /// screen, or one has ended (its tab is used again); in a new tab when
     /// the dialer was opened for one (Alt-N); otherwise after asking
     /// whether to call in a new tab or hang up the call on screen.
-    pub(super) fn dial(&mut self, mut entry: Entry, index: Option<usize>) {
+    pub(super) fn dial(&mut self, entry: Entry, index: Option<usize>) {
         // Not as another protocol, or to another port, than the entry's.
         if let Some(why) = entry.cannot_call() {
             self.dialer.show_message(why);
             self.dialer_open = true;
             return;
-        }
-        // An address not in the directory gets the settings' font and
-        // screen mode, as a new entry would.
-        if index.is_none() {
-            self.new_entry_defaults(&mut entry);
         }
         if self.new_tab_dial {
             return self.open_call(entry, index, Slot::New);
@@ -234,8 +264,7 @@ impl App {
         let keep = self.call_to_keep().filter(|_| answered);
         self.close_tab(self.active);
         if let Some(e) = keep {
-            self.dialer.offer_to_save(e);
-            self.dialer_open = true;
+            self.dialer_open |= self.dialer.offer_to_save(e);
         }
     }
 
@@ -325,8 +354,7 @@ impl App {
             && !self.dialer_open
             && let Some(e) = self.call_to_keep()
         {
-            self.dialer.offer_to_save(e);
-            self.dialer_open = true;
+            self.dialer_open = self.dialer.offer_to_save(e);
         }
         self.schedule_redial(t);
         // Off screen, the end of a call is news (a busy one that will
