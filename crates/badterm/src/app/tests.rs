@@ -1058,7 +1058,7 @@ fn a_call_leaves_the_entry_being_written() {
     s.quick_dial(&at);
     s.key(HOT, ch('n'));
     door.accept().unwrap();
-    s.until(|app| app.in_call());
+    s.until(|app| app.tabs[1].session.was_connected());
     assert_eq!((s.app.front(), s.app.tabs.len()), (Front::Terminal, 2));
     s.app.hang_up();
     s.key(HOT, ch('d'));
