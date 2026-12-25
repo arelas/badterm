@@ -1162,6 +1162,134 @@ impl Screen {
     }
 }
 
+/// Draw `from`, pixels of a picture, over those in `to`: 0 leaves what is
+/// there. Whether any was drawn.
+pub fn draw_over(to: &mut [u32], from: &[u32]) -> bool {
+    let mut any = 0;
+    for (to, &p) in to.iter_mut().zip(from) {
+        *to = if p != 0 { p } else { *to };
+        any |= p;
+    }
+    any != 0
+}
+
+/// One cell's pixel graphics: 0xFFRRGGBB pixels, 0 where the cell's own
+/// text and background show through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tile {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Box<[u32]>,
+}
+
+/// The most links a screen and its scrollback hold; then the oldest that no
+/// cell shows any more are forgotten.
+const MAX_LINKS: usize = 1024;
+
+/// The addresses links go to, by ID.
+#[derive(Debug, Default)]
+struct Links {
+    store: Vec<Option<String>>,
+}
+
+impl Links {
+    fn get(&self, id: u16) -> Option<&str> {
+        id.checked_sub(1).and_then(|i| self.store.get(i as usize)).and_then(|l| l.as_deref())
+    }
+
+    fn full(&self) -> bool {
+        self.store.len() >= MAX_LINKS && self.store.iter().all(Option::is_some)
+    }
+
+    fn collect(&mut self, used: &std::collections::HashSet<u16>) {
+        for (i, l) in self.store.iter_mut().enumerate() {
+            if !used.contains(&(i as u16 + 1)) {
+                *l = None;
+            }
+        }
+    }
+
+    /// The ID of `uri`'s link, new if need be; 0 if there is no room.
+    fn add(&mut self, uri: &str) -> u16 {
+        let at = |i: usize| i as u16 + 1;
+        if let Some(i) = self.store.iter().position(|l| l.as_deref() == Some(uri)) {
+            return at(i);
+        }
+        let i = match self.store.iter().position(Option::is_none) {
+            Some(i) => i,
+            None if self.store.len() < MAX_LINKS => {
+                self.store.push(None);
+                self.store.len() - 1
+            }
+            None => return 0,
+        };
+        self.store[i] = Some(uri.to_string());
+        at(i)
+    }
+}
+
+impl Tile {
+    /// The memory its pixels take.
+    pub fn bytes(&self) -> usize {
+        self.pixels.len() * std::mem::size_of::<u32>()
+    }
+}
+
+/// The tiles the screen's cells (and scrollback) show, by ID. Ones no cell
+/// shows any more are reused once there are many.
+#[derive(Debug, Default)]
+pub struct Tiles {
+    store: Vec<Option<Tile>>,
+    free: Vec<u32>,
+    /// Look for unused tiles once there are this many.
+    next_collect: usize,
+    /// The memory the tiles kept take.
+    bytes: usize,
+}
+
+impl Tiles {
+    pub fn get(&self, id: u32) -> Option<&Tile> {
+        id.checked_sub(1).and_then(|i| self.store.get(i as usize)).and_then(|t| t.as_ref())
+    }
+
+    /// The memory the tiles kept take, those no cell shows any more and
+    /// not yet freed included.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn full(&self) -> bool {
+        self.free.is_empty() && self.store.len() >= self.next_collect.max(4096)
+    }
+
+    /// Free every tile not in `used`.
+    fn collect(&mut self, used: &std::collections::HashSet<u32>) {
+        self.free.clear();
+        for (i, t) in self.store.iter_mut().enumerate() {
+            let id = i as u32 + 1;
+            if !used.contains(&id) {
+                self.bytes -= t.take().map_or(0, |t| t.bytes());
+                self.free.push(id);
+            }
+        }
+        self.next_collect = (self.store.len() - self.free.len()) * 2;
+    }
+
+    fn add(&mut self, tile: Tile) -> u32 {
+        self.bytes += tile.bytes();
+        match self.free.pop() {
+            Some(id) => {
+                self.store[id as usize - 1] = Some(tile);
+                id
+            }
+            None => {
+                self.store.push(Some(tile));
+                self.store.len() as u32
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1401,133 +1529,5 @@ mod tests {
         let c = Cell { flags: flags::BOLD | flags::BLINK, ..Cell::new(b'A', Color::Pc(1), Color::Pc(4)) };
         assert_eq!(c.resolve(false), (VGA[9], VGA[4], true));
         assert_eq!(c.resolve(true), (VGA[9], VGA[12], false));
-    }
-}
-
-/// Draw `from`, pixels of a picture, over those in `to`: 0 leaves what is
-/// there. Whether any was drawn.
-pub fn draw_over(to: &mut [u32], from: &[u32]) -> bool {
-    let mut any = 0;
-    for (to, &p) in to.iter_mut().zip(from) {
-        *to = if p != 0 { p } else { *to };
-        any |= p;
-    }
-    any != 0
-}
-
-/// One cell's pixel graphics: 0xFFRRGGBB pixels, 0 where the cell's own
-/// text and background show through.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Tile {
-    pub width: usize,
-    pub height: usize,
-    pub pixels: Box<[u32]>,
-}
-
-/// The most links a screen and its scrollback hold; then the oldest that no
-/// cell shows any more are forgotten.
-const MAX_LINKS: usize = 1024;
-
-/// The addresses links go to, by ID.
-#[derive(Debug, Default)]
-struct Links {
-    store: Vec<Option<String>>,
-}
-
-impl Links {
-    fn get(&self, id: u16) -> Option<&str> {
-        id.checked_sub(1).and_then(|i| self.store.get(i as usize)).and_then(|l| l.as_deref())
-    }
-
-    fn full(&self) -> bool {
-        self.store.len() >= MAX_LINKS && self.store.iter().all(Option::is_some)
-    }
-
-    fn collect(&mut self, used: &std::collections::HashSet<u16>) {
-        for (i, l) in self.store.iter_mut().enumerate() {
-            if !used.contains(&(i as u16 + 1)) {
-                *l = None;
-            }
-        }
-    }
-
-    /// The ID of `uri`'s link, new if need be; 0 if there is no room.
-    fn add(&mut self, uri: &str) -> u16 {
-        let at = |i: usize| i as u16 + 1;
-        if let Some(i) = self.store.iter().position(|l| l.as_deref() == Some(uri)) {
-            return at(i);
-        }
-        let i = match self.store.iter().position(Option::is_none) {
-            Some(i) => i,
-            None if self.store.len() < MAX_LINKS => {
-                self.store.push(None);
-                self.store.len() - 1
-            }
-            None => return 0,
-        };
-        self.store[i] = Some(uri.to_string());
-        at(i)
-    }
-}
-
-impl Tile {
-    /// The memory its pixels take.
-    pub fn bytes(&self) -> usize {
-        self.pixels.len() * std::mem::size_of::<u32>()
-    }
-}
-
-/// The tiles the screen's cells (and scrollback) show, by ID. Ones no cell
-/// shows any more are reused once there are many.
-#[derive(Debug, Default)]
-pub struct Tiles {
-    store: Vec<Option<Tile>>,
-    free: Vec<u32>,
-    /// Look for unused tiles once there are this many.
-    next_collect: usize,
-    /// The memory the tiles kept take.
-    bytes: usize,
-}
-
-impl Tiles {
-    pub fn get(&self, id: u32) -> Option<&Tile> {
-        id.checked_sub(1).and_then(|i| self.store.get(i as usize)).and_then(|t| t.as_ref())
-    }
-
-    /// The memory the tiles kept take, those no cell shows any more and
-    /// not yet freed included.
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    fn full(&self) -> bool {
-        self.free.is_empty() && self.store.len() >= self.next_collect.max(4096)
-    }
-
-    /// Free every tile not in `used`.
-    fn collect(&mut self, used: &std::collections::HashSet<u32>) {
-        self.free.clear();
-        for (i, t) in self.store.iter_mut().enumerate() {
-            let id = i as u32 + 1;
-            if !used.contains(&id) {
-                self.bytes -= t.take().map_or(0, |t| t.bytes());
-                self.free.push(id);
-            }
-        }
-        self.next_collect = (self.store.len() - self.free.len()) * 2;
-    }
-
-    fn add(&mut self, tile: Tile) -> u32 {
-        self.bytes += tile.bytes();
-        match self.free.pop() {
-            Some(id) => {
-                self.store[id as usize - 1] = Some(tile);
-                id
-            }
-            None => {
-                self.store.push(Some(tile));
-                self.store.len() as u32
-            }
-        }
     }
 }
