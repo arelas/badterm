@@ -4,7 +4,7 @@ members = ["crates/badterm-core", "crates/badterm"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "1.2.8"
+version = "1.2.9"
 edition = "2024"
 license = "GPL-3.0-or-later"
 authors = ["Bad Cluster"]
@@ -15,7 +15,7 @@ keywords = ["bbs", "telnet", "ansi", "terminal", "zmodem"]
 rust-version = "1.89"
 
 [workspace.dependencies]
-badterm-core = { path = "crates/badterm-core", version = "1.2.8" }
+badterm-core = { path = "crates/badterm-core", version = "1.2.9" }
 rhai = "1.27"
 ym2149 = { version = "0.9.1", default-features = false, features = ["emulator"] }
 ym2149-gist-replayer = "0.9.1"
