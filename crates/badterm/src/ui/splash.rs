@@ -68,8 +68,13 @@ fn logo() -> &'static [Cell] {
 
 /// The keys to go on with: the row each is on, its usual letter and what it
 /// does. (The ANSI art viewer, Alt-F, is on the help screen with the rest.)
-const KEYS: [(usize, &str, &str); 4] =
-    [(15, "D", "Directory"), (17, "O", "Settings"), (18, "Z", "Help"), (20, "X", "Exit")];
+const KEYS: [(usize, &str, &str); 5] = [
+    (15, "D", "Directory"),
+    (16, crate::hotkeys::QUICK_DIAL, "Quick dial"),
+    (17, "O", "Settings"),
+    (18, "Z", "Help"),
+    (20, "X", "Exit"),
+];
 
 /// The key the start screen has at (x, y), by its usual letter.
 pub fn key_at(x: usize, y: usize) -> Option<&'static str> {
@@ -170,17 +175,23 @@ mod tests {
 mod start_tests {
     use super::*;
 
-    /// The start screen offers the directory, settings, help and exit, and
+    /// The start screen offers the directory, quick dial, settings, help and exit, and
     /// a click on each row is its key; the ANSI art viewer is on the help
     /// screen instead.
     #[test]
     fn the_start_screen_keys() {
         let letters: Vec<&str> = KEYS.iter().map(|k| k.1).collect();
-        assert_eq!(letters, ["D", "O", "Z", "X"]);
+        assert_eq!(letters, ["D", "Ctrl-I", "O", "Z", "X"]);
         assert_eq!(
             (key_at(0, 15), key_at(0, 17), key_at(0, 18), key_at(0, 20)),
             (Some("D"), Some("O"), Some("Z"), Some("X"))
         );
-        assert_eq!((key_at(0, 16), key_at(0, 19), key_at(0, 21)), (None, None, None));
+        assert_eq!((key_at(0, 16), key_at(0, 19), key_at(0, 21)), (Some("Ctrl-I"), None, None));
+        // Drawn as it is pressed: with Ctrl, not Alt too; and inside the
+        // corner the logo leaves.
+        let mut s = Screen::new(COLS, ROWS, 0);
+        start(&mut s);
+        assert!(Screen::row_text(&s.row(16)[..CORNER_X]).starts_with(" Ctrl-I Quick dial"));
+        assert!(KEYS.iter().all(|k| TEXT_X + 7 + k.2.len() <= CORNER_X));
     }
 }

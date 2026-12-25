@@ -97,7 +97,9 @@ impl App {
             let line = match notice {
                 Some(notice) => format!(" {notice}"),
                 None => {
-                    format!(" Not connected \u{2502} {} Dialing directory  {} Help  {} Exit", hk("D"), hk("Z"), hk("X"))
+                    let quick = crate::hotkeys::QUICK_DIAL;
+                    let (d, z, x) = (hk("D"), hk("Z"), hk("X"));
+                    format!(" Not connected \u{2502} {d} Directory  {quick} Quick dial  {z} Help  {x} Exit")
                 }
             };
             return ui::text(s, 0, 0, cols, &ui::fit_words(&line, cols), fg, bg);

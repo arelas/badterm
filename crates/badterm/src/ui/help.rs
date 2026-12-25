@@ -20,6 +20,7 @@ const LEFT: [Group; 2] = [
         heading: "Calling",
         keys: &[
             ("@-D", "Dialing directory"),
+            ("Ctrl-I", "Quick dial: any address"),
             ("@-N", "Call in a new tab"),
             ("@-T", "Next tab (Shift: back)"),
             ("@-R", "Call again, or redial now"),
@@ -37,7 +38,6 @@ const LEFT: [Group; 2] = [
             ("", "(ZMODEM, Kermit: automatic)"),
             ("@-C", "Capture session to a file"),
             ("@-S", "Save scrollback or screen"),
-            ("@-F", "View ANSI art"),
             ("@-B", "Scrollback (or Shift-PgUp)"),
             ("Drag", "Copy (Shift: as ANSI)"),
             ("@-V", "Paste (or Shift-Ins)"),
@@ -58,6 +58,7 @@ const RIGHT: [Group; 2] = [
             ("@-E", "CP437 or UTF-8"),
             ("@-K", "Reveal (Viewdata)"),
             ("@-M", "Sound and music"),
+            ("@-F", "View ANSI art"),
         ],
     },
     Group {
@@ -68,7 +69,6 @@ const RIGHT: [Group; 2] = [
             ("P / M", "Pin / its own macros"),
             ("/ or F3", "Find"),
             ("S / G", "Sort / one group"),
-            ("Q", "Quick connect"),
             ("I / X", "Import / export"),
             ("O", "Settings"),
         ],

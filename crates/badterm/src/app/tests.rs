@@ -829,6 +829,202 @@ fn the_directory_answers_the_mouse() {
     assert_eq!(s.app.front(), Front::Terminal);
 }
 
+const CTRL: ModifiersState = ModifiersState::CONTROL;
+
+impl Seat {
+    /// Quick dial, and this typed into its box, up to Enter.
+    fn quick_dial(&mut self, address: &str) {
+        self.key(CTRL, ch('i'));
+        assert_eq!((self.app.front(), self.app.takes()), (Front::Dialer, Takes::Text), "the box is up");
+        self.app.type_text(address);
+        self.key(NONE, named(NamedKey::Enter, KeyCode::Enter));
+    }
+
+    /// What the directory's page shows.
+    fn page(&mut self) -> String {
+        let mut page = Screen::new(80, 25, 0);
+        self.app.dialer.draw(&mut page, &self.app.directory);
+        (0..25).map(|y| Screen::row_text(page.row(y)) + "\n").collect()
+    }
+}
+
+/// Another BBS, and its address.
+fn another() -> (TcpListener, String) {
+    let door = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("raw://{}", door.local_addr().unwrap());
+    (door, at)
+}
+
+/// Ctrl-I on the start screen: an address, Enter, and it is called; the
+/// directory is as it was. Esc goes back to the start screen, not to a list.
+#[test]
+fn quick_dial_calls_what_is_typed() {
+    let mut s = Seat::new("quick");
+    s.app.close_tab(0);
+    s.app.directory = Directory::default();
+    s.key(CTRL, ch('i'));
+    s.key(NONE, named(NamedKey::Escape, KeyCode::Escape));
+    assert_eq!(s.app.front(), Front::Idle);
+    // Nothing typed is nothing to call.
+    s.quick_dial("");
+    assert_eq!(s.app.front(), Front::Idle);
+    let (door, at) = another();
+    s.quick_dial(&format!("  {at} "));
+    door.accept().unwrap();
+    s.until(|app| app.in_call());
+    assert_eq!((s.app.front(), s.app.tabs.len()), (Front::Terminal, 1));
+    assert!(s.app.directory.entries.is_empty());
+    // The directory opens on its list, and stays open while it is used.
+    s.key(HOT, ch('d'));
+    s.key(NONE, named(NamedKey::ArrowDown, KeyCode::ArrowDown));
+    assert_eq!(s.app.front(), Front::Dialer);
+    assert!(s.app.dialer.is_listing());
+}
+
+/// The start screen's own line for it is there to be clicked, with the art
+/// and without.
+#[test]
+fn quick_dial_is_on_the_start_screen() {
+    let mut s = Seat::new("quickidle");
+    s.app.close_tab(0);
+    ui::metal::set_art(ui::metal::Art::Alive);
+    s.click(MouseButton::Left, (3, 16));
+    assert!(s.page().contains("Quick Dial"));
+    s.click(MouseButton::Right, (3, 16));
+    assert_eq!(s.app.front(), Front::Idle);
+}
+
+/// In a call the box asks for no more than it must: the BBS hears nothing of
+/// it, Esc goes back to the call, and Tab is still Tab.
+#[test]
+fn quick_dial_in_a_call() {
+    let mut s = Seat::new("quickcall");
+    s.key(CTRL, ch('i'));
+    // (Held a moment too long, it is still one box.)
+    s.key(CTRL, ch('i'));
+    s.key(NONE, named(NamedKey::Escape, KeyCode::Escape));
+    assert_eq!(s.app.front(), Front::Terminal);
+    s.key(NONE, named(NamedKey::Tab, KeyCode::Tab));
+    s.key(CTRL, ch('h'));
+    assert_eq!(s.heard(), b"\t\x08");
+    // The call that is on is not dropped unasked; no is back to it.
+    let (door, at) = another();
+    s.quick_dial(&at);
+    assert!(s.page().contains("still connected"));
+    s.key(NONE, ch('n'));
+    assert_eq!((s.app.front(), s.app.tabs.len()), (Front::Terminal, 1));
+    s.quick_dial(&at);
+    s.key(NONE, ch('t'));
+    door.accept().unwrap();
+    s.until(|app| app.in_call());
+    assert_eq!((s.app.front(), s.app.tabs.len()), (Front::Terminal, 2));
+    assert_eq!(s.heard(), b"");
+}
+
+/// An address that is none stays in the box, which says so, and is put right
+/// there.
+#[test]
+fn quick_dial_keeps_a_wrong_address() {
+    let mut s = Seat::new("quickwrong");
+    s.app.close_tab(0);
+    let (door, at) = another();
+    let wrong = at.replace("raw://", "raw//");
+    s.quick_dial(&wrong);
+    let page = s.page();
+    assert!(page.contains("Not an address to call") && page.matches(&wrong).count() == 2, "{page}");
+    s.key(NONE, named(NamedKey::Home, KeyCode::Home));
+    (0..3).for_each(|_| s.key(NONE, named(NamedKey::ArrowRight, KeyCode::ArrowRight)));
+    s.app.type_text(":");
+    assert!(!s.page().contains("Not an address"));
+    s.key(NONE, named(NamedKey::Enter, KeyCode::Enter));
+    door.accept().unwrap();
+    assert_eq!(s.app.tabs.len(), 1);
+}
+
+/// A game that asked for the keys themselves has Ctrl held to fire, and I to
+/// steer with.
+#[test]
+fn quick_dial_is_not_in_a_games_way() {
+    for (on, off) in [("\x1b[=1h", "\x1b[=1l"), ("\x1b[>1u", "\x1b[<u")] {
+        let mut s = Seat::new(if on.ends_with('h') { "quickgame" } else { "quickkitty" });
+        s.says(on);
+        s.heard();
+        s.key(CTRL, ch('i'));
+        assert_eq!(s.app.front(), Front::Terminal, "{on:?}");
+        assert!(!s.heard().is_empty(), "{on:?}");
+        s.says(off);
+        s.key(CTRL, ch('i'));
+        assert_eq!(s.app.front(), Front::Dialer, "{off:?}");
+    }
+}
+
+/// Alt-D in the box is the directory; and an entry being written there is
+/// neither lost to quick dial, nor typed over by it.
+#[test]
+fn quick_dial_and_the_directory() {
+    let mut s = Seat::new("quickdir");
+    s.key(CTRL, ch('i'));
+    s.key(HOT, ch('d'));
+    assert!(s.app.front() == Front::Dialer && s.app.dialer.is_listing());
+    // From the list, Esc is back to the list.
+    s.key(CTRL, ch('i'));
+    s.key(NONE, named(NamedKey::Escape, KeyCode::Escape));
+    assert!(s.app.front() == Front::Dialer && s.app.dialer.is_listing());
+    s.key(NONE, ch('a'));
+    s.app.type_text("Half a name");
+    s.key(CTRL, ch('i'));
+    assert!(s.page().contains("Half a name") && !s.page().contains("Quick Dial"));
+    // Behind a call it waits, and is there again after.
+    s.key(HOT, ch('d'));
+    assert_eq!(s.app.front(), Front::Terminal);
+    s.key(CTRL, ch('i'));
+    assert!(s.page().contains("Quick Dial"));
+    s.key(NONE, named(NamedKey::Escape, KeyCode::Escape));
+    assert_eq!(s.app.front(), Front::Terminal);
+    s.key(HOT, ch('d'));
+    assert!(s.page().contains("Half a name"));
+}
+
+/// The BBS starts a file while an address is being typed: the file has the
+/// screen, and the directory is itself again after.
+#[test]
+fn quick_dial_gives_way_to_a_file() {
+    let mut s = Seat::new("quickfile");
+    s.key(CTRL, ch('i'));
+    s.app.type_text("half.an.addr");
+    s.file_coming();
+    s.app.session_events(0);
+    assert_eq!(s.app.front(), Front::Transfer);
+    s.key(HOT, ch('d'));
+    assert!(s.app.front() == Front::Dialer && s.app.dialer.is_listing());
+    s.key(NONE, named(NamedKey::ArrowDown, KeyCode::ArrowDown));
+    assert_eq!(s.app.front(), Front::Dialer);
+}
+
+/// An address the directory has is that entry's call, settings, login and
+/// all; one that names another account is that account's.
+#[test]
+fn quick_dial_knows_the_directory() {
+    let mut s = Seat::new("quickknown");
+    s.app.close_tab(0);
+    let (_door, at) = another();
+    let mut e = Entry::from_address(&at).unwrap();
+    (e.name, e.username, e.password, e.ice) = ("Home".into(), "me".into(), "mine".into(), Some(true));
+    s.app.directory = Directory::default();
+    s.app.directory.merge(vec![e], true);
+    s.quick_dial(&at);
+    let e = &s.app.tabs[0].session.entry;
+    assert_eq!((e.name.as_str(), e.username.as_str(), s.app.tabs[0].index), ("Home", "me", Some(0)));
+    s.app.close_tab(0);
+    s.quick_dial(&at.replace("raw://", "raw://ME@"));
+    assert_eq!(s.app.tabs[0].index, Some(0));
+    s.app.close_tab(0);
+    s.quick_dial(&at.replace("raw://", "raw://guest@"));
+    let e = &s.app.tabs[0].session.entry;
+    assert_eq!((e.username.as_str(), e.password.as_str(), s.app.tabs[0].index), ("guest", "", None));
+    assert_eq!(e.ice, Some(true), "shown as that BBS is");
+}
+
 /// Without a keychain, the SSH login's "remember" says the password goes
 /// into the directory file before the first one is remembered, not after.
 #[test]

@@ -42,6 +42,11 @@ pub const ALL: [(&str, &str); 25] = [
     ("Z", "Help"),
 ];
 
+/// The one key of BadTerm's with Ctrl: quick dial, the box for an address to
+/// call at once. To a BBS Ctrl-I is Tab, and the Tab key still sends that.
+/// (No action of [`ALL`]: those are on Alt, where I is iCE colors.)
+pub const QUICK_DIAL: &str = "Ctrl-I";
+
 /// A Mac's own keys: the letters, and what they do there. (H and Q are the
 /// menu's, and never get here.)
 const OF_A_MAC: [&str; 5] = ["C", "H", "M", "Q", "W"];
@@ -126,6 +131,9 @@ pub fn key(usual: &str) -> String {
 
 /// How to press it: "Alt-D", or on macOS "Cmd-D" and "Shift-Cmd-C".
 pub fn label(usual: &str) -> String {
+    if usual == QUICK_DIAL {
+        return QUICK_DIAL.to_string();
+    }
     label_of(&key(usual))
 }
 

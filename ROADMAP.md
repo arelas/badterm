@@ -32,7 +32,7 @@ The next things to do, in order.
 - [x] CP437 and UTF-8 encodings
 - [x] Scrollback buffer, including screens cleared by the BBS
 - [x] Session capture to file
-- [x] Dialing directory: add/edit/delete, quick connect, call stats, pinned
+- [x] Dialing directory: add/edit/delete, quick dial, call stats, pinned
       entries, starts with The Vortex BBS
 - [x] Directory import/export: SyncTERM `.lst`, CSV, JSON, TOML
 - [x] Clipboard paste, fullscreen, drag-and-drop import

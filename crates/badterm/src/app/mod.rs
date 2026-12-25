@@ -365,6 +365,9 @@ pub struct App {
     last_id: u64,
     /// The dialer was opened with Alt-N: what is dialed goes in a new tab.
     new_tab_dial: bool,
+    /// The dialer was opened with Ctrl-I, for one address: Esc goes back to
+    /// what was on screen, not to the list.
+    quick_only: bool,
     mods: ModifiersState,
     /// A character being typed by its number (Alt and the keypad).
     alt_code: AltCode,
@@ -500,6 +503,7 @@ impl App {
             active: 0,
             last_id: 0,
             new_tab_dial: false,
+            quick_only: false,
             mods: ModifiersState::empty(),
             alt_code: AltCode::default(),
             held_before: Default::default(),
@@ -673,8 +677,19 @@ impl App {
         }
     }
 
-    /// The new tab's BBS is chosen, or no longer being chosen.
+    /// The call on screen is what matters now: the directory goes, with what
+    /// it was opened for.
+    fn close_dialer(&mut self) {
+        self.dialer_open = false;
+        self.end_new_tab_dial();
+    }
+
+    /// The new tab's BBS (or quick dial's) is chosen, or no longer being
+    /// chosen.
     fn end_new_tab_dial(&mut self) {
+        if std::mem::take(&mut self.quick_only) {
+            self.dialer.end_quick_dial();
+        }
         if std::mem::take(&mut self.new_tab_dial) {
             self.withdraw(NEW_TAB_NOTICE);
         }
@@ -1341,7 +1356,13 @@ fn window_system(window: &Window) -> &'static str {
 }
 
 /// The keys the idle screen names without the art, and the row they are on.
-const IDLE_KEYS: [(&str, &str); 4] = [("D", "Dialing directory"), ("O", "Settings"), ("Z", "Help"), ("X", "Exit")];
+const IDLE_KEYS: [(&str, &str); 5] = [
+    ("D", "Dialing directory"),
+    (crate::hotkeys::QUICK_DIAL, "Quick dial"),
+    ("O", "Settings"),
+    ("Z", "Help"),
+    ("X", "Exit"),
+];
 const IDLE_KEYS_ROW: usize = 5;
 
 /// The screen shown with no session and the dialer closed: the logo, and the

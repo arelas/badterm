@@ -152,12 +152,14 @@ impl App {
         self.front_key(key, mods);
     }
 
-    /// Copy and paste as other programs' windows have them: Ctrl-Shift-C and
-    /// V (Ctrl alone is the BBS's); in a text field, Ctrl-V and Shift-Ins.
+    /// Quick dial, and copy and paste as other programs' windows have them:
+    /// Ctrl-Shift-C and V (Ctrl alone is the BBS's, but for quick dial's I);
+    /// in a text field, Ctrl-V and Shift-Ins.
     fn edit_key(&mut self, code: KeyCode, mods: Mods) -> bool {
         let field = self.takes() != Takes::Nothing;
         let only = |ctrl, shift| (mods.ctrl, mods.shift, mods.alt, mods.logo) == (ctrl, shift, false, false);
         match code {
+            KeyCode::KeyI if only(true, false) => return self.quick_dial(),
             KeyCode::KeyC if only(true, true) && OS != Os::Mac => self.copy_again(),
             KeyCode::KeyV if only(true, true) && OS != Os::Mac || only(true, false) && field => {
                 self.paste(Which::Clipboard);
@@ -165,6 +167,32 @@ impl App {
             KeyCode::Insert if only(false, true) && field => self.paste(Which::Clipboard),
             _ => return false,
         }
+        true
+    }
+
+    /// Quick dial (Ctrl-I): the box for an address to call at once, from the
+    /// start screen, the directory or a call. False if the key is somebody
+    /// else's: a box of BadTerm's that is being typed in, or a BBS (a game,
+    /// mostly) that asked to hear of the keys themselves, where Ctrl is held
+    /// to fire and I steers.
+    pub(super) fn quick_dial(&mut self) -> bool {
+        let front = self.front();
+        let over = matches!(
+            front,
+            Front::Idle | Front::Terminal | Front::Failure | Front::Transfer | Front::Help | Front::Dialer
+        );
+        let theirs = |t: &Tab| t.session.term.keys.on() || t.session.term.keys.kitty() != 0;
+        if !over || self.typing() && self.tab().is_some_and(theirs) {
+            return false;
+        }
+        if self.dialer_open && !self.dialer.can_quick_dial() {
+            return front == Front::Dialer;
+        }
+        self.help_open = false;
+        self.quick_only |= !self.dialer_open;
+        self.dialer_open = true;
+        self.pending_dial = None;
+        self.dialer.quick_dial();
         true
     }
 
@@ -351,6 +379,10 @@ impl App {
         self.dialer.font_files = font_files(&self.paths.fonts);
         let action = self.dialer.handle_key(key, mods, &mut self.directory);
         self.dialer_action(action);
+        // Quick dial from outside the directory goes back there.
+        if self.quick_only && self.dialer_open && self.dialer.is_listing() {
+            self.dialer_action(Action::Close);
+        }
     }
 
     pub(super) fn dialer_action(&mut self, action: Action) {
@@ -360,7 +392,7 @@ impl App {
                 let e = self.directory.entries[i].clone();
                 self.dial(e, Some(i));
             }
-            Action::QuickConnect(e) => self.dial(*e, None),
+            Action::QuickDial(e) => self.dial_address(*e),
             Action::Changed => self.save_directory(),
             Action::HangUpAndDial => {
                 if let Some((e, i)) = self.pending_dial.take() {
@@ -384,6 +416,10 @@ impl App {
 
     /// Do what the hotkey usually on this letter does.
     pub(super) fn hotkey_usually(&mut self, usual: &str) {
+        if usual == crate::hotkeys::QUICK_DIAL {
+            self.quick_dial();
+            self.request_redraw();
+        }
         if let Some(code) = crate::hotkeys::code(usual) {
             self.action(code);
             self.request_redraw();
@@ -505,7 +541,8 @@ impl App {
             // The dialing directory, from anywhere; the session (if any)
             // stays connected behind it.
             KeyCode::KeyD => {
-                self.dialer_open = !self.dialer_open;
+                // (From quick dial's box, the list behind it.)
+                self.dialer_open = !self.dialer_open || self.quick_only;
                 self.pending_dial = None;
                 self.end_new_tab_dial();
                 self.settings_open = false;

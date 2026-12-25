@@ -1,4 +1,4 @@
-//! The dialing directory screen: list, add/edit form, quick connect, and
+//! The dialing directory screen: list, add/edit form, quick dial, and
 //! import/export. Files and folders are browsed for (see [`super::files`]):
 //! I and X, and F2 on an entry's script, key, capture and folder fields.
 
@@ -35,8 +35,8 @@ pub enum Action {
     None,
     /// Connect to the directory entry at this index.
     Connect(usize),
-    /// Connect to an address that is not (yet) in the directory.
-    QuickConnect(Box<Entry>),
+    /// Connect to an address that was typed.
+    QuickDial(Box<Entry>),
     /// The directory changed and should be saved.
     Changed,
     /// The user confirmed hanging up the current call to dial the one chosen.
@@ -331,7 +331,7 @@ impl Form {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PromptKind {
-    QuickConnect,
+    QuickDial,
     Import,
     Export,
 }
@@ -339,7 +339,8 @@ enum PromptKind {
 enum Mode {
     List,
     Edit(Box<Form>),
-    Prompt(PromptKind, TextField),
+    /// A line to type, and what was wrong with it at the last Enter.
+    Prompt(PromptKind, TextField, Option<String>),
     /// Choosing a file to import, or where to export.
     Pick(PromptKind, Box<FilePicker>),
     /// Removing the entry with this id (or, from a group's list, the group).
@@ -379,6 +380,8 @@ pub struct DialerUi {
     /// The settings' macros, shown where an entry has none of its own.
     pub global_macros: Vec<String>,
     mode: Mode,
+    /// What quick dial came in front of: an entry half filled in, say.
+    under: Option<Mode>,
     /// The line about a newer version, if there is one, and whether U does
     /// something about it.
     pub news: Option<(String, bool)>,
@@ -401,6 +404,7 @@ impl DialerUi {
             font_files: Vec::new(),
             global_macros: Vec::new(),
             mode: Mode::List,
+            under: None,
             news: None,
             scripts_dir: files_dir.clone(),
             files_dir,
@@ -425,6 +429,30 @@ impl DialerUi {
         self.mode = Mode::ConfirmHangUp(msg, room);
     }
 
+    /// Quick dial (Ctrl-I, or Q in the list): the box for an address. What
+    /// was being done here meanwhile waits under it.
+    pub fn quick_dial(&mut self) {
+        let was = std::mem::replace(&mut self.mode, Mode::Prompt(PromptKind::QuickDial, TextField::new("", 200), None));
+        if !matches!(was, Mode::List | Mode::Message(_) | Mode::Prompt(..) | Mode::ConfirmHangUp(..)) {
+            self.under = Some(was);
+        }
+    }
+
+    /// Quick dial is over: back to what it came in front of.
+    pub fn end_quick_dial(&mut self) {
+        self.mode = self.under.take().unwrap_or(Mode::List);
+    }
+
+    /// Whether the list has the keys, and no box is in front of it.
+    pub fn is_listing(&self) -> bool {
+        matches!(self.mode, Mode::List)
+    }
+
+    /// Whether quick dial can come up here: not over a form or a question.
+    pub fn can_quick_dial(&self) -> bool {
+        matches!(self.mode, Mode::List | Mode::Message(_))
+    }
+
     pub fn status_help(&self) -> &'static str {
         match self.mode {
             Mode::List if self.finding => "Type to find  \u{2191}\u{2193} Select  Enter Dial  Esc Clear",
@@ -434,6 +462,7 @@ impl DialerUi {
                 "Enter Save  Esc Cancel  Tab/\u{2191}\u{2193} Field  F2 Browse"
             }
             Mode::Edit(_) => "Enter Save  Esc Cancel  Tab/\u{2191}\u{2193} Field  Space/\u{2190}\u{2192} Change option",
+            Mode::Prompt(PromptKind::QuickDial, ..) => "Enter Dial  Esc Cancel",
             Mode::Prompt(..) => "Enter OK  Esc Cancel",
             Mode::Pick(..) => "Enter Choose  Bksp Up  Esc Cancel",
             Mode::ConfirmDelete(_) if self.group.is_some() => "Y Remove  G The whole group  N Keep",
@@ -519,9 +548,7 @@ impl DialerUi {
                 Key::Delete | Key::Char('d') | Key::Char('D') if any => {
                     self.mode = Mode::ConfirmDelete(dir.entries[i].id.clone())
                 }
-                Key::Char('q') | Key::Char('Q') => {
-                    self.mode = Mode::Prompt(PromptKind::QuickConnect, TextField::new("", 200));
-                }
+                Key::Char('q') | Key::Char('Q') => self.quick_dial(),
                 Key::Char('i') | Key::Char('I') => {
                     // SyncTERM's own list heads it, wherever SyncTERM keeps it.
                     let places = directories::BaseDirs::new()
@@ -797,10 +824,15 @@ impl DialerUi {
                     _ => self.export(&path, false, dir),
                 }
             }
-            Mode::Prompt(kind, field) => match key {
+            Mode::Prompt(kind, field, wrong) => match key {
                 Key::Escape => self.mode = Mode::List,
                 Key::Enter => {
                     let (kind, value) = (*kind, field.value.trim().to_string());
+                    // One that can't be called stays, to be put right.
+                    if kind == PromptKind::QuickDial && !value.is_empty() && Entry::from_address(&value).is_none() {
+                        *wrong = Some(format!("Not an address to call: {value}"));
+                        return Action::None;
+                    }
                     self.mode = Mode::List;
                     if value.is_empty() {
                         return Action::None;
@@ -808,7 +840,9 @@ impl DialerUi {
                     return self.run_prompt(kind, &value, dir);
                 }
                 _ => {
-                    field.handle_key(key, mods);
+                    if field.handle_key(key, mods) {
+                        *wrong = None;
+                    }
                 }
             },
             Mode::ConfirmDelete(id) => {
@@ -1051,13 +1085,9 @@ impl DialerUi {
 
     fn run_prompt(&mut self, kind: PromptKind, value: &str, dir: &mut Directory) -> Action {
         match kind {
-            PromptKind::QuickConnect => match Entry::from_address(value) {
-                Some(e) => Action::QuickConnect(Box::new(e)),
-                None => {
-                    self.show_message(format!("Not a valid address: {value}"));
-                    Action::None
-                }
-            },
+            PromptKind::QuickDial => {
+                Entry::from_address(value).map_or(Action::None, |e| Action::QuickDial(Box::new(e)))
+            }
             PromptKind::Import => self.import(&expand_home(value), dir),
             PromptKind::Export => {
                 self.mode = Mode::ConfirmPasswords(expand_home(value));
@@ -1132,7 +1162,7 @@ impl DialerUi {
                 2,
                 list_top + 1,
                 COLS - 4,
-                "No entries yet. Press Ins to add a BBS, Q to quick-connect,",
+                "No entries yet. Press Ins to add a BBS, Q to dial an address,",
                 list_fg,
                 list_bg,
             );
@@ -1208,8 +1238,7 @@ impl DialerUi {
                 cursor = Some(pos);
             }
         } else {
-            let keys =
-                format!("S Sort ({})  G Group  Q Quick connect  I Import  X Export  O Settings", dir.sort.name());
+            let keys = format!("S Sort ({})  G Group  Q Quick dial  I Import  X Export  O Settings", dir.sort.name());
             key_line(s, 1, 24, COLS - 2, &keys, t.help_key, t.help);
         }
 
@@ -1253,10 +1282,10 @@ impl DialerUi {
                 };
                 picker.window(s, title, note, enter)
             }
-            Mode::Prompt(kind, field) => {
+            Mode::Prompt(kind, field, wrong) => {
                 let (title, hint) = match kind {
-                    PromptKind::QuickConnect => {
-                        ("Quick Connect", "host, host:port, telnet://host:port or raw://host:port")
+                    PromptKind::QuickDial => {
+                        ("Quick Dial", "host, host:port, or ssh://, telnets://, rlogin://, raw://host")
                     }
                     PromptKind::Import => {
                         ("Import Directory", "SyncTERM .lst, NetRunner .phn, Qodem fonebook.txt, .csv, .xml...")
@@ -1265,7 +1294,8 @@ impl DialerUi {
                 };
                 let (x, y, w) = (6, 9, 68);
                 frame(s, x, y, w, 6, title, t.window.fg(), t.window.bg());
-                label(s, x + 2, y + 1, hint, t.window_text.fg(), t.window_text.bg());
+                let hint = wrong.as_deref().map_or(hint.to_string(), |wrong| truncate(wrong, w - 4));
+                label(s, x + 2, y + 1, &hint, t.window_text.fg(), t.window_text.bg());
                 Some(field.draw(s, x + 2, y + 3, w - 4, false, t.input.fg(), t.input.bg()))
             }
             Mode::ConfirmDelete(id) => {

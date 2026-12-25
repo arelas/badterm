@@ -70,8 +70,7 @@ impl App {
         if replace.is_none() && self.tabs.len() >= tabs::MAX_TABS {
             return self.notify(format!("{} calls are open, the most there can be: hang one up first", tabs::MAX_TABS));
         }
-        self.dialer_open = false;
-        self.end_new_tab_dial();
+        self.close_dialer();
         let tab = self.start_call(entry, index);
         let t = match replace {
             Some(t) => {
@@ -153,12 +152,25 @@ impl App {
         self.notify(format!("{name} {what}: tab {} ({} switches)", t + 1, crate::hotkeys::label("T")));
     }
 
-    /// Dial an address from the command line or a link, with the directory's
-    /// settings for that system if it has an entry for it.
+    /// Dial an address that was typed (quick dial, the command line) or in a
+    /// link, with the directory's settings for that system if it has an entry
+    /// for it. Where the address names an account the directory has none for,
+    /// it is that one's call, not the entry's.
     pub(super) fn dial_address(&mut self, e: Entry) {
         let id = e.system_id();
-        let index = self.directory.entries.iter().position(|x| x.system_id() == id);
-        let e = index.map_or(e, |i| self.directory.entries[i].clone());
+        let named = !e.username.is_empty();
+        let at = |own: bool| {
+            let of = |x: &Entry| x.system_id() == id && (!own || x.username.eq_ignore_ascii_case(&e.username));
+            self.directory.entries.iter().position(of)
+        };
+        let index = at(named);
+        let e = match index.or_else(|| at(false)).map(|i| self.directory.entries[i].clone()) {
+            None => e,
+            Some(entry) if index.is_some() => entry,
+            Some(entry) => {
+                Entry { id: String::new(), name: e.name, username: e.username, password: e.password, ..entry }
+            }
+        };
         // Where the hang-up question shows, if one is needed.
         self.dialer_open = true;
         self.dial(e, index);
@@ -365,7 +377,7 @@ impl App {
                     tab.login = Some(LoginPrompt::rip_question(&q, &tab.session.entry.name));
                     tab.scroll = 0;
                     if on_screen {
-                        self.dialer_open = false;
+                        self.close_dialer();
                     }
                     self.call_for(t, "asks a question");
                 }
@@ -420,7 +432,7 @@ impl App {
                     tab.login = Some(LoginPrompt::new(p, keep, keychain));
                     tab.scroll = 0;
                     if on_screen {
-                        self.dialer_open = false;
+                        self.close_dialer();
                     }
                     self.call_for(t, "asks you to log in");
                     self.attention();
@@ -431,7 +443,7 @@ impl App {
                     self.tabs[t].scroll = 0;
                     self.open_upload(t, true);
                     if on_screen {
-                        self.dialer_open = false;
+                        self.close_dialer();
                     }
                     self.call_for(t, "is waiting for an upload");
                     self.attention();
@@ -442,7 +454,7 @@ impl App {
                 }
                 SessionEvent::TransferStarted => {
                     if on_screen {
-                        self.dialer_open = false;
+                        self.close_dialer();
                     }
                     let tab = &mut self.tabs[t];
                     tab.scroll = 0;

@@ -3,6 +3,19 @@
 What changed in each release, for the people who use BadTerm. The newest is
 first. Each release's section is also its release notes.
 
+## 1.2.9
+
+- **Quick dial: Ctrl-I calls any address at once.** On the start screen or in
+  the middle of a call, press `Ctrl-I`, type an address and press `Enter`: no
+  entry in the dialing directory is needed. `Esc` goes back to where you were.
+  It takes what the directory's `Q` (Quick connect) took, and that is the same
+  box now: a host, `host:port`, `ssh://guest@bbs.example.org`. The `Tab` key
+  still sends a Tab, and a game that asks for held keys keeps its `Ctrl-I`.
+- A mistyped address stays in the box to be put right. It was thrown away.
+- An address the directory has is called with that entry's settings and
+  login. One that names another account (`ssh://guest@...`) is called as that
+  account: from a link or the command line, the entry's was used instead.
+
 ## 1.2.8
 
 (There is no 1.2.7: it was not released.)

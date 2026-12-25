@@ -223,7 +223,7 @@ fonts and colors of a host terminal.
   cells if their height differs.
 - **Save the scrollback** (`Alt-S`) as an `.ans` file for ANSI viewers and
   editors, or as plain `.txt`, or save the screen as a `.png`
-- **Dialing directory** with add/edit/delete, quick connect, call counts,
+- **Dialing directory** with add/edit/delete, quick dial, call counts,
   last-called dates, pinned favorites, search (`/`), sorting by name,
   last called or number of calls (`S`), and groups (`G` shows one at a
   time). Each entry can have its own download and upload folders, and
@@ -384,6 +384,12 @@ are connected, the call stays up behind it, and dialing another BBS asks
 whether to call it in a new tab (`T`) or hang up and dial it (`Y`); see
 [Tabs](#tabs). `Alt-N` opens it to call straight into a new tab.
 
+To call a BBS that is not in it, press `Ctrl-I`, on the start screen or in the
+middle of a call: type its address and press `Enter`, and `Esc` goes back to
+where you were. The address can be a host, `host:port`, or a link with the
+protocol and a user name in it, such as `ssh://guest@bbs.example.org`; one the
+directory has is called with that entry's settings and login.
+
 | Key | Action |
 | --- | --- |
 | `Enter` | Dial the selected entry |
@@ -395,7 +401,7 @@ whether to call it in a new tab (`T`) or hang up and dial it (`Y`); see
 | `S` | Sort by name, last called, or number of calls |
 | `G` | Show one group of entries, then the next, then all |
 | `M` | The entry's own keyboard macros |
-| `Q` | Quick connect to an address |
+| `Q`, `Ctrl-I` | Quick dial: call an address that is typed (`Ctrl-I` does it from anywhere) |
 | `I` / `X` | Import / export a directory file |
 | `O` | Settings |
 | any other letter, or a digit | Jump to the next entry starting with it (to find a name that starts with one of the letters above, use `/`) |
@@ -423,7 +429,10 @@ hanging them all up.
 ### Hotkeys
 
 Every client command is on `Alt` (on macOS, `Cmd`, since Option types
-characters there). Every `Ctrl` key, `Ctrl-D` included, always goes to the BBS.
+characters there). Every `Ctrl` key, `Ctrl-D` included, goes to the BBS, but
+for one: `Ctrl-I` is quick dial, on a Mac too. To a BBS that key is Tab, and
+the `Tab` key still sends it. A game that asks for the keys themselves, to have
+them held down, gets `Ctrl-I` as well.
 A hotkey is the letter on your own keyboard: `Alt-Z` is the key marked Z on a
 German one too. `Ctrl-Alt` is no hotkey, as on Windows it is `AltGr`, which
 types characters. Hold `Alt` and type a number on the keypad for a character
@@ -458,6 +467,7 @@ as `Option-E` then `E` for `é`. A held key repeats.
 | Key | Action |
 | --- | --- |
 | `Alt-D` | Open or close the dialing directory |
+| `Ctrl-I` | Quick dial: type an address and call it at once (on a Mac also `Ctrl-I`, not `Cmd`) |
 | `Alt-N` | Call a BBS in a new tab (opens the dialing directory; the calls open stay connected) |
 | `Alt-T` | Show the next tab (`Shift-Alt-T`: the one before) |
 | `Alt-H` | Hang up (or clear a finished call from the screen), closing its tab |
