@@ -10,13 +10,26 @@
 //! the installer runs once BadTerm has closed, and starts it again.
 
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use badterm_core::update;
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
+
+/// The longest a program the install runs (hdiutil, codesign, tar...) is
+/// waited for. Each takes seconds.
+const LIMIT: Duration = Duration::from_secs(120);
+/// The package manager waits for a password too.
+const PASSWORD_LIMIT: Duration = Duration::from_secs(600);
+/// An install still going this long after it began is stuck, whatever
+/// stopped it: the line says so, and what to do. Well past the most the
+/// limits allow (a Mac's seven programs, two minutes each).
+const STUCK: Duration = Duration::from_secs(1200);
 
 /// How this BadTerm was installed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,7 +65,11 @@ pub enum State {
     Available,
     /// So many percent of it are here.
     Getting(u8),
-    Installing,
+    /// Putting it in place: `what` it is doing now, and `since` when.
+    Installing {
+        what: &'static str,
+        since: Instant,
+    },
     Ready(Next),
     Failed(String),
 }
@@ -120,8 +137,15 @@ impl Install {
                 tell(State::Getting(percent));
             }
         })?;
-        tell(State::Installing);
-        let next = self.put(&file, dir, version)?;
+        // Each step is said, and logged with how long it has been.
+        let since = Instant::now();
+        let step = |what: &'static str| {
+            log::info!("updating to {version}: {what} ({:.1} s)", since.elapsed().as_secs_f64());
+            tell(State::Installing { what, since });
+        };
+        step("starting");
+        let next = self.put(&file, dir, version, &step)?;
+        log::info!("updating to {version}: done ({:.1} s)", since.elapsed().as_secs_f64());
         // The installer is still needed.
         if matches!(next, Next::Start(_)) {
             let _ = std::fs::remove_dir_all(dir);
@@ -129,13 +153,15 @@ impl Install {
         Ok(next)
     }
 
-    /// Put the package `file` in place; `dir` is there to work in.
-    fn put(&self, file: &Path, dir: &Path, version: &str) -> Result<Next> {
+    /// Put the package `file` in place; `dir` is there to work in, and
+    /// `step` hears what it is doing.
+    fn put(&self, file: &Path, dir: &Path, version: &str, step: &dyn Fn(&'static str)) -> Result<Next> {
         // A new one tried first where a program can need more of the
         // system than the one before (a newer glibc).
         let trial = cfg!(target_os = "linux").then_some(version);
         match self {
             Install::AppImage(old) => {
+                step("putting it in place");
                 swap_file(file, old, trial)?;
                 Ok(Next::Start(vec![path(old)]))
             }
@@ -143,13 +169,18 @@ impl Install {
                 // Both have the program in a folder of the package's name;
                 // Windows has had a tar that reads zips since 2018.
                 let tar = if cfg!(windows) { system32("tar.exe") } else { "tar".into() };
+                step("unpacking it");
                 run(Command::new(tar).arg("-xf").arg(file).arg("-C").arg(dir))?;
                 let name = if cfg!(windows) { "badterm.exe" } else { "badterm" };
                 let new = std::fs::read_dir(dir)?
                     .filter_map(|e| Some(e.ok()?.path().join(name)))
                     .find(|p| p.is_file())
                     .ok_or_else(|| anyhow!("no {name} in the package"))?;
+                if cfg!(windows) {
+                    step("checking its signature");
+                }
                 same_signer(&new, old)?;
+                step("putting it in place");
                 swap_file(&new, old, trial)?;
                 Ok(Next::Start(vec![path(old)]))
             }
@@ -163,8 +194,8 @@ impl Install {
                     ],
                 };
                 let tool = tools.iter().find(|t| on_path(t[0])).ok_or_else(|| anyhow!("no package manager found"))?;
-                let out = Command::new("pkexec").args(*tool).arg(file).stdin(Stdio::null()).output();
-                let out = out.context("asking for permission (pkexec)")?;
+                step("asking for permission");
+                let out = output(Command::new("pkexec").args(*tool).arg(file), PASSWORD_LIMIT)?;
                 match out.status.code() {
                     Some(0) => Ok(Next::Start(vec!["/usr/bin/badterm".into()])),
                     Some(126 | 127) => bail!("no permission was given"),
@@ -172,13 +203,14 @@ impl Install {
                 }
             }
             Install::Setup { all_users } => {
+                step("checking its signature");
                 same_signer(file, &std::env::current_exe()?)?;
                 let who = if *all_users { "/ALLUSERS" } else { "/CURRENTUSER" };
                 let quiet = ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", who, "/RELAUNCH=1"];
                 Ok(Next::Install(std::iter::once(path(file)).chain(quiet.map(String::from)).collect()))
             }
             Install::App(old) => {
-                swap_app(file, old, dir)?;
+                swap_app(file, old, dir, step)?;
                 Ok(Next::Start(vec!["/usr/bin/open".into(), "-n".into(), path(old)]))
             }
         }
@@ -383,21 +415,43 @@ fn swap(new: &Path, old: &Path) -> Result<()> {
 }
 
 /// Put the BadTerm.app from a disk image where `old` is.
-fn swap_app(image: &Path, old: &Path, dir: &Path) -> Result<()> {
+fn swap_app(image: &Path, old: &Path, dir: &Path, step: &dyn Fn(&'static str)) -> Result<()> {
     let mount = dir.join("image");
     std::fs::create_dir_all(&mount)?;
-    run(Command::new("/usr/bin/hdiutil")
-        .args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-quiet", "-mountpoint"])
-        .arg(&mount)
-        .arg(image))?;
     let part = beside(old, "new");
     let _ = std::fs::remove_dir_all(&part);
-    let copied = same_signer(&mount.join("BadTerm.app"), old)
-        .and_then(|_| run(Command::new("/usr/bin/ditto").arg(mount.join("BadTerm.app")).arg(&part)))
-        // What was copied, not only what it was copied from.
-        .and_then(|_| same_signer(&part, old));
-    let _ = run(Command::new("/usr/bin/hdiutil").args(["detach", "-force", "-quiet"]).arg(&mount));
-    let swapped = copied.and_then(|_| swap(&part, old));
+    let detach = || run(Command::new("/usr/bin/hdiutil").args(["detach", "-force", "-quiet"]).arg(&mount));
+    // A try before stopped while it was opening can have left it open.
+    if mount.join("BadTerm.app").exists() {
+        let _ = detach();
+    }
+    step("opening its disk image");
+    let copied = run(Command::new("/usr/bin/hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-quiet", "-mountpoint"])
+        .arg(&mount)
+        .arg(image))
+    .and_then(|_| {
+        step("checking its signature");
+        same_signer(&mount.join("BadTerm.app"), old)
+    })
+    .and_then(|_| {
+        step("copying it");
+        run(Command::new("/usr/bin/ditto").arg(mount.join("BadTerm.app")).arg(&part))
+    })
+    // What was copied, not only what it was copied from.
+    .and_then(|_| {
+        step("checking the copy");
+        same_signer(&part, old)
+    });
+    // Put away even when it was not all there in time.
+    step("putting its disk image away");
+    if let Err(e) = detach() {
+        log::warn!("putting the disk image away: {e:#}");
+    }
+    let swapped = copied.and_then(|_| {
+        step("putting it in place");
+        swap(&part, old)
+    });
     if swapped.is_err() {
         let _ = std::fs::remove_dir_all(&part);
     }
@@ -412,16 +466,17 @@ fn same_signer(new: &Path, old: &Path) -> Result<()> {
         $n = Get-AuthenticodeSignature -LiteralPath $env:BADTERM_NEW; \
         if ($o.Status -eq 'Valid' -and \
             ($n.Status -ne 'Valid' -or $n.SignerCertificate.Subject -ne $o.SignerCertificate.Subject)) { exit 3 }";
-    let out = hidden(&mut Command::new(system32("WindowsPowerShell\\v1.0\\powershell.exe")))
-        .args(["-NoProfile", "-NonInteractive", "-Command", CHECK])
-        .env("BADTERM_OLD", old)
-        .env("BADTERM_NEW", new)
-        // Another PowerShell's modules, if one started BadTerm.
-        .env_remove("PSModulePath")
-        .output()
-        .context("checking the signature")?;
+    let out = output(
+        hidden(&mut Command::new(system32("WindowsPowerShell\\v1.0\\powershell.exe")))
+            .args(["-NoProfile", "-NonInteractive", "-Command", CHECK])
+            .env("BADTERM_OLD", old)
+            .env("BADTERM_NEW", new)
+            // Another PowerShell's modules, if one started BadTerm.
+            .env_remove("PSModulePath"),
+        LIMIT,
+    )?;
     match out.status.code() {
-        Some(0) if out.stderr.is_empty() => Ok(()),
+        Some(0) if out.stderr.is_empty() && out.complete => Ok(()),
         Some(3) => bail!("the new version is not signed by BadTerm's maker"),
         _ => bail!("the signature could not be checked: {}", last_line(&out.stderr)),
     }
@@ -429,7 +484,12 @@ fn same_signer(new: &Path, old: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn same_signer(new: &Path, old: &Path) -> Result<()> {
-    let out = Command::new("/usr/bin/codesign").args(["-dv", "--verbose=2"]).arg(old).output()?;
+    let out = output(Command::new("/usr/bin/codesign").args(["-dv", "--verbose=2"]).arg(old), LIMIT)?;
+    // Without all of it, the team it names could be missed, and the check
+    // below be made without it.
+    if !out.complete {
+        bail!("codesign's answer was cut off");
+    }
     let text = String::from_utf8_lossy(&out.stderr).to_string();
     let team = text.lines().find_map(|l| l.strip_prefix("TeamIdentifier=")).filter(|t| *t != "not set");
     let mut check = Command::new("/usr/bin/codesign");
@@ -437,7 +497,11 @@ fn same_signer(new: &Path, old: &Path) -> Result<()> {
     if let Some(team) = team.filter(|t| t.chars().all(|c| c.is_ascii_alphanumeric())) {
         check.arg(format!("-R=anchor apple generic and certificate leaf[subject.OU] = \"{team}\""));
     }
-    run(check.arg(new)).context("the new version is not signed by BadTerm's maker")
+    // (One that took too long says so, and is not called unsigned.)
+    if !output(check.arg(new), LIMIT)?.status.success() {
+        bail!("the new version is not signed by BadTerm's maker");
+    }
+    Ok(())
 }
 
 /// Nothing is signed on Linux: the checksums are what there is.
@@ -536,12 +600,90 @@ fn hidden(c: &mut Command) -> &mut Command {
 }
 
 fn run(c: &mut Command) -> Result<()> {
-    let what = Path::new(c.get_program()).file_stem().unwrap_or_default().to_string_lossy().to_string();
-    let out = hidden(c).stdin(Stdio::null()).output().with_context(|| format!("starting {what}"))?;
+    run_within(c, LIMIT)
+}
+
+fn run_within(c: &mut Command, limit: Duration) -> Result<()> {
+    let out = output(c, limit)?;
     if !out.status.success() {
-        bail!("{what}: {}", last_line(&out.stderr));
+        bail!("{}: {}", name_of(c), last_line(&out.stderr));
     }
     Ok(())
+}
+
+fn name_of(c: &Command) -> String {
+    Path::new(c.get_program()).file_stem().unwrap_or_default().to_string_lossy().to_string()
+}
+
+/// How a program ended, and what it said on its standard error.
+struct Output {
+    status: ExitStatus,
+    stderr: Vec<u8>,
+    /// All it said: no helper it left was still holding the pipe. (Only
+    /// a signature's check needs all of it.)
+    #[cfg_attr(not(any(test, windows, target_os = "macos")), allow(dead_code))]
+    complete: bool,
+}
+
+/// Run a program to its end, or stop it at `limit`. A helper it leaves
+/// running with its output (as a disk image's can) does not hold this up:
+/// what was said by the time the program ended is what it said.
+fn output(c: &mut Command, limit: Duration) -> Result<Output> {
+    let what = name_of(c);
+    let mut child = hidden(c)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("starting {what}"))?;
+    let said = Arc::new(Mutex::new((Vec::new(), false)));
+    if let Some(mut pipe) = child.stderr.take() {
+        let said = said.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = pipe.read(&mut buf) {
+                said.lock().unwrap_or_else(|e| e.into_inner()).0.extend_from_slice(&buf[..n]);
+            }
+            said.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        });
+    }
+    let until = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().with_context(|| format!("waiting for {what}"))? {
+            break status;
+        }
+        if Instant::now() >= until {
+            // One that cannot be stopped (pkexec's package manager runs as
+            // root) is waited for: what it did is what happened.
+            if child.kill().is_err() {
+                log::warn!("{what} ran past {} and cannot be stopped: waiting for it", spoken(limit));
+                break child.wait().with_context(|| format!("waiting for {what}"))?;
+            }
+            // Stopped, it is gone at once, unless the system holds it.
+            let gone = Instant::now() + Duration::from_secs(2);
+            while child.try_wait().ok().flatten().is_none() && Instant::now() < gone {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            bail!("{what} did not finish in {}", spoken(limit));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // The last of what it wrote, unless something it left holds the pipe.
+    let ends = Instant::now() + Duration::from_secs(1);
+    while !said.lock().unwrap_or_else(|e| e.into_inner()).1 && Instant::now() < ends {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let said = said.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(Output { status, stderr: said.0.clone(), complete: said.1 })
+}
+
+/// "2 minutes", "40 seconds".
+fn spoken(d: Duration) -> String {
+    match d.as_secs() {
+        s if s >= 120 => format!("{} minutes", s / 60),
+        0 | 1 => "1 second".to_string(),
+        s => format!("{s} seconds"),
+    }
 }
 
 /// What a program had to say last, for a message of one line.
@@ -554,6 +696,20 @@ fn path(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// Work the user asked for and is waiting on (the update, from U on): on a
+/// Mac, not slowed down as an app behind others is (App Nap), in front or
+/// not.
+pub fn awake<T>(work: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_app::while_user_waits("Updating BadTerm", work)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        work()
+    }
+}
+
 /// The line about a newer version, for the dialing directory: one, quiet,
 /// and only there. And whether U does something.
 /// Whether an update found is only waiting for the user: a newer one found
@@ -563,11 +719,23 @@ pub fn waiting(state: &State) -> bool {
 }
 
 pub fn line(version: &str, state: &State, can: bool) -> (String, bool) {
+    line_at(version, state, can, Instant::now())
+}
+
+/// The line as it is at `now`.
+fn line_at(version: &str, state: &State, can: bool, now: Instant) -> (String, bool) {
     match state {
         State::Available if can => (format!("BadTerm {version} is available: U updates"), true),
         State::Available => (format!("BadTerm {version} is available at {}", update::DOWNLOAD_PAGE), false),
         State::Getting(percent) => (format!("Getting BadTerm {version}: {percent}%"), false),
-        State::Installing => (format!("Installing BadTerm {version}"), false),
+        State::Installing { what, since } => match now.saturating_duration_since(*since) {
+            // Said in full in 78 columns, the longest step's name and all.
+            gone if gone >= STUCK => (format!("Update to {version} stuck {what}: quit and reopen BadTerm"), false),
+            gone if gone.as_secs() >= 3 => {
+                (format!("Installing BadTerm {version}: {what}, {} s", gone.as_secs()), false)
+            }
+            _ => (format!("Installing BadTerm {version}: {what}"), false),
+        },
         State::Ready(Next::Start(_)) => {
             (format!("BadTerm {version} is installed, for the next time you start it: U restarts now"), true)
         }
@@ -781,13 +949,17 @@ mod tests {
         std::fs::set_permissions(&old, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let work = d.0.join("work");
         std::fs::create_dir_all(&work).unwrap();
-        let next = Install::Program(old.clone()).put(&file, &work, "9.8.7").unwrap();
+        let heard = std::cell::RefCell::new(Vec::new());
+        let step = |what: &'static str| heard.borrow_mut().push(what);
+        let next = Install::Program(old.clone()).put(&file, &work, "9.8.7", &step).unwrap();
         assert_eq!(std::fs::read_to_string(&old).unwrap(), new);
         assert_eq!(next, Next::Start(vec![path(&old)]));
+        let signed: &[&str] = if cfg!(windows) { &["checking its signature"] } else { &[] };
+        assert_eq!(*heard.borrow(), [&["unpacking it"], signed, &["putting it in place"]].concat());
         // One with no program in it changes nothing.
         let work = d.0.join("work2");
         std::fs::create_dir_all(&work).unwrap();
-        assert!(Install::Program(old.clone()).put(&old, &work, "9.8.7").is_err());
+        assert!(Install::Program(old.clone()).put(&old, &work, "9.8.7", &|_| {}).is_err());
         assert_eq!(std::fs::read_to_string(&old).unwrap(), new);
     }
 
@@ -814,7 +986,12 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         let exe = old.join("Contents/MacOS/badterm");
         assert_eq!(find_mac(&exe), Some(Install::App(old.clone())));
-        Install::App(old.clone()).put(&file, &work, "9.8.7").unwrap();
+        let heard = std::cell::RefCell::new(Vec::new());
+        let step = |what: &'static str| heard.borrow_mut().push(what);
+        Install::App(old.clone()).put(&file, &work, "9.8.7", &step).unwrap();
+        let steps = ["opening its disk image", "checking its signature", "copying it", "checking the copy"];
+        let last = ["putting its disk image away", "putting it in place"];
+        assert_eq!(*heard.borrow(), [&steps[..], &last[..]].concat());
         assert_eq!(Command::new(&exe).output().unwrap().stdout, b"new\n");
         assert_eq!(d.list("Applications"), ["BadTerm.app"]);
         assert!(d.list("work/image").is_empty(), "the image is put away");
@@ -822,7 +999,7 @@ mod tests {
         d.file("image/BadTerm.app/Contents/MacOS/badterm", "#!/bin/sh\necho bad\n");
         std::fs::remove_file(&file).unwrap();
         run(Command::new("/usr/bin/hdiutil").args(make).arg(d.0.join("image")).arg(&file)).unwrap();
-        assert!(Install::App(old.clone()).put(&file, &work, "9.8.7").is_err());
+        assert!(Install::App(old.clone()).put(&file, &work, "9.8.7", &|_| {}).is_err());
         assert_eq!(Command::new(&exe).output().unwrap().stdout, b"new\n");
     }
 
@@ -864,7 +1041,7 @@ mod tests {
             (State::Available, true, true),
             (State::Available, false, false),
             (State::Getting(100), true, false),
-            (State::Installing, true, false),
+            (State::Installing { what: "checking its signature", since: Instant::now() }, true, false),
             (State::Ready(Next::Start(next.clone())), true, true),
             (State::Ready(Next::Install(next)), true, true),
         ] {
@@ -874,8 +1051,78 @@ mod tests {
             assert!(text.chars().count() <= 78, "{text}");
         }
         assert!(line("0.5.0", &State::Available, false).0.contains("badterm.com"));
+        // Installing says what it is doing, and from the third second on
+        // for how long: it never stands still. Stuck, it says what to do.
+        // (Counted forward from now: going back from it can pass the time
+        // Windows was started.)
+        let since = Instant::now();
+        let at = |what, secs| {
+            line_at("10.12.10", &State::Installing { what, since }, true, since + Duration::from_secs(secs))
+        };
+        let signature = |version, secs| {
+            let installing = State::Installing { what: "checking its signature", since };
+            line_at(version, &installing, true, since + Duration::from_secs(secs)).0
+        };
+        assert_eq!(signature("1.2.10", 0), "Installing BadTerm 1.2.10: checking its signature");
+        assert_eq!(signature("1.2.10", 14), "Installing BadTerm 1.2.10: checking its signature, 14 s");
+        assert_ne!(signature("1.2.10", 14), signature("1.2.10", 15));
+        for secs in [599, STUCK.as_secs() - 1, STUCK.as_secs(), 86_400] {
+            // The longest step's name.
+            let (text, key) = at("putting its disk image away", secs);
+            assert!(text.chars().count() <= 78, "{text}");
+            assert!(!key, "{text}");
+            assert_eq!(text.ends_with(": quit and reopen BadTerm"), secs >= STUCK.as_secs(), "{text}");
+        }
+        assert_eq!(
+            signature("1.2.10", STUCK.as_secs()),
+            "Update to 1.2.10 stuck checking its signature: quit and reopen BadTerm"
+        );
         assert_eq!(last_line(b"one\ntwo\n\n"), "two");
         assert_eq!(last_line(b""), "it failed");
+    }
+
+    /// The Mac's "Installing" that stood still: a program the install runs
+    /// is waited for until it ends, not until every helper it left running
+    /// lets go of its output (hdiutil's can keep the image's open).
+    #[test]
+    #[cfg(unix)]
+    fn a_helper_left_running_does_not_hold_it_up() {
+        let start = Instant::now();
+        run(Command::new("/bin/sh").args(["-c", "sleep 8 & exit 0"])).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(4), "waited {:?} for the helper", start.elapsed());
+        // What it said before it failed is still what it said.
+        let start = Instant::now();
+        let e = run(Command::new("/bin/sh").args(["-c", "echo the image is busy >&2; sleep 8 & exit 3"])).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(4), "waited {:?} for the helper", start.elapsed());
+        assert_eq!(e.to_string(), "sh: the image is busy");
+        // What it said is then marked as maybe not all of it, so that a
+        // signature's check does not go by it.
+        let out = output(Command::new("/bin/sh").args(["-c", "echo TeamIdentifier=X >&2; sleep 8 & exit 0"]), LIMIT);
+        assert!(!out.unwrap().complete);
+        let out = output(Command::new("/bin/sh").args(["-c", "echo TeamIdentifier=X >&2"]), LIMIT).unwrap();
+        assert!(out.complete);
+        assert_eq!(out.stderr, b"TeamIdentifier=X\n");
+    }
+
+    /// One that never ends is stopped, and the update fails, saying which.
+    #[test]
+    #[cfg(unix)]
+    fn a_program_that_never_ends_is_stopped() {
+        let start = Instant::now();
+        let e =
+            run_within(Command::new("/bin/sh").args(["-c", "exec sleep 30"]), Duration::from_millis(300)).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(4), "it ran {:?}", start.elapsed());
+        assert_eq!(e.to_string(), "sh did not finish in 1 second");
+        // Stopped, it may still leave a helper holding what it says: that
+        // does not hold the update up either.
+        let start = Instant::now();
+        let e =
+            run_within(Command::new("/bin/sh").args(["-c", "sleep 30 & exec sleep 30"]), Duration::from_millis(300))
+                .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(4), "it ran {:?}", start.elapsed());
+        assert_eq!(e.to_string(), "sh did not finish in 1 second");
+        assert_eq!(spoken(LIMIT), "2 minutes");
+        assert_eq!(spoken(PASSWORD_LIMIT), "10 minutes");
     }
 
     #[test]

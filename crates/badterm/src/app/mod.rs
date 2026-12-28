@@ -941,6 +941,28 @@ impl App {
     }
 }
 
+impl App {
+    /// The update check found a newer version. Said in the dialing
+    /// directory, and nowhere that asks for attention. One on its way is
+    /// left to go on: one install at a time, and none thrown away.
+    fn update_found(&mut self, version: String, install: Option<updater::Install>) {
+        let waiting = self.update.as_ref().is_none_or(|(_, s)| updater::waiting(s));
+        if waiting {
+            self.install = install;
+            self.update = Some((version, updater::State::Available));
+            self.request_redraw();
+        }
+    }
+
+    /// Where the update on its way is at.
+    fn update_heard(&mut self, state: updater::State) {
+        if let Some((_, at)) = &mut self.update {
+            *at = state;
+        }
+        self.request_redraw();
+    }
+}
+
 impl ApplicationHandler<UserEvent> for App {
     /// Save the window's size for next time, and start the new version if
     /// the user asked for that.
@@ -1007,22 +1029,8 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Net(id, ev) => self.on_net(id, ev),
             UserEvent::Script(id) => self.poll_script(id),
             UserEvent::Cache(id) => self.on_cache(id),
-            UserEvent::UpdateAvailable(version, install) => {
-                // Said in the dialing directory, and nowhere that asks for
-                // attention. One on its way is left to go on.
-                let waiting = self.update.as_ref().is_none_or(|(_, s)| updater::waiting(s));
-                if waiting {
-                    self.install = install;
-                    self.update = Some((version, updater::State::Available));
-                    self.request_redraw();
-                }
-            }
-            UserEvent::Update(state) => {
-                if let Some((_, at)) = &mut self.update {
-                    *at = state;
-                }
-                self.request_redraw();
-            }
+            UserEvent::UpdateAvailable(version, install) => self.update_found(version, install),
+            UserEvent::Update(state) => self.update_heard(state),
             UserEvent::OpenUrl(url) => match Entry::from_address(&url) {
                 // Before the window exists: the link that launched the app.
                 Some(e) if self.gfx.is_none() => self.startup = Some(e),

@@ -1543,3 +1543,43 @@ fn a_notice_names_its_call_once_another_is_shown() {
     s.app.next_notice(Instant::now() + NOTICE_READ);
     assert!(bar(&mut s.app).ends_with("\u{2502} Evening BBS (tab 1): Downloaded EVENING.ANS"), "{}", bar(&mut s.app));
 }
+
+/// One install at a time, and none thrown away: a check's answer (as at
+/// the start, or a day later), the directory closed and opened again, or U
+/// pressed again leave the one on its way as it is. And its line in the
+/// directory counts the seconds, drawn from where it is at each time.
+#[test]
+fn an_install_on_its_way_is_left_to_go_on() {
+    let mut s = Seat::new("one-install");
+    let line = |app: &mut App| {
+        app.redraw();
+        app.dialer.news.clone().map(|(text, _)| text).unwrap_or_default()
+    };
+    s.app.dialer_open = true;
+    s.app.install = Some(updater::Install::Program(s.home.join("bin").join("badterm")));
+    let since = Instant::now() - Duration::from_secs(20);
+    let installing = updater::State::Installing { what: "copying it", since };
+    for state in [updater::State::Getting(40), installing.clone()] {
+        s.app.update = Some(("9.9.9".into(), state.clone()));
+        s.app.update_found("9.9.10".into(), None);
+        s.app.dialer_action(dialer_ui::Action::Close);
+        s.app.dialer_open = true;
+        s.app.update_key();
+        assert_eq!(s.app.update, Some(("9.9.9".to_string(), state)));
+        assert!(s.app.install.is_some());
+    }
+    // (Its time taken afresh: a slow seat must not make it 21 s.)
+    let ago = |what| updater::State::Installing { what, since: Instant::now() - Duration::from_secs(20) };
+    s.app.update_heard(ago("copying it"));
+    assert_eq!(line(&mut s.app), "Installing BadTerm 9.9.9: copying it, 20 s");
+    // Where it is at next, when it says.
+    s.app.update_heard(ago("putting it in place"));
+    assert_eq!(line(&mut s.app), "Installing BadTerm 9.9.9: putting it in place, 20 s");
+    s.app.update_heard(updater::State::Failed("codesign did not finish in 2 minutes".into()));
+    assert_eq!(line(&mut s.app), "BadTerm was not updated (codesign did not finish in 2 minutes): U tries again");
+    // Failed, it waits for the user: a newer one found takes its place.
+    s.app.update_found("9.9.10".into(), None);
+    assert_eq!(s.app.update, Some(("9.9.10".to_string(), updater::State::Available)));
+    let started = s.events.try_iter().any(|e| matches!(e, UserEvent::Update(_) | UserEvent::UpdateAvailable(..)));
+    assert!(!started, "no update was started");
+}

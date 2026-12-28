@@ -3,6 +3,27 @@
 What changed in each release, for the people who use BadTerm. The newest is
 first. Each release's section is also its release notes.
 
+## 1.2.10
+
+- **An update says what it is doing, and never stands still.** While it
+  installs, the dialing directory's line names each step and counts the
+  seconds: "Installing BadTerm 1.2.10: checking its signature, 14 s". On a
+  Mac an update could sit on "Installing" until the directory was closed
+  and opened again.
+- Each program an update runs (on a Mac: hdiutil, codesign and ditto) has
+  two minutes, or ten when it asks for a password. One that runs over is
+  stopped, the line says which, and `U` tries again. One that leaves a
+  helper running no longer holds the update up.
+- A Mac no longer slows an update down while BadTerm is behind other
+  windows (App Nap): the update is work you asked for.
+- After 20 minutes the line says the update is stuck: quit BadTerm and open
+  it again, and it offers the update again. Each step goes into BadTerm's
+  log with its time.
+- **This update itself is still installed by the version you have.** On a
+  Mac, keep BadTerm's window in front until the line says "U restarts now",
+  then press `U`. If it stays on "Installing" for several minutes, quit
+  BadTerm (Cmd-Q) and open it again, or download BadTerm from badterm.com.
+
 ## 1.2.9
 
 - **Quick dial: Ctrl-I calls any address at once.** On the start screen or in

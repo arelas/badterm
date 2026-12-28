@@ -133,11 +133,19 @@ impl App {
                     let tell = |state| {
                         let _ = proxy.send_event(UserEvent::Update(state));
                     };
-                    match install.update(&version, &dir, &tell) {
-                        Ok(next) => tell(updater::State::Ready(next)),
-                        Err(e) => {
+                    // A fault in it is said too, not left at "Installing".
+                    let tried = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        updater::awake(|| install.update(&version, &dir, &tell))
+                    }));
+                    match tried {
+                        Ok(Ok(next)) => tell(updater::State::Ready(next)),
+                        Ok(Err(e)) => {
                             log::warn!("updating to {version}: {e:#}");
                             tell(updater::State::Failed(format!("{e}")));
+                        }
+                        Err(_) => {
+                            log::error!("updating to {version}: a fault in the updater");
+                            tell(updater::State::Failed("a fault in the updater".into()));
                         }
                     }
                 });
@@ -151,7 +159,7 @@ impl App {
                     false => self.quit = true,
                 }
             }
-            updater::State::Getting(_) | updater::State::Installing => {}
+            updater::State::Getting(_) | updater::State::Installing { .. } => {}
         }
     }
 

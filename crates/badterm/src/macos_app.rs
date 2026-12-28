@@ -39,6 +39,33 @@ pub fn awake_while_measured() {
     }
 }
 
+/// Work the user asked for and waits on: the system is told so while it
+/// runs, so that it is not napped when BadTerm is behind other windows. The
+/// activity ends when the work does, a panic and all.
+pub fn while_user_waits<T>(reason: &str, work: impl FnOnce() -> T) -> T {
+    const USER_INITIATED: u64 = 0x00FF_FFFF;
+    struct Activity(Option<Retained<AnyObject>>);
+    impl Drop for Activity {
+        fn drop(&mut self) {
+            if let Some(token) = self.0.take() {
+                // SAFETY: the token beginActivityWithOptions gave, ended once.
+                unsafe {
+                    let info: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
+                    let _: () = msg_send![info, endActivity: &*token];
+                }
+            }
+        }
+    }
+    let reason = NSString::from_str(reason);
+    // SAFETY: Foundation's own class and method, with the argument types it
+    // takes, as in `awake_while_measured`; the activity is ended on drop.
+    let _activity = Activity(unsafe {
+        let info: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
+        if info.is_null() { None } else { msg_send![info, beginActivityWithOptions: USER_INITIATED, reason: &*reason] }
+    });
+    work()
+}
+
 /// How the system ranks BadTerm just now, for a trace: its role (1 in front,
 /// 2 an app's, 4 an app behind, 5 napping, 6 in the background), and whether
 /// it is napping, the kernel's word for how exact its timers are (16711681
@@ -118,5 +145,19 @@ pub fn quit_asks_first() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The update's activity begins and ends with Foundation's own calls,
+    /// here on the Mac runner rather than first in somebody's update, and
+    /// the work's answer comes back: after a panic in it, too.
+    #[test]
+    fn the_user_waits_for_an_update() {
+        assert_eq!(super::while_user_waits("BadTerm's test", || 7), 7);
+        let caught = std::panic::catch_unwind(|| super::while_user_waits("BadTerm's test", || panic!("a fault")));
+        assert!(caught.is_err());
+        assert_eq!(super::while_user_waits("BadTerm's test", || 8), 8);
     }
 }
